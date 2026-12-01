@@ -1,0 +1,4 @@
+# Gitignored files copied into new worktrees (by `wt new` and Claude Code). gitignore syntax.
+.env
+.env.*
+!.env.example
