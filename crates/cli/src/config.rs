@@ -1,0 +1,308 @@
+//! Config TOML (`~/.config/browser-agent/config.toml`) and the on-disk layout. Secrets are
+//! written as `env:VAR` (as in fetchira) and resolved only when used.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+
+/// Where the daemon keeps its files. Built from the environment; tests build it directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+impl Paths {
+    /// `BAGENT_{CONFIG,DATA,RUNTIME}_DIR` override the XDG defaults:
+    /// `~/.config/browser-agent`, `~/.local/share/browser-agent`, and `$XDG_RUNTIME_DIR`
+    /// (else `~/.browser-agent`) for the socket and pid file.
+    pub fn from_env() -> Result<Self> {
+        let home = env_dir("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+        let config_dir = env_dir("BAGENT_CONFIG_DIR").unwrap_or_else(|| {
+            env_dir("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("browser-agent")
+        });
+        let data_dir = env_dir("BAGENT_DATA_DIR").unwrap_or_else(|| {
+            env_dir("XDG_DATA_HOME")
+                .unwrap_or_else(|| home.join(".local/share"))
+                .join("browser-agent")
+        });
+        let runtime_dir = env_dir("BAGENT_RUNTIME_DIR")
+            .or_else(|| env_dir("XDG_RUNTIME_DIR"))
+            .unwrap_or_else(|| home.join(".browser-agent"));
+        Ok(Self {
+            config_dir,
+            data_dir,
+            runtime_dir,
+        })
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn flows_db(&self) -> PathBuf {
+        self.data_dir.join("flows.db")
+    }
+
+    pub fn audit_log(&self) -> PathBuf {
+        self.data_dir.join("audit.jsonl")
+    }
+
+    pub fn log_file(&self) -> PathBuf {
+        self.data_dir.join("daemon.log")
+    }
+
+    pub fn relay_token(&self) -> PathBuf {
+        self.data_dir.join("relay-token.json")
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.runtime_dir.join("bagent.sock")
+    }
+
+    pub fn pid_file(&self) -> PathBuf {
+        self.runtime_dir.join("bagent.pid")
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeMode {
+    /// Direct auto-connect when Chrome exposes `DevToolsActivePort`, else the extension.
+    #[default]
+    Auto,
+    Direct,
+    Extension,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChromeConfig {
+    pub mode: ChromeMode,
+    /// Profile dir holding `DevToolsActivePort`; default: the usual Chrome dirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelaySection {
+    pub port: u16,
+    /// Pins the extension id before the first pairing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<String>,
+}
+
+impl Default for RelaySection {
+    fn default() -> Self {
+        Self {
+            port: bagent_relay::DEFAULT_PORT,
+            extension_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardConfig {
+    /// Default origin allowlist; empty allows every http(s) origin.
+    pub allowlist: Vec<String>,
+    /// How long a confirmation waits before it counts as a deny.
+    pub confirm_timeout_secs: u64,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            allowlist: Vec::new(),
+            confirm_timeout_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// The daemon exits after this long without a request.
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_secs: 3600,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    /// `anthropic`, `openai` (any OpenAI-compatible API) or `gemini`.
+    pub kind: String,
+    /// `env:VAR` or a literal key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// Model per tier as `provider/model`, e.g. `anthropic/claude-sonnet-5-5`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tiers {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cheap: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub chrome: ChromeConfig,
+    pub relay: RelaySection,
+    pub guard: GuardConfig,
+    pub daemon: DaemonConfig,
+    pub providers: BTreeMap<String, ProviderConfig>,
+    pub tiers: Tiers,
+}
+
+impl Config {
+    /// Reads `path`; a missing file means defaults.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Self::parse(&s).with_context(|| format!("config {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(toml::from_str(s)?)
+    }
+
+    /// TOML for `bagent config show`, with literal API keys replaced by `***`.
+    pub fn redacted_toml(&self) -> Result<String> {
+        let mut c = self.clone();
+        for p in c.providers.values_mut() {
+            if let Some(k) = &mut p.api_key
+                && !k.starts_with("env:")
+            {
+                *k = "***".into();
+            }
+        }
+        Ok(toml::to_string_pretty(&c)?)
+    }
+}
+
+/// Resolves `env:VAR` to the variable's value; anything else is the literal secret.
+pub fn resolve_secret(value: &str) -> Result<String> {
+    match value.strip_prefix("env:") {
+        Some(var) => std::env::var(var).map_err(|_| anyhow!("env var {var} is not set")),
+        None => Ok(value.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+        [chrome]
+        mode = "extension"
+
+        [relay]
+        port = 50000
+
+        [guard]
+        allowlist = ["example.com"]
+
+        [providers.anthropic]
+        kind = "anthropic"
+        api_key = "env:ANTHROPIC_API_KEY"
+
+        [providers.local]
+        kind = "openai"
+        api_key = "sk-literal"
+        base_url = "http://localhost:11434/v1"
+
+        [tiers]
+        top = "anthropic/claude-opus-5-5"
+    "#;
+
+    #[test]
+    fn empty_config_is_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c, Config::default());
+        assert_eq!(c.relay.port, bagent_relay::DEFAULT_PORT);
+        assert_eq!(c.daemon.idle_timeout_secs, 3600);
+        assert_eq!(c.chrome.mode, ChromeMode::Auto);
+    }
+
+    #[test]
+    fn parses_sections() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(c.chrome.mode, ChromeMode::Extension);
+        assert_eq!(c.relay.port, 50000);
+        assert_eq!(c.guard.allowlist, ["example.com"]);
+        assert_eq!(c.providers["local"].kind, "openai");
+        assert_eq!(c.tiers.top.as_deref(), Some("anthropic/claude-opus-5-5"));
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        assert!(Config::parse("[chrome]\nmdoe = \"direct\"").is_err());
+    }
+
+    #[test]
+    fn missing_file_is_defaults() {
+        let c = Config::load(Path::new("/nonexistent/bagent/config.toml")).unwrap();
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn show_redacts_literal_keys_only() {
+        let out = Config::parse(SAMPLE).unwrap().redacted_toml().unwrap();
+        assert!(!out.contains("sk-literal"), "{out}");
+        assert!(out.contains("***"));
+        assert!(out.contains("env:ANTHROPIC_API_KEY"));
+        assert_eq!(Config::parse(&out).unwrap().relay.port, 50000);
+    }
+
+    #[test]
+    fn resolves_env_secrets() {
+        assert_eq!(resolve_secret("literal").unwrap(), "literal");
+        assert_eq!(
+            resolve_secret("env:HOME").unwrap(),
+            std::env::var("HOME").unwrap()
+        );
+        assert!(resolve_secret("env:BAGENT_TEST_SURELY_UNSET_VAR").is_err());
+    }
+
+    #[test]
+    fn paths_layout() {
+        let p = Paths {
+            config_dir: "/c".into(),
+            data_dir: "/d".into(),
+            runtime_dir: "/r".into(),
+        };
+        assert_eq!(p.config_file(), Path::new("/c/config.toml"));
+        assert_eq!(p.flows_db(), Path::new("/d/flows.db"));
+        assert_eq!(p.audit_log(), Path::new("/d/audit.jsonl"));
+        assert_eq!(p.socket(), Path::new("/r/bagent.sock"));
+    }
+}
