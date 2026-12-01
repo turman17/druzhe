@@ -194,11 +194,22 @@ impl Decoder for OpenAiDecoder {
         }
         let delta = &choice["delta"];
         for tc in delta["tool_calls"].as_array().into_iter().flatten() {
-            let index = tc["index"].as_u64().unwrap_or(0) as usize;
-            if self.calls.len() <= index {
-                self.calls.resize_with(index + 1, PendingCall::default);
-            }
-            let call = &mut self.calls[index];
+            let index = tc["index"].as_u64().unwrap_or(0);
+            // Calls are numbered from 0 with no gaps; a jump ahead would make us allocate
+            // whatever the server claims.
+            let call = match usize::try_from(index) {
+                Ok(i) if i < self.calls.len() => &mut self.calls[i],
+                Ok(i) if i == self.calls.len() => {
+                    self.calls.push(PendingCall::default());
+                    &mut self.calls[i]
+                }
+                _ => {
+                    return Err(LlmError::Stream(format!(
+                        "tool call index {index} skips ahead of {}",
+                        self.calls.len()
+                    )));
+                }
+            };
             if let Some(id) = tc["id"].as_str() {
                 call.id = id.to_string();
             }

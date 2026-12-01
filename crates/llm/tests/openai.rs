@@ -308,3 +308,23 @@ async fn http_401_is_not_retryable() {
     );
     assert!(!err.is_retryable());
 }
+
+#[tokio::test]
+async fn tool_call_index_that_skips_ahead_is_a_stream_error() {
+    // A hostile or buggy endpoint must not make us allocate `index` slots.
+    let server = server_with(sse(&[
+        delta(
+            json!({"tool_calls": [{"index": 1_000_000_000_000_u64, "id": "call_a",
+            "type": "function", "function": {"name": "fill", "arguments": "{}"}}]}),
+            Value::Null,
+        ),
+        delta(json!({}), json!("tool_calls")),
+    ]))
+    .await;
+    let llm = OpenAiCompat::openai("k").with_base_url(server.uri());
+    let err = llm
+        .chat(&ChatRequest::new("gpt-6.2-sol", vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Stream(_)), "{err}");
+}

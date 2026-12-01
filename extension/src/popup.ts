@@ -17,7 +17,8 @@ async function currentTabId(): Promise<number | undefined> {
 }
 
 async function render(s: PopupState): Promise<void> {
-  $("status").textContent = s.status === "open" ? (s.paired ? "connected" : "connected, not paired") : s.status;
+  $("status").textContent =
+    s.status !== "open" ? s.status : s.authed ? "connected" : s.paired ? "not verified" : "connected, not paired";
   $("status").dataset.state = s.status;
   $("pair").hidden = s.pairCode === undefined;
   $("code").textContent = s.pairCode ?? "";
@@ -35,6 +36,11 @@ async function render(s: PopupState): Promise<void> {
     request(attachedHere || current === undefined ? { kind: "detach_tab" } : { kind: "attach_tab", tabId: current });
   };
 }
+
+$("forget").addEventListener("click", () => {
+  $("error").textContent = "";
+  request({ kind: "forget_pairing" });
+});
 
 $("port-form").addEventListener("submit", (ev) => {
   ev.preventDefault();

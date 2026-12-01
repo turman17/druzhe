@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bagent_cdp::CdpTransport;
 use bagent_core::Error;
-use bagent_relay::{ConfirmPairing, ExtRelay, RelayConfig};
+use bagent_relay::{ConfirmPairing, ExtRelay, RelayConfig, proof};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -21,6 +21,8 @@ const OTHER_EXT: &str = "ponmlkjihgfedcbaponmlkjihgfedcba";
 
 struct Confirm {
     answer: bool,
+    /// How long the "user" takes to answer.
+    delay: Duration,
     codes: Mutex<Vec<String>>,
 }
 
@@ -28,6 +30,7 @@ struct Confirm {
 impl ConfirmPairing for Confirm {
     async fn confirm(&self, code: &str) -> bool {
         self.codes.lock().unwrap().push(code.to_string());
+        tokio::time::sleep(self.delay).await;
         self.answer
     }
 }
@@ -51,6 +54,15 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 async fn setup_with(name: &str, answer: bool, tweak: impl FnOnce(&mut RelayConfig)) -> Setup {
+    setup_slow(name, answer, Duration::ZERO, tweak).await
+}
+
+async fn setup_slow(
+    name: &str,
+    answer: bool,
+    delay: Duration,
+    tweak: impl FnOnce(&mut RelayConfig),
+) -> Setup {
     let token_path = temp_path(name);
     let mut cfg = RelayConfig::new(&token_path);
     cfg.port = 0;
@@ -58,6 +70,7 @@ async fn setup_with(name: &str, answer: bool, tweak: impl FnOnce(&mut RelayConfi
     tweak(&mut cfg);
     let confirm = Arc::new(Confirm {
         answer,
+        delay,
         codes: Mutex::default(),
     });
     let relay = ExtRelay::bind(cfg, confirm.clone()).await.unwrap();
@@ -147,19 +160,37 @@ impl Ext {
         assert_eq!(self.recv().await.unwrap()["type"], "ping");
     }
 
-    async fn hello(&mut self, token: Option<&str>) {
-        let mut m = json!({"type": "hello", "ext_version": "0.1.0"});
-        if let Some(t) = token {
-            m["token"] = t.into();
-        }
-        self.send(m).await;
+    /// Unpaired hello: asks to pair.
+    async fn hello(&mut self) {
+        self.send(json!({"type": "hello", "ext_version": "0.1.0"}))
+            .await;
+    }
+
+    /// Paired hello and challenge-response with `token`. Returns whether the daemon's proof
+    /// checked out; the extension answers either way so the daemon side can be tested.
+    async fn auth(&mut self, token: &str) -> bool {
+        let mine = format!("ext-nonce-{}", std::process::id());
+        self.send(json!({"type": "hello", "nonce": mine, "ext_version": "0.1.0"}))
+            .await;
+        let Some(ch) = self.recv().await else {
+            return false;
+        };
+        assert_eq!(ch["type"], "challenge", "{ch}");
+        let theirs = ch["nonce"].as_str().unwrap().to_string();
+        assert!(!ch.to_string().contains(token), "token sent in clear");
+        let ok = ch["proof"] == proof(token, "daemon", &mine, &theirs).unwrap();
+        self.send(
+            json!({"type": "auth", "proof": proof(token, "extension", &theirs, &mine).unwrap()}),
+        )
+        .await;
+        ok
     }
 }
 
 /// Pairs a fresh extension and returns the token, leaving the connection active.
 async fn pair(s: &Setup) -> (Ext, String) {
     let mut ext = connect(s.relay.local_addr(), EXT).await;
-    ext.hello(None).await;
+    ext.hello().await;
     let pair = ext.recv().await.unwrap();
     assert_eq!(pair["type"], "pair");
     let paired = ext.recv().await.unwrap();
@@ -173,7 +204,7 @@ async fn pair(s: &Setup) -> (Ext, String) {
 async fn paired_ext(s: &Setup) -> Ext {
     let (_old, token) = pair(s).await;
     let mut ext = connect(s.relay.local_addr(), EXT).await;
-    ext.hello(Some(&token)).await;
+    assert!(ext.auth(&token).await);
     ext.ready().await;
     ext
 }
@@ -217,7 +248,7 @@ async fn rejects_missing_or_web_origin() {
 async fn pairing_issues_token_and_stores_it_private() {
     let s = setup("pair").await;
     let mut ext = connect(s.relay.local_addr(), EXT).await;
-    ext.hello(None).await;
+    ext.hello().await;
 
     let pair = ext.recv().await.unwrap();
     assert_eq!(pair["type"], "pair");
@@ -251,7 +282,7 @@ async fn pairing_issues_token_and_stores_it_private() {
 async fn declined_pairing_closes_and_stores_nothing() {
     let s = setup_with("decline", false, |_| {}).await;
     let mut ext = connect(s.relay.local_addr(), EXT).await;
-    ext.hello(None).await;
+    ext.hello().await;
     assert_eq!(ext.recv().await.unwrap()["type"], "pair");
     assert_eq!(ext.recv().await, None);
     assert!(!s.token_path.exists());
@@ -265,8 +296,84 @@ async fn wrong_token_is_rejected() {
     let mut bad = connect(s.relay.local_addr(), EXT).await;
     let mut wrong = token.clone();
     wrong.replace_range(0..1, if token.starts_with('0') { "1" } else { "0" });
-    bad.hello(Some(&wrong)).await;
+    // The daemon's proof does not verify under the wrong token, and its own is refused.
+    assert!(!bad.auth(&wrong).await);
     assert_eq!(bad.recv().await, None);
+}
+
+#[tokio::test]
+async fn paired_hello_without_a_daemon_token_is_refused() {
+    let s = setup("no-daemon-token").await;
+    let mut ext = connect(s.relay.local_addr(), EXT).await;
+    assert!(!ext.auth("0".repeat(64).as_str()).await);
+    assert!(!s.relay.is_connected());
+}
+
+#[tokio::test]
+async fn hello_must_be_answered_by_auth_before_anything_else() {
+    let s = setup("auth-first").await;
+    let (_ext, _token) = pair(&s).await;
+    let mut ext = connect(s.relay.local_addr(), EXT).await;
+    ext.send(json!({"type": "hello", "nonce": "n", "ext_version": "0.1.0"}))
+        .await;
+    assert_eq!(ext.recv().await.unwrap()["type"], "challenge");
+    ext.send(json!({"type": "pong"})).await;
+    assert_eq!(ext.recv().await, None);
+}
+
+#[tokio::test]
+async fn no_repairing_while_a_token_exists() {
+    let s = setup("no-repair").await;
+    let (_ext, token) = pair(&s).await;
+    let mut other = connect(s.relay.local_addr(), EXT).await;
+    other.hello().await;
+    assert_eq!(other.recv().await, None, "no pair code offered");
+    assert_eq!(s.confirm.codes.lock().unwrap().len(), 1);
+    assert!(
+        std::fs::read_to_string(&s.token_path)
+            .unwrap()
+            .contains(&token)
+    );
+}
+
+#[tokio::test]
+async fn unpair_lets_the_user_pair_again() {
+    let s = setup("unpair").await;
+    let (_ext, token) = pair(&s).await;
+    s.relay.unpair().unwrap();
+    assert!(!s.token_path.exists());
+    let (_ext, new_token) = pair(&s).await;
+    assert_ne!(token, new_token);
+}
+
+#[tokio::test]
+async fn only_one_pairing_at_a_time() {
+    let s = setup_slow("single", true, Duration::from_millis(500), |_| {}).await;
+    let mut first = connect(s.relay.local_addr(), EXT).await;
+    first.hello().await;
+    assert_eq!(first.recv().await.unwrap()["type"], "pair");
+    let mut second = connect(s.relay.local_addr(), EXT).await;
+    second.hello().await;
+    assert_eq!(second.recv().await, None);
+    assert_eq!(first.recv().await.unwrap()["type"], "paired");
+    assert_eq!(s.confirm.codes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unanswered_pairing_times_out() {
+    let s = setup_slow("pair-timeout", true, Duration::from_secs(30), |c| {
+        c.pair_timeout = Duration::from_millis(100)
+    })
+    .await;
+    let mut ext = connect(s.relay.local_addr(), EXT).await;
+    ext.hello().await;
+    assert_eq!(ext.recv().await.unwrap()["type"], "pair");
+    assert_eq!(ext.recv().await, None);
+    assert!(!s.token_path.exists());
+    // The slot is free again.
+    let mut again = connect(s.relay.local_addr(), EXT).await;
+    again.hello().await;
+    assert_eq!(again.recv().await.unwrap()["type"], "pair");
 }
 
 #[tokio::test]
@@ -280,11 +387,12 @@ async fn token_survives_restart() {
     cfg.port = 0;
     let confirm = Arc::new(Confirm {
         answer: false,
+        delay: Duration::ZERO,
         codes: Mutex::default(),
     });
     let relay = ExtRelay::bind(cfg, confirm).await.unwrap();
     let mut ext = connect(relay.local_addr(), EXT).await;
-    ext.hello(Some(&token)).await;
+    assert!(ext.auth(&token).await);
     ext.ready().await;
     assert!(relay.is_connected());
 }
@@ -443,7 +551,7 @@ async fn new_connection_replaces_old_and_fails_pending() {
     let s = setup("replace").await;
     let (_first, token) = pair(&s).await;
     let mut old = connect(s.relay.local_addr(), EXT).await;
-    old.hello(Some(&token)).await;
+    assert!(old.auth(&token).await);
     old.ready().await;
 
     let relay = Arc::new(s.relay);
@@ -454,7 +562,7 @@ async fn new_connection_replaces_old_and_fails_pending() {
     assert_eq!(old.recv_cmd().await.unwrap()["method"], "Page.enable");
 
     let mut new = connect(relay.local_addr(), EXT).await;
-    new.hello(Some(&token)).await;
+    assert!(new.auth(&token).await);
     new.ready().await;
 
     let err = pending.await.unwrap().unwrap_err();
@@ -483,3 +591,11 @@ async fn pings_periodically() {
     ext.ready().await;
     assert!(s.relay.is_connected());
 }
+
+/// The same vector is checked in extension/test/auth.test.ts, so both sides agree.
+#[test]
+fn proof_matches_the_shared_vector() {
+    assert_eq!(proof("tok", "daemon", "a", "b").unwrap(), PROOF_VECTOR);
+}
+
+const PROOF_VECTOR: &str = "7d26f42f6c451c2b603dd089593867bacb62aec4439a1cfbd823c8dec44c41ee";

@@ -10,6 +10,12 @@
 //! Snapshot refs do not survive a page load, so recorders must always store locators; a
 //! step recorded with only a `Target::Ref` and no locators is a recorder bug, and replay
 //! sends it straight to the heal hook.
+//!
+//! Confirmation: a step is confirmed before it acts when its stored flag OR the injected
+//! `Classify` (`bagent_guard::irreversible_reason` in production) says it is irreversible,
+//! so an imported or host-saved step with a dropped flag still asks. Heals keep the old flag
+//! and are re-classified. An irreversible step that acted but failed its postcondition is
+//! never healed and re-run (that could submit or pay twice); it returns `NeedsHeal`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,6 +36,10 @@ pub const DEFAULT_POLL: Duration = Duration::from_millis(150);
 pub enum ReplayError {
     #[error("missing vars: {}", .0.join(", "))]
     MissingVars(Vec<String>),
+    /// Values may not contain `{{`: vault placeholders are resolved after vars, so a value
+    /// like `{{profile.password}}` would put the secret wherever the var goes.
+    #[error("var values may not contain '{{{{': {}", .0.join(", "))]
+    UnsafeVars(Vec<String>),
     #[error("no step {0} in flow")]
     StepIndex(usize),
     #[error(transparent)]
@@ -59,6 +69,10 @@ pub struct Healed {
     pub tokens: u64,
     pub cost_usd: f64,
 }
+
+/// Says why a step is irreversible, or None, from the step (target already located),
+/// the step before it (what has focus) and the page when the step was located.
+pub type Classify = dyn Fn(&Step, Option<&Step>, Option<&Snapshot>) -> Option<String> + Send + Sync;
 
 /// Standalone mode escalates to a model here; host mode returns None so the request goes
 /// back to the host, which later calls `apply_heals`.
@@ -97,11 +111,15 @@ pub struct ReplayReport {
 }
 
 enum StepResult {
-    Passed,
+    Passed {
+        /// The step was confirmed as irreversible.
+        gated: bool,
+    },
     Denied,
     Failed {
         /// True when the action ran but the step postcondition did not hold.
         postcondition: bool,
+        gated: bool,
         reason: String,
     },
 }
@@ -111,6 +129,7 @@ pub struct Replayer<'a> {
     confirm: &'a dyn Confirm,
     heal: &'a dyn HealHook,
     store: &'a FlowStore,
+    classify: &'a Classify,
     timeout: Duration,
     poll: Duration,
 }
@@ -121,12 +140,14 @@ impl<'a> Replayer<'a> {
         confirm: &'a dyn Confirm,
         heal: &'a dyn HealHook,
         store: &'a FlowStore,
+        classify: &'a Classify,
     ) -> Self {
         Self {
             browser,
             confirm,
             heal,
             store,
+            classify,
             timeout: DEFAULT_TIMEOUT,
             poll: DEFAULT_POLL,
         }
@@ -155,6 +176,16 @@ impl<'a> Replayer<'a> {
                 Err(e) => return Err(e),
             }
         }
+        // Checked on every value, used or not: a later edit could start using it.
+        let mut unsafe_vars: Vec<String> = vars
+            .iter()
+            .filter(|(_, v)| v.contains("{{"))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !unsafe_vars.is_empty() {
+            unsafe_vars.sort();
+            return Err(ReplayError::UnsafeVars(unsafe_vars));
+        }
         if !missing.is_empty() {
             return Err(ReplayError::MissingVars(missing.into_iter().collect()));
         }
@@ -172,7 +203,7 @@ impl<'a> Replayer<'a> {
         let patched = if heals.is_empty() {
             None
         } else {
-            Some(apply_heals(self.store, &flow.id, heals).await)
+            Some(apply_heals(self.store, &flow.id, flow.version, heals, self.classify).await)
         };
         run.finished_at = Some(now());
         match &result {
@@ -203,13 +234,24 @@ impl<'a> Replayer<'a> {
         heals: &mut Vec<(usize, Step)>,
     ) -> Result<Outcome, ReplayError> {
         for (i, (stored, step)) in flow.steps.iter().zip(steps).enumerate() {
-            let (failed, reason) = match self.step(step).await? {
-                StepResult::Passed => continue,
+            let prev = i.checked_sub(1).and_then(|p| steps.get(p));
+            let (failed, reason) = match self.step(step, prev).await? {
+                StepResult::Passed { .. } => continue,
                 StepResult::Denied => return Ok(Outcome::Denied { step_index: i }),
                 StepResult::Failed {
                     postcondition,
+                    gated,
                     reason,
-                } => (step.postcondition.clone().filter(|_| postcondition), reason),
+                } => {
+                    let failed = step.postcondition.clone().filter(|_| postcondition);
+                    if postcondition && gated {
+                        // The irreversible action already ran; acting again could repeat it.
+                        let reason = format!("{reason} after an irreversible action; not retried");
+                        let req = self.request(i, stored.clone(), failed, reason).await?;
+                        return Ok(Outcome::NeedsHeal(Box::new(req)));
+                    }
+                    (failed, reason)
+                }
             };
             let req = self.request(i, stored.clone(), failed, reason).await?;
             let Some(healed) = self.heal.heal(&req).await? else {
@@ -222,12 +264,16 @@ impl<'a> Replayer<'a> {
             let mut fixed = healed.step;
             fixed.irreversible |= stored.irreversible;
             let live = substitute(&fixed, vars)?;
-            match self.step(&live).await? {
-                StepResult::Passed => heals.push((i, fixed)),
+            match self.step(&live, prev).await? {
+                StepResult::Passed { gated } => {
+                    fixed.irreversible |= gated;
+                    heals.push((i, fixed));
+                }
                 StepResult::Denied => return Ok(Outcome::Denied { step_index: i }),
                 StepResult::Failed {
                     postcondition,
                     reason,
+                    ..
                 } => {
                     let failed = live.postcondition.clone().filter(|_| postcondition);
                     let req = self.request(i, fixed, failed, reason).await?;
@@ -238,10 +284,12 @@ impl<'a> Replayer<'a> {
         Ok(Outcome::Done)
     }
 
-    /// Locates, confirms if irreversible, acts, then checks the postcondition.
-    async fn step(&self, step: &Step) -> Result<StepResult, ReplayError> {
+    /// Locates, confirms if irreversible, acts, then checks the postcondition. `prev` is the
+    /// step before it (live), for the classifier.
+    async fn step(&self, step: &Step, prev: Option<&Step>) -> Result<StepResult, ReplayError> {
         let mut action = step.action.clone();
         let mut matched = None;
+        let mut snap = None;
         if let Some(target) = target_mut(&mut action) {
             let locators = match (&step.locators[..], &*target) {
                 ([], Target::Locator(l)) => vec![l.clone()],
@@ -249,22 +297,31 @@ impl<'a> Replayer<'a> {
                 ([], Target::Ref(_)) => vec![],
                 (ls, _) => ls.to_vec(),
             };
-            let Some(found) = self.locate(&locators).await? else {
+            let Some((found, page)) = self.locate(&locators).await? else {
                 return Ok(StepResult::Failed {
                     postcondition: false,
+                    gated: false,
                     reason: "no locator matched".into(),
                 });
             };
             matched = locators.get(found.index).cloned();
             *target = found.target;
+            snap = Some(page);
         }
-        if step.irreversible {
+        let live = Step {
+            action: action.clone(),
+            ..step.clone()
+        };
+        let classified = (self.classify)(&live, prev, snap.as_ref());
+        let gated = step.irreversible || classified.is_some();
+        if gated {
             let req = ConfirmRequest {
                 summary: summary(&step.action, matched.as_ref()),
                 origin: origin(&self.browser.url().await?),
                 reason: step
                     .note
                     .clone()
+                    .or(classified)
                     .unwrap_or_else(|| "irreversible step".into()),
             };
             if self.confirm.confirm(&req).await? == Decision::Deny {
@@ -274,7 +331,8 @@ impl<'a> Replayer<'a> {
         if let Err(e) = self.browser.act(&action).await {
             return Ok(StepResult::Failed {
                 postcondition: false,
-                reason: format!("action failed: {e}"),
+                gated,
+                reason: format!("action failed: {}", error_kind(&e)),
             });
         }
         if let Some(cond) = &step.postcondition
@@ -282,20 +340,26 @@ impl<'a> Replayer<'a> {
         {
             return Ok(StepResult::Failed {
                 postcondition: true,
+                gated,
                 reason: "postcondition failed".into(),
             });
         }
-        Ok(StepResult::Passed)
+        Ok(StepResult::Passed { gated })
     }
 
-    /// Snapshot + resolve until an element is found or the step times out.
-    async fn locate(&self, locators: &[Locator]) -> Result<Option<Located>, ReplayError> {
+    /// Snapshot + resolve until an element is found or the step times out. Returns the
+    /// snapshot it was found in, too.
+    async fn locate(
+        &self,
+        locators: &[Locator],
+    ) -> Result<Option<(Located, Snapshot)>, ReplayError> {
         if locators.is_empty() {
             return Ok(None);
         }
         self.poll_until(async || {
             let snap = self.browser.snapshot(&SnapshotOpts::default()).await?;
-            Ok(resolve(self.browser, &snap, locators).await?)
+            let found = resolve(self.browser, &snap, locators).await?;
+            Ok(found.map(|f| (f, snap)))
         })
         .await
     }
@@ -342,20 +406,47 @@ impl<'a> Replayer<'a> {
     }
 }
 
-/// Replaces steps by index in the current version and saves the result as a new version.
+/// Replaces steps by index in `version` (the version the run replayed) and saves the
+/// result as the next version. Fails with `StoreError::VersionConflict` if the flow has
+/// moved on since. A replaced step keeps the old step's irreversible flag and is
+/// re-classified, so a heal can never drop a confirmation.
 pub async fn apply_heals(
     store: &FlowStore,
     flow_id: &str,
+    version: u32,
     heals: Vec<(usize, Step)>,
+    classify: &Classify,
 ) -> Result<Flow, ReplayError> {
     let mut flow = store
-        .get(flow_id)
+        .get_version(flow_id, version)
         .await?
         .ok_or_else(|| StoreError::NotFound(flow_id.into()))?;
-    for (i, step) in heals {
-        *flow.steps.get_mut(i).ok_or(ReplayError::StepIndex(i))? = step;
+    for (i, mut step) in heals {
+        let old = flow.steps.get(i).ok_or(ReplayError::StepIndex(i))?;
+        step.irreversible |= old.irreversible;
+        let prev = i.checked_sub(1).and_then(|p| flow.steps.get(p));
+        step.irreversible |= classify(&step, prev, None).is_some();
+        flow.steps[i] = step;
     }
-    Ok(store.patch(flow_id, flow.steps).await?)
+    Ok(store.patch_if(flow_id, version, flow.steps).await?)
+}
+
+/// What kind of error an action hit, without its message: messages can carry resolved
+/// values (a filled secret, a vault file path) and this text is stored and sent to models.
+fn error_kind(e: &bagent_core::Error) -> String {
+    use bagent_core::Error as E;
+    match e {
+        E::Parse(_) => "parse error".into(),
+        E::Locator(_) => "invalid locator".into(),
+        E::Cdp { code, .. } => format!("cdp error {code}"),
+        E::Transport(_) => "transport error".into(),
+        E::Timeout(_) => "timed out".into(),
+        E::NotFound(_) => "element not found".into(),
+        E::Denied(_) => "denied".into(),
+        E::Io(_) => "io error".into(),
+        E::Json(_) => "json error".into(),
+        E::Other(_) => "error".into(),
+    }
 }
 
 fn target_mut(action: &mut Action) -> Option<&mut Target> {

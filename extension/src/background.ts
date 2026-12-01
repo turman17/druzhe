@@ -25,6 +25,7 @@ const store: Store = {
     return typeof token === "string" ? token : undefined;
   },
   setToken: (token) => chrome.storage.local.set({ token }),
+  clearToken: () => chrome.storage.local.remove("token"),
 };
 
 async function getPort(): Promise<number> {
@@ -63,7 +64,8 @@ export type PopupRequest =
   | { kind: "get_state" }
   | { kind: "attach_tab"; tabId: number }
   | { kind: "detach_tab" }
-  | { kind: "set_port"; port: number };
+  | { kind: "set_port"; port: number }
+  | { kind: "forget_pairing" };
 
 export interface PopupState {
   status: ConnStatus;
@@ -71,6 +73,7 @@ export interface PopupState {
   paired: boolean;
   pairCode?: string;
   tabId?: number;
+  authed?: boolean;
 }
 
 async function popupState(): Promise<PopupState> {
@@ -93,6 +96,10 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
     case "set_port":
       await chrome.storage.local.set({ port: req.port });
       conn.connect(relayUrl(req.port));
+      break;
+    case "forget_pairing":
+      await router.forgetPairing();
+      conn.connect(relayUrl(await getPort()));
       break;
   }
   return popupState();

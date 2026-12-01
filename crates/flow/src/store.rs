@@ -17,6 +17,8 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("flow not found: {0}")]
     NotFound(String),
+    #[error("flow {id} is no longer at version {expected}")]
+    VersionConflict { id: String, expected: u32 },
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -156,21 +158,52 @@ impl FlowStore {
 
     /// Replaces the steps as a new version; the previous version stays readable.
     pub async fn patch(&self, id: &str, steps: Vec<Step>) -> Result<Flow> {
+        self.bump(id, None, &steps).await
+    }
+
+    /// Like `patch`, but only if the flow is still at `expected`; a concurrent edit or
+    /// patch gives `VersionConflict` and nothing is written.
+    pub async fn patch_if(&self, id: &str, expected: u32, steps: Vec<Step>) -> Result<Flow> {
+        self.bump(id, Some(expected), &steps).await
+    }
+
+    async fn bump(&self, id: &str, expected: Option<u32>, steps: &[Step]) -> Result<Flow> {
         let mut tx = self.pool.begin().await?;
-        let current: Option<u32> = sqlx::query_scalar("SELECT version FROM flows WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let version = current.ok_or_else(|| StoreError::NotFound(id.into()))? + 1;
-        sqlx::query("UPDATE flows SET version = ?, updated_at = MAX(updated_at, ?) WHERE id = ?")
-            .bind(version)
+        // The bump is the transaction's first statement, so it takes the write lock at once:
+        // no read-then-write race between concurrent patches.
+        let version: Option<u32> = match expected {
+            None => sqlx::query_scalar(
+                "UPDATE flows SET version = version + 1, updated_at = MAX(updated_at, ?)
+                 WHERE id = ? RETURNING version",
+            )
+            .bind(now())
+            .bind(id),
+            Some(v) => sqlx::query_scalar(
+                "UPDATE flows SET version = version + 1, updated_at = MAX(updated_at, ?)
+                 WHERE id = ? AND version = ? RETURNING version",
+            )
             .bind(now())
             .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        insert_steps(&mut tx, id, version, &steps).await?;
+            .bind(v),
+        }
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(version) = version else {
+            let exists: Option<u32> = sqlx::query_scalar("SELECT version FROM flows WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            return Err(match (exists, expected) {
+                (Some(_), Some(expected)) => StoreError::VersionConflict {
+                    id: id.into(),
+                    expected,
+                },
+                _ => StoreError::NotFound(id.into()),
+            });
+        };
+        insert_steps(&mut tx, id, version, steps).await?;
         tx.commit().await?;
-        self.get(id)
+        self.get_version(id, version)
             .await?
             .ok_or_else(|| StoreError::NotFound(id.into()))
     }
@@ -473,6 +506,46 @@ mod tests {
             s.patch("nope", vec![]).await,
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn patch_if_rejects_a_stale_version() {
+        let s = store().await;
+        let f = flow("f1", "apply", &[]);
+        s.insert(&f).await.unwrap();
+        s.patch("f1", vec![step("#b")]).await.unwrap();
+        assert!(matches!(
+            s.patch_if("f1", 1, vec![step("#c")]).await,
+            Err(StoreError::VersionConflict { expected: 1, .. })
+        ));
+        let current = s.get("f1").await.unwrap().unwrap();
+        assert_eq!((current.version, current.steps), (2, vec![step("#b")]));
+        let patched = s.patch_if("f1", 2, vec![step("#c")]).await.unwrap();
+        assert_eq!(patched.version, 3);
+        assert!(matches!(
+            s.patch_if("nope", 1, vec![]).await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_patches_each_get_a_version() {
+        let dir = std::env::temp_dir().join(format!("bagent-flow-cc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("flows.db").display());
+        let s = FlowStore::open(&url).await.unwrap();
+        s.insert(&flow("f1", "apply", &[])).await.unwrap();
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let s = s.clone();
+                tokio::spawn(async move { s.patch("f1", vec![step(&format!("#{i}"))]).await })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert_eq!(s.get("f1").await.unwrap().unwrap().version, 9);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
