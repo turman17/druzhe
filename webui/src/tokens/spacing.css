@@ -1,0 +1,16 @@
+/* browser-agent — spacing, radius, layout. 4px base, tight mechanical radii. */
+:root {
+  --space-1: 2px;  --space-2: 4px;  --space-3: 6px;  --space-4: 8px;
+  --space-5: 12px; --space-6: 16px; --space-7: 20px; --space-8: 24px;
+  --space-9: 32px; --space-10: 40px;
+
+  --r-xs: 3px;
+  --r-sm: 5px;
+  --r-md: 7px;
+  --r-lg: 10px;
+  --r-pill: 999px;
+
+  --container-max: 1320px;
+  --topbar-h: 52px;
+  --nav-w: 208px;
+}

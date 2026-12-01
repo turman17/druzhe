@@ -1,0 +1,98 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const v = require('../src/lib/view.js');
+
+test('money and token formatting', () => {
+  assert.equal(v.fmtUsd(0), '$0');
+  assert.equal(v.fmtUsd(0.0042), '$0.0042');
+  assert.equal(v.fmtUsd(0.191), '$0.19');
+  assert.equal(v.fmtUsd(1234.5), '$1,235');
+  assert.equal(v.fmtTokens(950), '950');
+  assert.equal(v.fmtTokens(15826), '15.8k');
+  assert.equal(v.fmtTokens(2000), '2k');
+  assert.equal(v.fmtTokens(1500000), '1.5M');
+  assert.equal(v.fmtMs(640), '640ms');
+  assert.equal(v.fmtMs(2140), '2.1s');
+  assert.equal(v.fmtAgo(100, 145), '45s ago');
+  assert.equal(v.fmtAgo(0, 145), '–');
+  assert.equal(v.fmtAgo(100, 100 + 3 * 86400), '3d ago');
+});
+
+test('action labels follow core::Action serde', () => {
+  assert.equal(v.actionLabel({ action: 'click', target: { ref: 'e4' } }), 'click @e4');
+  assert.equal(v.actionLabel({ action: 'fill', target: { locator: { role: 'textbox', name: 'Email' } }, value: '{{profile.email}}' }),
+    'fill textbox "Email" ← {{profile.email}}');
+  assert.equal(v.actionLabel({ action: 'scroll', dy: 400 }), 'scroll 0,400');
+  assert.equal(v.actionLabel({ action: 'wait', cond: 'load' }), 'wait load');
+  assert.equal(v.actionLabel({ action: 'wait', cond: { until: { url_matches: '*/done' } } }), 'wait until url ~ */done');
+  assert.equal(v.actionLabel({ action: 'check', target: { locator: { label: 'Agree' } }, checked: false }), 'uncheck label "Agree"');
+});
+
+test('postcondition labels nest', () => {
+  const pc = { all: [{ element_absent: { css: '.spinner' } }, { any: [{ text_contains: { text: 'Thanks' } }, { value_equals: { target: { css: '#q' }, value: 'x' } }] }] };
+  assert.equal(v.postconditionLabel(pc), 'all(absent css .spinner & any(text "Thanks" | css #q = "x"))');
+});
+
+test('placeholders finds vars and profile refs once, in order', () => {
+  const a = { action: 'fill', target: { locator: { label: '%field%' } }, value: '{{profile.email}} %cv% {{ profile.email }} %cv%' };
+  assert.deepEqual(v.placeholders(a), ['%field%', '{{profile.email}}', '%cv%', '{{ profile.email }}']);
+  assert.deepEqual(v.placeholders({ url: 'https://x.test/50%off' }), []);
+});
+
+test('totals and replay share', () => {
+  const steps = [{ tier: 'replay' }, { tier: 'cheap', input_tokens: 10, output_tokens: 2, cost_usd: 0.001 }, { tier: 'top', input_tokens: 5, output_tokens: 1, cost_usd: 0.01 }];
+  assert.deepEqual(v.sumTotals(steps), { llm_calls: 2, input_tokens: 15, output_tokens: 3, cost_usd: 0.011 });
+  assert.equal(v.replayShare({ replay_steps: 3, llm_steps: 1 }), 0.75);
+  assert.equal(v.replayShare({ replay_steps: 0, llm_steps: 0 }), null);
+  assert.deepEqual(v.usageTotals([{ runs: 1, cost_usd: 1 }, { runs: 2, cost_usd: 0.5, replay_steps: 4 }]),
+    { runs: 3, llm_calls: 0, input_tokens: 0, output_tokens: 0, cost_usd: 1.5, replay_steps: 4, llm_steps: 0 });
+});
+
+test('audit filter', () => {
+  const e = [
+    { id: 1, at: 10, run_id: 'r1', kind: 'action', origin: 'https://a.test', summary: 'click Submit', outcome: 'ok' },
+    { id: 2, at: 20, run_id: 'r2', kind: 'confirm', origin: 'https://b.test', summary: 'publish', outcome: 'denied' },
+  ];
+  assert.deepEqual(v.filterAudit(e, { q: 'B.TEST' }).map((x) => x.id), [2]);
+  assert.deepEqual(v.filterAudit(e, { kind: 'action' }).map((x) => x.id), [1]);
+  assert.deepEqual(v.filterAudit(e, { outcome: 'denied', run_id: 'r2' }).map((x) => x.id), [2]);
+  assert.deepEqual(v.filterAudit(e, { since: '15' }).map((x) => x.id), [2]);
+  assert.equal(v.filterAudit(e, {}).length, 2);
+});
+
+test('settings validation: env refs only, tiers point at known providers', () => {
+  assert.ok(v.validKeyRef('env:ANTHROPIC_API_KEY'));
+  assert.ok(v.validKeyRef(null));
+  assert.ok(v.validKeyRef(''));
+  assert.ok(!v.validKeyRef('sk-ant-123'));
+  assert.ok(!v.validKeyRef('env:'));
+  const ok = { providers: [{ id: 'a', api_key: 'env:A' }], tiers: { cheap: 'a/haiku', top: 'auto', vision: 'auto' } };
+  assert.deepEqual(v.settingsErrors(ok), {});
+  const bad = { providers: [{ id: 'a', api_key: 'sk-raw' }, { id: 'a', api_key: null }], tiers: { cheap: 'b/x', top: 'a', vision: 'auto' } };
+  assert.deepEqual(Object.keys(v.settingsErrors(bad)).sort(), ['key:a', 'provider:a', 'tier:cheap', 'tier:top']);
+});
+
+test('applyEvent updates live state immutably', () => {
+  const s0 = { run: { id: 'r1', status: 'running', steps: [{ n: 1, status: 'ok' }], totals: {} }, confirmations: [], connection: null };
+  const s1 = v.applyEvent(s0, 'run_step', { run_id: 'r1', step: { n: 2, status: 'running' } });
+  const s2 = v.applyEvent(s1, 'run_step', { run_id: 'r1', step: { n: 2, status: 'ok' } });
+  assert.deepEqual(s2.run.steps.map((s) => [s.n, s.status]), [[1, 'ok'], [2, 'ok']]);
+  assert.equal(s0.run.steps.length, 1);
+  assert.equal(v.applyEvent(s2, 'run_step', { run_id: 'other', step: { n: 9 } }), s2);
+  const s3 = v.applyEvent(s2, 'run_status', { run_id: 'r1', status: 'waiting_confirm', totals: { llm_calls: 3 }, has_screenshot: true });
+  assert.equal(s3.run.status, 'waiting_confirm');
+  assert.equal(s3.run.has_screenshot, true);
+  assert.equal(v.applyEvent(s3, 'run_status', { run_id: 'r9', status: 'running' }).stale, true);
+  const s4 = v.applyEvent(s3, 'confirmation', { id: 'c1' });
+  assert.equal(v.applyEvent(s4, 'confirmation', { id: 'c1' }).confirmations.length, 1);
+  assert.equal(v.applyEvent(s4, 'confirmation_resolved', { id: 'c1', decision: 'deny' }).confirmations.length, 0);
+  assert.deepEqual(v.applyEvent(s4, 'connection', { status: 'connected' }).connection, { status: 'connected' });
+  assert.equal(v.applyEvent(s4, 'unknown', {}), s4);
+});
+
+test('tone covers every status the API sends', () => {
+  for (const s of ['running', 'waiting_confirm', 'done', 'failed', 'stopped', 'ok', 'healed', 'denied', 'approved', 'blocked', 'connected', 'disconnected']) {
+    assert.notEqual(v.tone(s), undefined);
+  }
+  assert.equal(v.tone('nope'), 'off');
+});

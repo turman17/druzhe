@@ -1,0 +1,194 @@
+/* Shell: nav + top bar, URL routing (?page=&flow=), theme, live state fed by /api/events, boot. */
+(function () {
+  const { Dot, Button } = window.BA.ui;
+  const { applyEvent, tone } = window.BA.view;
+  const P = window.BA.pages;
+
+  const PAGES = [
+    { id: 'live', label: 'Live run', glyph: '▶', C: P.LiveRun },
+    { id: 'confirm', label: 'Confirmations', glyph: '⚠', C: P.Confirmations },
+    { id: 'flows', label: 'Flows', glyph: '↻', C: P.Flows },
+    { id: 'audit', label: 'Audit log', glyph: '≡', C: P.Audit },
+    { id: 'usage', label: 'Usage', glyph: '$', C: P.Usage },
+    { id: 'settings', label: 'Settings', glyph: '⚙', C: P.Settings },
+    { id: 'connection', label: 'Connection', glyph: '⇄', C: P.Connection },
+  ];
+
+  function store(kind) {
+    try { return window[kind]; } catch (e) { return null; }
+  }
+
+  function readTheme() {
+    try { const t = localStorage.getItem('ba-theme'); if (t === 'light' || t === 'dark') return t; } catch (e) { /* blocked */ }
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+
+  function readRoute() {
+    const q = new URLSearchParams(location.search);
+    const page = PAGES.some((p) => p.id === q.get('page')) ? q.get('page') : 'live';
+    const params = {};
+    if (q.get('flow')) params.flow = q.get('flow');
+    return { page, params };
+  }
+
+  function writeRoute(page, params) {
+    const q = new URLSearchParams(location.search);
+    for (const k of ['page', 'flow']) q.delete(k);
+    if (page !== 'live') q.set('page', page);
+    for (const [k, v] of Object.entries(params || {})) q.set(k, v);
+    const s = q.toString();
+    history.pushState(null, '', location.pathname + (s ? '?' + s : ''));
+  }
+
+  function Banner({ link }) {
+    const msg = {
+      offline: <span>dashboard server offline — start it with <code>bagent ui</code></span>,
+      stale: <span>this tab's token was rejected — open the fresh URL printed by <code>bagent ui</code></span>,
+      notoken: <span>no token — open the URL printed by <code>bagent ui</code>, or add <code>?mock=1</code> for a demo</span>,
+    }[link];
+    if (!msg) return null;
+    return (
+      <div className="ba-toast" data-tone="danger" role="status" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <Dot tone="danger" />{msg}
+      </div>
+    );
+  }
+
+  function App({ api, mock, hasToken }) {
+    const [route, setRoute] = React.useState(readRoute);
+    const [theme, setTheme] = React.useState(readTheme);
+    const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null });
+    const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
+    const [toastMsg, setToastMsg] = React.useState(null);
+
+    const toast = React.useCallback((text, t) => {
+      setToastMsg({ text, tone: t, at: Date.now() });
+    }, []);
+    React.useEffect(() => {
+      if (!toastMsg) return undefined;
+      const id = setTimeout(() => setToastMsg(null), toastMsg.tone === 'danger' ? 6000 : 3200);
+      return () => clearTimeout(id);
+    }, [toastMsg]);
+
+    React.useEffect(() => {
+      document.documentElement.dataset.theme = theme;
+      try { localStorage.setItem('ba-theme', theme); } catch (e) { /* blocked */ }
+    }, [theme]);
+
+    React.useEffect(() => {
+      const onPop = () => setRoute(readRoute());
+      window.addEventListener('popstate', onPop);
+      return () => window.removeEventListener('popstate', onPop);
+    }, []);
+
+    const loadLive = React.useCallback(async () => {
+      try {
+        const [run, confirmations, connection] = await Promise.all([api.currentRun(), api.confirmations(), api.connection()]);
+        setLive({ run, confirmations, connection });
+      } catch (e) {
+        setLink(e.status === 401 || e.status === 403 ? 'stale' : 'offline');
+      }
+    }, [api]);
+
+    React.useEffect(() => {
+      if (link === 'notoken') return undefined;
+      loadLive();
+      const sub = api.events(
+        (type, data) => setLive((s) => applyEvent(s, type, data)),
+        (err) => {
+          if (!err) { setLink((l) => { if (l === 'offline') loadLive(); return 'ok'; }); return; }
+          setLink(err.status === 401 || err.status === 403 ? 'stale' : 'offline');
+        },
+      );
+      return () => sub.close();
+    }, [api, loadLive]);
+
+    // A run_status for a run we don't hold means a new run started: fetch it.
+    React.useEffect(() => {
+      if (!live.stale) return;
+      api.currentRun().then((run) => setLive((s) => ({ ...s, run, stale: false })), () => setLive((s) => ({ ...s, stale: false })));
+    }, [api, live.stale]);
+
+    const go = (page, params) => {
+      writeRoute(page, params);
+      setRoute({ page, params: params || {} });
+      window.scrollTo(0, 0);
+    };
+    const setParams = (params) => go(route.page, params);
+    const current = PAGES.find((p) => p.id === route.page);
+    const Page = current.C;
+    const pending = live.confirmations.length;
+    const run = live.run;
+    const conn = live.connection;
+
+    return (
+      <div className="ba-shell">
+        <nav className="ba-nav" aria-label="Pages">
+          <div className="ba-brand" style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '4px 10px 16px' }}>
+            <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="none" stroke="var(--accent)" strokeWidth="2" />
+              <path d="M6 15.5l3.5-4 3 2.5 5.5-7" fill="none" stroke="var(--text-hi)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              <circle cx="18" cy="7" r="1.8" fill="var(--accent)" />
+            </svg>
+            <span style={{ fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 16, letterSpacing: '-0.02em' }}>browser-agent</span>
+          </div>
+          {PAGES.map((p) => (
+            <button key={p.id} type="button" className="ba-nav-item" aria-current={p.id === route.page ? 'page' : undefined} onClick={() => go(p.id)}>
+              <span className="glyph" aria-hidden="true">{p.glyph}</span>{p.label}
+              {p.id === 'confirm' && pending > 0 && <span className="count" style={{ color: 'var(--warn)' }}>{pending}</span>}
+              {p.id === 'live' && run && (run.status === 'running' || run.status === 'waiting_confirm') && <span className="count"><Dot tone={tone(run.status)} pulse={run.status === 'running'} /></span>}
+            </button>
+          ))}
+        </nav>
+        <div className="ba-main">
+          <header className="ba-topbar">
+            <span className="mono" style={{ fontSize: 'var(--fs-micro)', color: 'var(--text-lo)', border: '1px solid var(--border-hairline)', borderRadius: 'var(--r-xs)', padding: '1px 6px' }}>{mock ? 'mock data' : location.host || 'file'}</span>
+            {conn && (
+              <button type="button" className="ba-btn ghost sm" onClick={() => go('connection')} title="Chrome connection">
+                <Dot tone={tone(conn.status)} />chrome {conn.status}
+              </button>
+            )}
+            {run && (
+              <button type="button" className="ba-btn ghost sm" onClick={() => go('live')} style={{ minWidth: 0, maxWidth: 360 }} title={run.task}>
+                <Dot tone={tone(run.status)} pulse={run.status === 'running'} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{run.task}</span>
+              </button>
+            )}
+            <span style={{ marginLeft: 'auto' }} />
+            {pending > 0 && <Button size="sm" variant="primary" onClick={() => go('confirm')}>{pending} to confirm</Button>}
+            <Button size="sm" variant="ghost" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label="Toggle theme" title="Toggle light/dark">{theme === 'dark' ? '◐ light' : '◑ dark'}</Button>
+          </header>
+          <Page api={api} live={live} go={go} toast={toast} params={route.params} setParams={setParams} />
+        </div>
+        {link !== 'ok' ? <Banner link={link} /> : toastMsg && (
+          <div className="ba-toast ba-row-in" data-tone={toastMsg.tone} role="status" key={toastMsg.at}>{toastMsg.text}</div>
+        )}
+      </div>
+    );
+  }
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('failed to load ' + src));
+      document.head.appendChild(s);
+    });
+  }
+
+  async function boot() {
+    document.documentElement.dataset.theme = readTheme();
+    const mock = new URLSearchParams(location.search).get('mock') === '1';
+    let fetchImpl;
+    if (mock) {
+      await loadScript('mock-data.js');
+      fetchImpl = window.BA.mock.createMockFetch(window.BA_MOCK_DATA);
+    }
+    const token = mock ? '' : window.BA.api.readToken(location, store('sessionStorage'), history);
+    const api = window.BA.api.createClient({ token, fetch: fetchImpl });
+    ReactDOM.createRoot(document.getElementById('root')).render(<App api={api} mock={mock} hasToken={!!token} />);
+  }
+
+  boot();
+})();

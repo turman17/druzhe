@@ -1,0 +1,106 @@
+[
+  {
+    "event": "run_step",
+    "data": {
+      "run_id": "r-7f3a2c",
+      "step": {
+        "n": 8,
+        "at": 1764590456,
+        "tier": "cheap",
+        "model": "anthropic/claude-haiku-5-5",
+        "action": {
+          "action": "fill",
+          "target": {
+            "ref": "e15"
+          },
+          "value": "{{profile.phone}}"
+        },
+        "summary": "phone from vault",
+        "status": "running",
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0,
+        "duration_ms": null
+      }
+    }
+  },
+  {
+    "event": "run_step",
+    "data": {
+      "run_id": "r-7f3a2c",
+      "step": {
+        "n": 8,
+        "at": 1764590456,
+        "tier": "cheap",
+        "model": "anthropic/claude-haiku-5-5",
+        "action": {
+          "action": "fill",
+          "target": {
+            "ref": "e15"
+          },
+          "value": "{{profile.phone}}"
+        },
+        "summary": "phone from vault",
+        "status": "ok",
+        "input_tokens": 1711,
+        "output_tokens": 52,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0019,
+        "duration_ms": 720
+      }
+    },
+    "delay_ms": 1800
+  },
+  {
+    "event": "run_status",
+    "data": {
+      "run_id": "r-7f3a2c",
+      "status": "running",
+      "totals": {
+        "llm_calls": 6,
+        "input_tokens": 17537,
+        "output_tokens": 667,
+        "cost_usd": 0.0459
+      }
+    }
+  },
+  {
+    "event": "run_step",
+    "data": {
+      "run_id": "r-7f3a2c",
+      "step": {
+        "n": 9,
+        "at": 1764590463,
+        "tier": "top",
+        "model": "anthropic/claude-sonnet-5-5",
+        "action": {
+          "action": "click",
+          "target": {
+            "ref": "e31"
+          }
+        },
+        "summary": "submit application — needs your confirmation",
+        "status": "waiting_confirm",
+        "input_tokens": 3980,
+        "output_tokens": 120,
+        "cache_read_tokens": 2388,
+        "cost_usd": 0.0137,
+        "duration_ms": 1460
+      }
+    }
+  },
+  {
+    "event": "run_status",
+    "data": {
+      "run_id": "r-7f3a2c",
+      "status": "waiting_confirm",
+      "totals": {
+        "llm_calls": 7,
+        "input_tokens": 21517,
+        "output_tokens": 787,
+        "cost_usd": 0.0596
+      }
+    }
+  }
+]

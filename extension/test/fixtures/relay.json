@@ -1,0 +1,19 @@
+[
+  {"type": "hello", "token": "t", "ext_version": "0.1.0"},
+  {"type": "hello", "ext_version": "0.1.0"},
+  {"type": "pair", "code": "4821"},
+  {"type": "paired", "token": "t"},
+  {"type": "attach", "tab_id": 7},
+  {"type": "attached", "tab_id": 7},
+  {"type": "detached", "tab_id": 7, "reason": "canceled_by_user"},
+  {"type": "detached", "reason": "attach_failed: nope"},
+  {"type": "ping"},
+  {"type": "pong"},
+  {"type": "detach"},
+  {"type": "list_tabs"},
+  {"type": "tabs", "tabs": [{"id": 7, "url": "https://x.test/", "title": "X", "active": true}]},
+  {"type": "cdp", "id": 1, "method": "Runtime.evaluate", "params": {"expression": "1+1"}},
+  {"type": "cdp_result", "id": 1, "result": {"result": {"value": 2}}},
+  {"type": "cdp_result", "id": 2, "error": {"code": -32000, "message": "nope"}},
+  {"type": "cdp_event", "session_id": "S", "method": "Page.loadEventFired", "params": {"timestamp": 1.5}}
+]

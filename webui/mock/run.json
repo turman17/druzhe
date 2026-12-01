@@ -1,0 +1,175 @@
+{
+  "id": "r-7f3a2c",
+  "task": "Apply to Senior Platform Engineer at Acme (greenhouse) with my resume",
+  "status": "running",
+  "mode": "standalone",
+  "flow_id": null,
+  "started_at": 1764590400,
+  "ended_at": null,
+  "origin": "https://boards.greenhouse.io",
+  "totals": {
+    "llm_calls": 5,
+    "input_tokens": 15826,
+    "output_tokens": 615,
+    "cost_usd": 0.044
+  },
+  "steps": [
+    {
+      "n": 1,
+      "at": 1764590407,
+      "tier": "top",
+      "model": "anthropic/claude-sonnet-5-5",
+      "action": {
+        "action": "navigate",
+        "url": "https://boards.greenhouse.io/acme/jobs/4471"
+      },
+      "summary": "open posting",
+      "status": "ok",
+      "input_tokens": 4210,
+      "output_tokens": 312,
+      "cache_read_tokens": 2526,
+      "cost_usd": 0.0173,
+      "duration_ms": 2140
+    },
+    {
+      "n": 2,
+      "at": 1764590414,
+      "tier": "replay",
+      "model": null,
+      "action": {
+        "action": "fill",
+        "target": {
+          "locator": {
+            "label": "First Name"
+          }
+        },
+        "value": "{{profile.first_name}}"
+      },
+      "summary": "first name from vault",
+      "status": "ok",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_read_tokens": 0,
+      "cost_usd": 0,
+      "duration_ms": 160
+    },
+    {
+      "n": 3,
+      "at": 1764590421,
+      "tier": "replay",
+      "model": null,
+      "action": {
+        "action": "fill",
+        "target": {
+          "locator": {
+            "label": "Last Name"
+          }
+        },
+        "value": "{{profile.last_name}}"
+      },
+      "summary": "last name from vault",
+      "status": "ok",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_read_tokens": 0,
+      "cost_usd": 0,
+      "duration_ms": 140
+    },
+    {
+      "n": 4,
+      "at": 1764590428,
+      "tier": "cheap",
+      "model": "anthropic/claude-haiku-5-5",
+      "action": {
+        "action": "fill",
+        "target": {
+          "ref": "e14"
+        },
+        "value": "{{profile.email}}"
+      },
+      "summary": "email field (label changed, healed)",
+      "status": "healed",
+      "input_tokens": 1830,
+      "output_tokens": 64,
+      "cache_read_tokens": 0,
+      "cost_usd": 0.0021,
+      "duration_ms": 910
+    },
+    {
+      "n": 5,
+      "at": 1764590435,
+      "tier": "cheap",
+      "model": "anthropic/claude-haiku-5-5",
+      "action": {
+        "action": "upload",
+        "target": {
+          "ref": "e19"
+        },
+        "paths": [
+          "%cv%"
+        ]
+      },
+      "summary": "attach resume",
+      "status": "ok",
+      "input_tokens": 1902,
+      "output_tokens": 58,
+      "cache_read_tokens": 0,
+      "cost_usd": 0.0022,
+      "duration_ms": 1320
+    },
+    {
+      "n": 6,
+      "at": 1764590442,
+      "tier": "vision",
+      "model": "anthropic/claude-sonnet-5-5",
+      "action": {
+        "action": "select",
+        "target": {
+          "locator": {
+            "role": "combobox",
+            "name": "How did you hear about us?"
+          }
+        },
+        "values": [
+          "LinkedIn"
+        ]
+      },
+      "summary": "custom dropdown, needed a screenshot",
+      "status": "ok",
+      "input_tokens": 6120,
+      "output_tokens": 140,
+      "cache_read_tokens": 0,
+      "cost_usd": 0.0205,
+      "duration_ms": 3480
+    },
+    {
+      "n": 7,
+      "at": 1764590449,
+      "tier": "cheap",
+      "model": "anthropic/claude-haiku-5-5",
+      "action": {
+        "action": "check",
+        "target": {
+          "locator": {
+            "role": "checkbox",
+            "name": "I agree to the privacy notice"
+          }
+        },
+        "checked": true
+      },
+      "summary": "privacy consent",
+      "status": "ok",
+      "input_tokens": 1764,
+      "output_tokens": 41,
+      "cache_read_tokens": 0,
+      "cost_usd": 0.0019,
+      "duration_ms": 610
+    }
+  ],
+  "has_screenshot": true,
+  "snapshot": {
+    "url": "https://boards.greenhouse.io/acme/jobs/4471#app",
+    "title": "Job Application for Senior Platform Engineer at Acme",
+    "text": "- heading \"Senior Platform Engineer\" [level=1]\n- textbox \"First Name\" [ref=e11]: Ada\n- textbox \"Last Name\" [ref=e12]: Lovelace\n- textbox \"Email address\" [ref=e14]: ada@example.com\n- textbox \"Phone\" [ref=e15]\n- button \"Attach resume\" [ref=e19] (resume.pdf attached)\n- combobox \"How did you hear about us?\" [ref=e22]: LinkedIn\n- checkbox \"I agree to the privacy notice\" [ref=e27] [checked]\n- button \"Submit application\" [ref=e31]"
+  }
+}

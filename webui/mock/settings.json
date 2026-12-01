@@ -1,0 +1,39 @@
+{
+  "providers": [
+    {
+      "id": "anthropic",
+      "kind": "anthropic",
+      "base_url": null,
+      "api_key": "env:ANTHROPIC_API_KEY",
+      "key_present": true
+    },
+    {
+      "id": "openrouter",
+      "kind": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "env:OPENROUTER_API_KEY",
+      "key_present": false
+    },
+    {
+      "id": "ollama",
+      "kind": "ollama",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key": null,
+      "key_present": false
+    }
+  ],
+  "tiers": {
+    "cheap": "anthropic/claude-haiku-5-5",
+    "top": "anthropic/claude-sonnet-5-5",
+    "vision": "auto"
+  },
+  "allowlist": {
+    "default_origins": [
+      "https://boards.greenhouse.io",
+      "https://jobs.lever.co",
+      "https://medium.com",
+      "https://*.substack.com"
+    ],
+    "ask_on_new_origin": true
+  }
+}

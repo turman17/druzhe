@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>browser-agent</title>
+    <style>
+      body { font: 13px system-ui, sans-serif; width: 260px; margin: 12px; color: #1d1d1f; background: #fff; }
+      @media (prefers-color-scheme: dark) { body { color: #eee; background: #1e1e1e; } }
+      .row { display: flex; justify-content: space-between; margin: 6px 0; }
+      #status[data-state="open"] { color: #1a7f37; }
+      #status[data-state="closed"] { color: #cf222e; }
+      #pair { margin: 10px 0; padding: 8px; border: 1px solid #888; border-radius: 6px; text-align: center; }
+      #code { font: 600 22px ui-monospace, monospace; letter-spacing: 4px; }
+      button { width: 100%; margin-top: 8px; }
+      form { display: flex; gap: 6px; margin-top: 10px; }
+      form input { flex: 1; min-width: 0; }
+      form button { width: auto; margin: 0; }
+      #error { color: #cf222e; }
+    </style>
+  </head>
+  <body>
+    <div class="row"><span>Daemon</span><span id="status">…</span></div>
+    <div id="pair" hidden>
+      <div>Pairing code: check it matches the CLI</div>
+      <div id="code"></div>
+    </div>
+    <div class="row"><span>Attached tab</span><span id="tab">none</span></div>
+    <button id="toggle">Attach this tab</button>
+    <form id="port-form">
+      <label for="port">Port</label>
+      <input id="port" type="number" min="1" max="65535" />
+      <button type="submit">Save</button>
+    </form>
+    <div id="error"></div>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>
