@@ -897,6 +897,53 @@ async fn heal_hook_retargets_one_step_and_replay_patches_the_flow() {
 }
 
 #[tokio::test]
+async fn failed_heal_attempts_are_counted_in_the_report() {
+    // L18: the runs row only gets a Healed step's costs; the report has every call.
+    let llm = ScriptedLlm::new(&[
+        ("cannot", json!({"reason": "no such field"})),
+        ("cannot", json!({"reason": "no such field"})),
+        ("cannot", json!({"reason": "no such field"})),
+        ("cannot", json!({"reason": "no such field"})),
+    ]);
+    let (agent, store) = agent(&llm, Answer::new(Decision::Approve)).await;
+    store
+        .insert(&Flow {
+            id: "f1".into(),
+            name: "jobs apply".into(),
+            version: 1,
+            url_patterns: vec![format!("{FORM}*")],
+            vars: vec![],
+            steps: vec![Step {
+                action: Action::Click {
+                    target: Locator::role("button", "Gone").into(),
+                },
+                locators: vec![],
+                postcondition: None,
+                irreversible: false,
+                note: None,
+            }],
+            created_at: 0,
+            updated_at: 0,
+        })
+        .await
+        .unwrap();
+    let b = Arc::new(FakeBrowser::new(FORM, vec![form()]));
+    let r = agent
+        .run(b, &Task::new("jobs apply", "apply"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(r.status, RunStatus::Failed { .. }),
+        "{:?}",
+        r.status
+    );
+    assert_eq!(r.metrics.llm_calls, 4);
+    let row = store.runs("f1").await.unwrap().pop().unwrap();
+    assert_eq!(r.flow_run_id, row.id);
+    assert_eq!(row.llm_calls, 0, "the runs row drops failed heal attempts");
+}
+
+#[tokio::test]
 async fn heal_hook_is_usable_on_its_own() {
     let llm = ScriptedLlm::new(&[("click", json!({"ref": "e3"}))]);
     let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;

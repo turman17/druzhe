@@ -438,6 +438,7 @@
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       pair: (code) => request('POST', '/api/connection/pair', { code }),
+      unpair: () => request('POST', '/api/connection/unpair', {}),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
     };
   }
@@ -686,6 +687,13 @@
         const c = { ...live.connection, pairing_required: false, status: 'connected', extension: { paired: true, version: '0.1.0', last_seen: now() } };
         emit('connection', c);
         return json(200, c);
+      }],
+      ['POST', /^\/api\/connection\/unpair$/, () => {
+        const c = live.connection;
+        const next = { ...c, extension: c.extension && { ...c.extension, paired: false }, pairing_required: c.mode === 'extension' };
+        if (next.pairing_required) next.status = 'pairing';
+        emit('connection', next);
+        return json(200, next);
       }],
       ['POST', /^\/api\/connection\/tabs\/([^/]+)\/attach$/, (m) => {
         const c = live.connection;
@@ -2912,6 +2920,16 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       }
       setBusy(false);
     };
+    const forget = async () => {
+      setBusy(true);
+      try {
+        await api.unpair();
+        toast('pairing forgotten');
+      } catch (e) {
+        toast(e.message, 'danger');
+      }
+      setBusy(false);
+    };
     const attach = async id => {
       try {
         await api.attachTab(id);
@@ -2996,7 +3014,20 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }, "v", c.extension.version, " \xB7 seen ", fmtAgo(c.extension.last_seen))), (c.pairing_required || !(c.extension && c.extension.paired)) && /*#__PURE__*/React.createElement(Pairing, {
       api: api,
       toast: toast
-    }))), /*#__PURE__*/React.createElement(Card, {
+    }), c.extension && c.extension.paired && /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        flexWrap: 'wrap'
+      }
+    }, /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      onClick: forget,
+      disabled: busy
+    }, "Forget pairing"), /*#__PURE__*/React.createElement("span", {
+      className: "ba-hint"
+    }, "after reinstalling the extension, so it can pair again")))), /*#__PURE__*/React.createElement(Card, {
       title: "Tabs",
       meta: `${c.tabs.length}`,
       pad: false

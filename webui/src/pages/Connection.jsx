@@ -36,6 +36,11 @@
       try { await api.setConnectionMode(mode); } catch (e) { toast(e.message, 'danger'); }
       setBusy(false);
     };
+    const forget = async () => {
+      setBusy(true);
+      try { await api.unpair(); toast('pairing forgotten'); } catch (e) { toast(e.message, 'danger'); }
+      setBusy(false);
+    };
     const attach = async (id) => {
       try { await api.attachTab(id); } catch (e) { toast(e.message, 'danger'); }
     };
@@ -67,6 +72,12 @@
                   {c.extension && c.extension.version && <span className="mono" style={{ fontSize: 'var(--fs-micro)', color: 'var(--text-lo)' }}>v{c.extension.version} · seen {fmtAgo(c.extension.last_seen)}</span>}
                 </div>
                 {(c.pairing_required || !(c.extension && c.extension.paired)) && <Pairing api={api} toast={toast} />}
+                {c.extension && c.extension.paired && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Button size="sm" onClick={forget} disabled={busy}>Forget pairing</Button>
+                    <span className="ba-hint">after reinstalling the extension, so it can pair again</span>
+                  </div>
+                )}
               </div>
             )}
           </Card>

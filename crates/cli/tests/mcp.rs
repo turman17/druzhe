@@ -113,6 +113,7 @@ async fn initialize_list_tools_and_call() {
 #[derive(Clone, Default)]
 struct Approver {
     asked: Arc<AtomicUsize>,
+    messages: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ClientHandler for Approver {
@@ -130,10 +131,13 @@ impl ClientHandler for Approver {
 
     async fn create_elicitation(
         &self,
-        _: ElicitRequestParams,
+        p: ElicitRequestParams,
         _: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if let ElicitRequestParams::FormElicitationParams { message, .. } = p {
+            self.messages.lock().unwrap().push(message);
+        }
         Ok(ElicitResult::new(ElicitationAction::Accept).with_content(json!({"approve": true})))
     }
 }
@@ -193,6 +197,59 @@ async fn snapshot_act_and_save_against_chrome() {
     assert!(text(&r).contains("3 steps"), "{}", text(&r));
     let r = call(&c, "flow_list", json!({})).await;
     assert!(text(&r).contains("\"name\":\"form\""), "{}", text(&r));
+    c.cancel().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn config_upload_dirs_allow_uploads_and_the_confirm_names_the_file() {
+    // M6: guard.upload_dirs from config.toml reaches the attached tab; the user is asked
+    // with the file's name.
+    let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
+    let chrome = Chrome::launch(&bin, true).await.unwrap();
+    let dir = temp_dir("upl");
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("resume.pdf"), b"%PDF-1.4 test").unwrap();
+    std::fs::write(
+        dir.join("c/config.toml"),
+        format!(
+            "[chrome]\nmode = \"direct\"\n[guard]\nupload_dirs = [{:?}]\n",
+            files.display().to_string()
+        ),
+    )
+    .unwrap();
+    let approver = Approver::default();
+    let c = approver
+        .clone()
+        .serve(TokioChildProcess::new(command(&dir)).unwrap())
+        .await
+        .unwrap();
+    let r = call(&c, "attach", json!({"ws_url": chrome.ws_url()})).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let page = serve_html(
+        "<title>t</title><label>CV <input type=file id=cv \
+         onchange='document.title=this.files[0].name'></label>",
+    )
+    .await;
+    call(&c, "navigate", json!({"url": page})).await;
+    let path = files.join("resume.pdf").display().to_string();
+    let r = call(
+        &c,
+        "act",
+        json!({"action": "upload", "target": "#cv", "values": [path]}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let asked = approver.messages.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("resume.pdf"), "{asked:?}");
+    assert!(
+        !asked[0].contains(&files.display().to_string()),
+        "{asked:?}"
+    );
+    let r = call(&c, "snapshot", json!({})).await;
+    assert!(text(&r).contains("title: resume.pdf"), "{}", text(&r));
     c.cancel().await.unwrap();
 }
 

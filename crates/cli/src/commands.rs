@@ -353,6 +353,7 @@ impl Cmd {
             Cmd::Act { allow, verb } => Command::Act {
                 step: verb.to_action()?,
                 allow: allow.clone(),
+                generation: None,
             },
             Cmd::Read { target } => Command::Read {
                 target: target.as_deref().map(parse_target),
@@ -424,12 +425,30 @@ pub async fn run(cli: Cli) -> Result<i32> {
         Cmd::Bench { file, out } => return crate::bench::cli(&paths, file, out, cli.json).await,
         _ => {}
     }
-    let cmd = cli
+    let mut cmd = cli
         .cmd
         .to_command()?
         .ok_or_else(|| anyhow!("not a daemon command"))?;
+    // Refs come from this CLI's last snapshot; the daemon refuses them once anyone snapshots
+    // again (or the page navigates).
+    let seen = paths.runtime_dir.join("cli-snapshot.generation");
+    if let Command::Act {
+        step, generation, ..
+    } = &mut cmd
+        && matches!(step.target(), Some(Target::Ref(_)))
+    {
+        *generation = std::fs::read_to_string(&seen)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+    }
     let mut client = Client::connect_or_spawn(&paths).await?;
     let resp = client.call(cmd).await?;
+    if let (Cmd::Snapshot { .. }, Some(g)) = (
+        &cli.cmd,
+        resp.data.as_ref().and_then(|d| d["generation"].as_u64()),
+    ) {
+        std::fs::write(&seen, format!("{g}\n"))?;
+    }
     print_response(&cli.cmd, &resp, cli.json)
 }
 
@@ -570,14 +589,15 @@ mod tests {
                 step: Action::Click {
                     target: Ref(3).into()
                 },
-                allow: vec![]
+                allow: vec![],
+                generation: None,
             }
         );
     }
 
     #[test]
     fn act_targets_fall_back_to_css() {
-        let Command::Act { step, allow } =
+        let Command::Act { step, allow, .. } =
             cmd(&["act", "fill", "#email", "a@b.c", "--allow", "x.test,y.test"])
         else {
             panic!()
@@ -602,7 +622,8 @@ mod tests {
                     dx: 0,
                     dy: -200
                 },
-                allow: vec![]
+                allow: vec![],
+                generation: None,
             }
         );
         let Command::Act { step, .. } = cmd(&["act", "wait", "250"]) else {

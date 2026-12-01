@@ -22,10 +22,7 @@ use bagent_core::{
     SnapshotOpts, Step, Target, WaitCond,
 };
 use bagent_flow::{FlowStore, apply_heals};
-use bagent_guard::{
-    NativeDialogConfirm, PendingConfirm, TtyConfirm, clean, detect_captcha, irreversible_reason,
-    wrap_untrusted,
-};
+use bagent_guard::{PendingConfirm, clean, detect_captcha, irreversible_reason, wrap_untrusted};
 use bagent_page::diff_snapshots;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -70,6 +67,8 @@ fn interactive() -> SnapshotOpts {
 #[derive(Default)]
 struct Session {
     last: Option<Snapshot>,
+    /// Ref generation of `last`: acting on its refs after anyone snapshots again is refused.
+    generation: Option<u64>,
     /// URL before the first recorded step; `flow_save` starts the flow there.
     start: Option<String>,
     steps: Vec<Step>,
@@ -190,6 +189,11 @@ pub struct FlowSaveArgs {
     /// Var name -> value typed this session; the value becomes %name% in the flow.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    /// Replace the flow of this name; needs `version` (from flow_list).
+    #[serde(default)]
+    pub overwrite: bool,
+    /// The version being replaced; refused if the flow changed since.
+    pub version: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -343,7 +347,18 @@ impl Mcp {
     }
 
     fn forget_page(&self) {
-        lock(&self.session).last = None;
+        let mut s = lock(&self.session);
+        s.last = None;
+        s.generation = None;
+    }
+
+    /// Snapshots and remembers the page (and its ref generation) as the one the host saw.
+    /// Returns it, its generation and the page seen before.
+    async fn see(&self, opts: &SnapshotOpts) -> Result<(Snapshot, u64, Option<Snapshot>)> {
+        let (s, generation) = self.svc.snapshot_gen(opts).await?;
+        let mut session = lock(&self.session);
+        session.generation = Some(generation);
+        Ok((s.clone(), generation, session.last.replace(s)))
     }
 
     async fn do_attach(&self, a: AttachArgs) -> Result<String> {
@@ -380,8 +395,7 @@ impl Mcp {
             scope: a.scope,
             depth: a.depth,
         };
-        let s = self.svc.take_snapshot(&opts).await?;
-        let prev = lock(&self.session).last.replace(s.clone());
+        let (s, _, prev) = self.see(&opts).await?;
         let body = match prev.filter(|p| a.diff && p.url == s.url) {
             Some(p) => {
                 let d = diff_snapshots(&p.text, &s.text);
@@ -398,19 +412,25 @@ impl Mcp {
 
     /// Runs `action` through the guard, then snapshots the result. Recorded unless a wait.
     async fn do_act(&self, action: Action) -> Result<String> {
-        let cached = lock(&self.session).last.clone();
-        let before = match cached {
-            Some(s) => s,
-            None => self.svc.take_snapshot(&interactive()).await?,
+        let cached = {
+            let s = lock(&self.session);
+            s.last.clone().zip(s.generation)
+        };
+        let (before, generation) = match cached {
+            Some(seen) => seen,
+            None => {
+                let (s, g, _) = self.see(&interactive()).await?;
+                (s, g)
+            }
         };
         let out: ActOutcome = self
             .call(Command::Act {
                 step: action.clone(),
                 allow: vec![],
+                generation: Some(generation),
             })
             .await?;
-        let after = self.svc.take_snapshot(&interactive()).await?;
-        lock(&self.session).last = Some(after.clone());
+        let (after, _, _) = self.see(&interactive()).await?;
         let mut msg = format!("ok, url {}", out.url);
         if !matches!(action, Action::Wait { .. }) {
             match self.record(&action, &before, &after) {
@@ -631,14 +651,35 @@ impl Mcp {
         let vars = vars_used(&steps, &a.vars);
         let n = steps.len();
         let version = match self.store.by_name(&a.name).await? {
-            Some(f) => self.store.patch(&f.id, steps).await?.version,
+            Some(f) if !a.overwrite => bail!(
+                "a flow named {:?} exists (version {}); pick another name, or pass \
+                 overwrite=true with version={} to replace it",
+                f.name,
+                f.version,
+                f.version
+            ),
+            Some(f) => {
+                let expected = a
+                    .version
+                    .ok_or_else(|| anyhow!("overwrite needs the version being replaced"))?;
+                self.store
+                    .replace_if(&f.id, expected, steps, &patterns, &vars)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "flow {:?} is at version {}, not {expected}",
+                            f.name, f.version
+                        )
+                    })?
+                    .version
+            }
             None => {
                 let now = unix_now();
                 let flow = Flow {
                     id: new_id(&a.name),
                     name: a.name.clone(),
                     version: 1,
-                    url_patterns: patterns,
+                    url_patterns: patterns.clone(),
                     vars: vars.clone(),
                     steps,
                     created_at: now,
@@ -879,31 +920,35 @@ async fn decide(
     Decision::Deny
 }
 
-/// Takes the daemon socket: stops a plain `bagent daemon` holding it, refuses another MCP
-/// session (each would hold its own Chrome connection).
+/// Takes the daemon socket: stops a plain `bagent daemon` holding it and waits for it to
+/// exit (it holds the relay port until then). Refuses a dashboard (`bagent ui`: stopping it
+/// would close the user's dashboard) and another MCP session (each would hold its own
+/// Chrome connection).
 async fn claim_socket(paths: &Paths) -> Result<UnixListener> {
     let socket = paths.socket();
     if let Ok(mut c) = Client::connect(&socket).await {
-        let pid = c
-            .call(Command::Status)
-            .await?
-            .data
-            .and_then(|d| d["pid"].as_u64());
+        let status = c.call(Command::Status).await?.data.unwrap_or_default();
+        let pid = status["pid"].as_u64();
+        let shown = pid.map_or("?".into(), |p| p.to_string());
+        // A daemon from before `mode` was reported: its pid file names it.
         let daemon_pid = std::fs::read_to_string(paths.pid_file())
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
-        if pid.is_none() || pid != daemon_pid {
-            bail!(
-                "another bagent MCP session (pid {}) holds the Chrome connection; \
-                 only one session at a time",
-                pid.map_or("?".into(), |p| p.to_string())
-            );
+        match status["mode"].as_str() {
+            Some("daemon") => {}
+            None if pid.is_some() && pid == daemon_pid => {}
+            Some("ui") => bail!(
+                "the bagent dashboard (`bagent ui`, pid {shown}) holds the Chrome connection; \
+                 close it (Ctrl-C or `bagent stop`) before starting `bagent mcp`"
+            ),
+            _ => bail!(
+                "another bagent MCP session (pid {shown}) holds the Chrome connection; \
+                 only one session at a time"
+            ),
         }
         c.call(Command::Shutdown).await?;
-        // The daemon removes its socket and then its pid file on exit; bind only after,
-        // or its cleanup would delete our socket.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while paths.pid_file().exists() {
+        while pid.is_some_and(daemon::alive) || paths.pid_file().exists() {
             if tokio::time::Instant::now() > deadline {
                 bail!("the running bagent daemon did not stop; run `bagent stop`");
             }
@@ -928,6 +973,7 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
     let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
     let overlay = config.chrome.overlay;
     let svc = Arc::new(Service::open(paths.clone(), config).await?);
+    svc.set_mode("mcp");
     svc.set_host_overlay(overlay).await;
     let confirms = svc.take_confirm_queue();
     let sock = tokio::spawn(daemon::serve(listener, svc.clone(), Duration::MAX));
@@ -937,14 +983,10 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
             .await
             .context("MCP handshake")?;
         if let Some(rx) = confirms {
-            let fallbacks: Vec<Arc<dyn Confirm>> = vec![
-                Arc::new(NativeDialogConfirm { timeout }),
-                Arc::new(TtyConfirm),
-            ];
             tokio::spawn(answer_confirms(
                 rx,
                 running.peer().clone(),
-                fallbacks,
+                crate::service::fallbacks(timeout),
                 timeout,
             ));
         }
@@ -1074,6 +1116,7 @@ mod tests {
                 name: "search".into(),
                 url_patterns: None,
                 vars: BTreeMap::from([("q".into(), "rustacean".into())]),
+                ..FlowSaveArgs::default()
             })
             .await
             .unwrap();
@@ -1089,6 +1132,65 @@ mod tests {
         );
         assert!(matches!(&f.steps[1].action, Action::Fill { value, .. } if value == "%q%"));
         assert!(lock(&m.session).steps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flow_save_refuses_an_existing_name_unless_overwriting_its_version() {
+        // M12: saving over a user's curated flow needs an explicit overwrite of the version
+        // the model saw, and replaces vars and URL patterns with the steps.
+        let (m, _) = mcp("mcp-resave", Decision::Deny).await;
+        let f = saved(&m).await;
+        let record = || async {
+            m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+            m.do_act(act("fill", "e1", Some("rustacean")).to_action().unwrap())
+                .await
+                .unwrap();
+        };
+        record().await;
+        let again = |overwrite, version| FlowSaveArgs {
+            name: "f".into(),
+            url_patterns: Some(vec!["https://shop.test/new*".into()]),
+            vars: BTreeMap::from([("q".into(), "rustacean".into())]),
+            overwrite,
+            version,
+        };
+        let e = m.do_flow_save(again(false, None)).await.unwrap_err();
+        assert!(e.to_string().contains("exists"), "{e}");
+        let e = m.do_flow_save(again(true, None)).await.unwrap_err();
+        assert!(e.to_string().contains("version"), "{e}");
+        let e = m
+            .do_flow_save(again(true, Some(f.version + 1)))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("version"), "{e:#}");
+        assert_eq!(m.store.by_name("f").await.unwrap().unwrap(), f);
+        // Refused saves keep the session, so the overwrite still has the steps.
+        m.do_flow_save(again(true, Some(f.version))).await.unwrap();
+        let g = m.store.by_name("f").await.unwrap().unwrap();
+        assert_eq!(g.version, f.version + 1);
+        assert_eq!(g.vars, ["q"]);
+        assert_eq!(g.url_patterns, ["https://shop.test/new*"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_refuses_to_replace_a_dashboard() {
+        // M13: `bagent ui` holds the socket; `bagent mcp` must not shut it down.
+        let (m, _) = mcp("mcp-claim", Decision::Deny).await;
+        let paths = m.svc.paths.clone();
+        m.svc.set_mode("ui");
+        let listener = daemon::bind(&paths.socket()).await.unwrap();
+        tokio::spawn(daemon::serve(
+            listener,
+            m.svc.clone(),
+            Duration::from_secs(60),
+        ));
+        let e = claim_socket(&paths).await.unwrap_err();
+        assert!(e.to_string().contains("dashboard"), "{e}");
+        m.svc.set_mode("mcp");
+        let e = claim_socket(&paths).await.unwrap_err();
+        assert!(e.to_string().contains("MCP session"), "{e}");
+        // Still serving: nothing was shut down.
+        assert!(Client::connect(&paths.socket()).await.is_ok());
     }
 
     #[tokio::test]

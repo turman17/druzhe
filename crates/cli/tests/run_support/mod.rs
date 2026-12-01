@@ -75,11 +75,21 @@ impl Browser for FakePage {
     }
 }
 
-struct Approve;
+/// Approves everything. With `cancel` set, it first stops the asking run, as the dashboard's
+/// Stop would while the user looks at the confirmation; `asked` keeps the run ids it saw.
+#[derive(Default)]
+pub struct Approve {
+    pub cancel: std::sync::OnceLock<Arc<Service>>,
+    pub asked: Mutex<Vec<Option<String>>>,
+}
 
 #[async_trait]
 impl Confirm for Approve {
-    async fn confirm(&self, _: &ConfirmRequest) -> Result<Decision> {
+    async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision> {
+        self.asked.lock().unwrap().push(req.run_id.clone());
+        if let (Some(svc), Some(id)) = (self.cancel.get(), &req.run_id) {
+            assert!(svc.cancel_run(id), "run {id} is not registered");
+        }
         Ok(Decision::Approve)
     }
 }
@@ -117,6 +127,8 @@ pub fn fake_config(script: &Value) -> Config {
 pub struct Harness {
     pub paths: Paths,
     pub browser: Arc<FakePage>,
+    pub svc: Arc<Service>,
+    pub confirm: Arc<Approve>,
 }
 
 impl Harness {
@@ -131,19 +143,26 @@ impl Harness {
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let profile = "first_name = \"Ada\"";
         std::fs::write(paths.config_dir.join("profile.toml"), profile).unwrap();
+        let confirm = Arc::new(Approve::default());
         let svc = Service::from_parts(Parts {
             paths: paths.clone(),
             config,
             store: FlowStore::in_memory().await.unwrap(),
             audit: AuditLog::open(&paths.audit_log()).unwrap(),
             vault: Vault::from_toml(profile).unwrap(),
-            confirm: Arc::new(Approve),
+            confirm: confirm.clone(),
         });
         let browser = Arc::new(FakePage::default());
         svc.set_browser(browser.clone()).await;
+        let svc = Arc::new(svc);
         let listener = bind(&paths.socket()).await.unwrap();
-        tokio::spawn(serve(listener, Arc::new(svc), Duration::from_secs(60)));
-        Self { paths, browser }
+        tokio::spawn(serve(listener, svc.clone(), Duration::from_secs(60)));
+        Self {
+            paths,
+            browser,
+            svc,
+            confirm,
+        }
     }
 
     pub async fn client(&self) -> Client {

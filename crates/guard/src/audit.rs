@@ -35,6 +35,10 @@ pub struct AuditEntry {
     /// action. An attempt with no outcome line means the action may have run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attempt: bool,
+    /// The daemon run this action belongs to (a flow replay or `bagent run`), so a UI can
+    /// stop exactly that run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 impl AuditEntry {
@@ -50,6 +54,7 @@ impl AuditEntry {
             decision,
             reason: None,
             attempt: false,
+            run_id: None,
         }
     }
 

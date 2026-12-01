@@ -214,6 +214,7 @@ dependencies = [
  "gif",
  "http-body-util",
  "image",
+ "libc",
  "reqwest",
  "rmcp",
  "rust-embed",

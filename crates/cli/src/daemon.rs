@@ -239,20 +239,42 @@ impl Client {
     }
 }
 
-/// Starts `bagent daemon` in its own process group with no stdio, so it outlives the CLI
-/// and a Ctrl-C in the terminal does not reach it.
+/// Starts `bagent daemon` in a new session with no stdio, so it outlives the CLI, a Ctrl-C
+/// in the terminal does not reach it, and it has no controlling terminal to prompt on.
 fn spawn_daemon() -> Result<()> {
-    use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
-        .arg("daemon")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .context("spawn daemon")?;
+        .stderr(Stdio::null());
+    detach(&mut cmd);
+    cmd.spawn().context("spawn daemon")?;
     Ok(())
+}
+
+/// Runs `cmd` in its own session (`setsid`): no controlling terminal, own process group.
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// True while process `pid` exists (a zombie or another user's process counts).
+pub fn alive(pid: u64) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(test)]
@@ -342,6 +364,48 @@ mod tests {
         )
         .await;
         assert!(done.is_ok(), "daemon did not exit when idle");
+    }
+
+    #[tokio::test]
+    async fn unpair_over_the_socket_forgets_the_relay_token() {
+        // M8: `bagent unpair` reaches ExtRelay::unpair through the daemon.
+        let p = paths("unpair");
+        std::fs::create_dir_all(&p.data_dir).unwrap();
+        std::fs::write(p.relay_token(), r#"{"token":"t","extension_id":"x"}"#).unwrap();
+        let mut config = Config::default();
+        config.relay.port = 0;
+        let svc = Arc::new(Service::open(p.clone(), config).await.unwrap());
+        let listener = bind(&p.socket()).await.unwrap();
+        tokio::spawn(serve(listener, svc, Duration::from_secs(60)));
+        let mut c = Client::connect(&p.socket()).await.unwrap();
+        let r = c.call(Command::Unpair).await.unwrap();
+        assert!(r.success, "{r:?}");
+        assert!(!p.relay_token().exists());
+    }
+
+    #[test]
+    fn detached_children_have_no_controlling_terminal() {
+        // L16: a detached daemon must not prompt on (or read from) the spawning shell.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec 3</dev/tty && echo tty || echo none"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        detach(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "none");
+    }
+
+    #[test]
+    fn alive_tracks_process_exit() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = u64::from(child.id());
+        assert!(alive(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!alive(pid));
     }
 
     #[tokio::test]

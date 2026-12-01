@@ -189,6 +189,7 @@ impl Ui {
             .route("/api/settings", get(settings_get).put(settings_put))
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/pair", post(pair))
+            .route("/api/connection/unpair", post(unpair))
             .route("/api/connection/tabs/{id}/attach", post(attach))
             .route("/api/events", get(events))
             .route("/api/{*rest}", axum::routing::any(api_not_found))
@@ -680,29 +681,40 @@ async fn run_get(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult
         .ok_or_else(|| ApiError::not_found("such run"))
 }
 
-/// Ends the run, denies its pending confirmations and cancels its replay before the next step.
+/// Denies the run's pending confirmations and cancels its daemon run (a replay or `bagent
+/// run`) before the next step, then ends it. 409 when there was nothing to stop: host
+/// actions have no daemon run, and the host decides when they end.
 async fn run_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
     let waiting = ui.waiting();
-    let live = lock(&ui.runs)
-        .run_status(&id, now_ms(), &waiting)
-        .ok_or_else(|| ApiError::not_found("such run"))?
-        .is_live();
+    let (live, daemon_run) = {
+        let runs = lock(&ui.runs);
+        let st = runs
+            .run_status(&id, now_ms(), &waiting)
+            .ok_or_else(|| ApiError::not_found("such run"))?;
+        (st.is_live(), runs.daemon_run(&id))
+    };
     if live {
-        ui.svc.cancel_run(&id);
+        let cancelled = daemon_run.is_some_and(|d| ui.svc.cancel_run(&d));
+        let ids: Vec<String> = lock(&ui.pending)
+            .values()
+            .filter(|p| p.run_id.as_deref() == Some(id.as_str()))
+            .filter_map(|p| p.view["id"].as_str().map(String::from))
+            .collect();
+        let denied = ids.iter().filter(|c| ui.resolve(c, Decision::Deny)).count();
+        if !cancelled && denied == 0 {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "nothing to stop: no replay or task of this run is in flight (host actions end \
+                 when the host stops)"
+                    .into(),
+            ));
+        }
         lock(&ui.runs).finish(
             &id,
             RunStatus::Stopped,
             Some("stopped from the dashboard".into()),
             now_ms(),
         );
-        let ids: Vec<String> = lock(&ui.pending)
-            .values()
-            .filter(|p| p.run_id.as_deref() == Some(id.as_str()))
-            .filter_map(|p| p.view["id"].as_str().map(String::from))
-            .collect();
-        for c in ids {
-            ui.resolve(&c, Decision::Deny);
-        }
         ui.send_status_changes();
     }
     run_get(State(ui), Path(id)).await
@@ -723,8 +735,10 @@ async fn recording(
     State(ui): State<Arc<Ui>>,
     Path(id): Path<String>,
 ) -> std::result::Result<Response, ApiError> {
+    // GIFs are named by the daemon's run id; an id the dashboard doesn't know is taken as one.
+    let file = lock(&ui.runs).daemon_run(&id).unwrap_or(id);
     let path =
-        record::recording_path(ui.live.dir(), &id).map_err(|e| ApiError::bad(e.to_string()))?;
+        record::recording_path(ui.live.dir(), &file).map_err(|e| ApiError::bad(e.to_string()))?;
     let gif = std::fs::read(&path).map_err(|_| ApiError::not_found("recording"))?;
     Ok(([(header::CONTENT_TYPE, "image/gif")], gif).into_response())
 }
@@ -985,7 +999,42 @@ fn add_run(row: &mut Value, r: &bagent_flow::RunRecord, steps: usize) {
     }
 }
 
-/// Per run and per day, from the flow store's runs table.
+/// One `bagent run` from agent-runs.jsonl as a usage row: every model call it made.
+fn agent_row(v: &Value) -> Value {
+    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    let flow = v["flow"].as_str().unwrap_or("task");
+    let mut row = usage_row(
+        format!("agent-run-{}", v["run_id"].as_str().unwrap_or_default()),
+        format!("run: {flow}"),
+    );
+    row["runs"] = json!(1);
+    row["llm_calls"] = json!(n("llm_calls"));
+    row["input_tokens"] =
+        json!(n("input_tokens") + n("cache_read_tokens") + n("cache_write_tokens"));
+    row["output_tokens"] = json!(n("output_tokens"));
+    row["cost_usd"] = json!(v["cost_usd"].as_f64().unwrap_or(0.0));
+    row["replay_steps"] = json!(n("replay_steps"));
+    row["llm_steps"] = json!(n("model_steps"));
+    row
+}
+
+fn add_row(day: &mut Value, row: &Value) {
+    for k in [
+        "runs",
+        "llm_calls",
+        "input_tokens",
+        "output_tokens",
+        "replay_steps",
+        "llm_steps",
+    ] {
+        day[k] = json!(day[k].as_u64().unwrap_or(0) + row[k].as_u64().unwrap_or(0));
+    }
+    day["cost_usd"] =
+        json!(day["cost_usd"].as_f64().unwrap_or(0.0) + row["cost_usd"].as_f64().unwrap_or(0.0));
+}
+
+/// Per run and per day: `bagent run` tasks from agent-runs.jsonl, and the other flow replays
+/// from the flow store's runs table (a task's own replay row is counted once, with the task).
 async fn usage(State(ui): State<Arc<Ui>>, Query(q): Query<Days>) -> ApiResult {
     let days = q.days.unwrap_or(30).clamp(1, 366);
     let today = (now_ms() / 1000) as i64 / 86_400;
@@ -997,9 +1046,31 @@ async fn usage(State(ui): State<Arc<Ui>>, Query(q): Query<Days>) -> ApiResult {
         })
         .collect();
     let mut by_task = Vec::new();
+    let agent_runs: Vec<Value> = std::fs::read_to_string(ui.svc.paths.agent_runs())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let counted: HashSet<i64> = agent_runs
+        .iter()
+        .filter_map(|v| v["flow_run_id"].as_i64())
+        .collect();
+    for v in &agent_runs {
+        let started = v["started_at"].as_i64().unwrap_or(0);
+        if started.div_euclid(86_400) < first {
+            continue;
+        }
+        let mut row = agent_row(v);
+        if let Some(day) = by_day.get_mut(&ymd(started)) {
+            add_row(day, &row);
+        }
+        row["started_at"] = json!(started);
+        by_task.push(row);
+    }
     for f in ui.store.list().await.map_err(anyhow::Error::from)? {
         for r in ui.store.runs(&f.id).await.map_err(anyhow::Error::from)? {
-            if r.started_at.div_euclid(86_400) < first {
+            if r.started_at.div_euclid(86_400) < first || r.id.is_some_and(|i| counted.contains(&i))
+            {
                 continue;
             }
             let id = r.id.unwrap_or_default();
@@ -1070,6 +1141,14 @@ async fn pair(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
     })
     .await?;
     Ok(Json(ui.connection().await))
+}
+
+/// Forgets the extension pairing (relay token), so a reinstalled extension can pair again.
+async fn unpair(State(ui): State<Arc<Ui>>) -> ApiResult {
+    ui.call(Command::Unpair).await?;
+    let c = ui.connection().await;
+    ui.emit("connection", c.clone());
+    Ok(Json(c))
 }
 
 async fn attach(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
@@ -1160,6 +1239,8 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
     let result = async {
         let svc = Arc::new(Service::open(paths.clone(), config).await?);
+        // `bagent mcp` must not stop this process (and the user's dashboard) to take over.
+        svc.set_mode("ui");
         let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .with_context(|| format!("bind 127.0.0.1:{port}"))?;

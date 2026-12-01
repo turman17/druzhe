@@ -239,6 +239,13 @@
         emit('connection', c);
         return json(200, c);
       }],
+      ['POST', /^\/api\/connection\/unpair$/, () => {
+        const c = live.connection;
+        const next = { ...c, extension: c.extension && { ...c.extension, paired: false }, pairing_required: c.mode === 'extension' };
+        if (next.pairing_required) next.status = 'pairing';
+        emit('connection', next);
+        return json(200, next);
+      }],
       ['POST', /^\/api\/connection\/tabs\/([^/]+)\/attach$/, (m) => {
         const c = live.connection;
         if (!c.tabs.some((t) => String(t.id) === m[1])) return err(404, 'tab not found');

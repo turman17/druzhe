@@ -22,7 +22,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/runs?limit=20` | | `RunSummary[]` (newest first) |
 | GET | `/api/runs/current` | | `{ "run": Run \| null }` |
 | GET | `/api/runs/{id}` | | `Run` |
-| POST | `/api/runs/{id}/stop` | `{}` | `Run` |
+| POST | `/api/runs/{id}/stop` | `{}` | `Run` (409 when nothing could be stopped: host actions have no daemon run) |
 | GET | `/api/runs/current/screencast` | | `text/event-stream` of `frame` events (below) |
 | GET | `/api/runs/{id}/screenshot` | | `image/jpeg`: the newest live-view frame seen during the run (up to 5s after it ended); 404 if none |
 | GET | `/api/runs/{id}/recording` | | `image/gif` from `data_dir/recordings/<id>.gif`; 404 if none, 400 for an id outside `[A-Za-z0-9_.-]` |
@@ -42,6 +42,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/connection` | | `Connection` |
 | PUT | `/api/connection` | `{ "mode": "auto_connect" \| "extension" }` | `Connection` |
 | POST | `/api/connection/pair` | `{ "code": "ABCD-1234" }` | `Connection` (400 on a bad code) |
+| POST | `/api/connection/unpair` | `{}` | `Connection` (forgets the extension's pairing token) |
 | POST | `/api/connection/tabs/{id}/attach` | `{}` | `Connection` |
 | GET | `/api/events` | | `text/event-stream` (below) |
 
@@ -102,3 +103,5 @@ skip frames rather than queue them.
 ## Recordings
 `bagent run --record`, the MCP tools `record_start { name? }` / `record_stop`, write a GIF (6 fps,
 at most 960 px wide, at most 90 s) to `data_dir/recordings/<run>.gif`; `record_stop` returns its path.
+`bagent run` names its GIF by the daemon run id, which `GET /api/runs/{id}/recording` looks up for the
+dashboard run `id`.

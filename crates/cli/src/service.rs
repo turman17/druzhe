@@ -9,7 +9,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_cdp::{CdpTransport, WsTransport};
-use bagent_core::{Browser, Confirm, Flow, Snapshot, SnapshotOpts, Target};
+use bagent_core::{
+    ActOutcome, Action, Browser, Confirm, Element, Flow, Postcondition, Snapshot, SnapshotOpts,
+    Target,
+};
 use bagent_flow::{FlowStore, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
     AuditLog, ChannelConfirm, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, PendingConfirm,
@@ -31,6 +34,8 @@ pub type Events = mpsc::UnboundedSender<Value>;
 
 /// How long `bagent pair` waits for the extension to show a code, and the code stays valid.
 const PAIR_WAIT: Duration = Duration::from_secs(120);
+/// How long an action waits for another client's action or run on the tab to finish.
+const ACTION_WAIT: Duration = Duration::from_secs(30);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -53,6 +58,46 @@ struct Conn {
     page: Option<Arc<CdpBrowser>>,
     /// `Browser.getVersion` product, e.g. `Chrome/131.0.6778.86` (direct only).
     chrome_version: Option<String>,
+}
+
+/// The attached tab, counting ref generations: every snapshot renumbers refs and a navigation
+/// voids them, so an act on a ref from an older generation can be refused.
+struct Counted {
+    inner: Arc<dyn Browser>,
+    generation: Arc<AtomicU64>,
+}
+
+#[async_trait::async_trait]
+impl Browser for Counted {
+    async fn snapshot(&self, opts: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
+        let s = self.inner.snapshot(opts).await?;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(s)
+    }
+
+    async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
+        let out = self.inner.act(action).await?;
+        if out.navigated {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(out)
+    }
+
+    async fn describe(&self, target: Option<&Target>) -> bagent_core::Result<Option<Element>> {
+        self.inner.describe(target).await
+    }
+
+    async fn read_text(&self, scope: Option<&Target>) -> bagent_core::Result<String> {
+        self.inner.read_text(scope).await
+    }
+
+    async fn url(&self) -> bagent_core::Result<String> {
+        self.inner.url().await
+    }
+
+    async fn check(&self, cond: &Postcondition) -> bagent_core::Result<bool> {
+        self.inner.check(cond).await
+    }
 }
 
 /// Loopback ports of our own services, which the agent, the screencast and recordings never
@@ -143,6 +188,14 @@ pub struct Service {
     next_run: AtomicU64,
     /// Overlay on the attached tab outside `bagent run`: set while an MCP host drives.
     host_overlay: AtomicBool,
+    /// What runs this service: "daemon", "ui" (`bagent ui`) or "mcp" (`bagent mcp`).
+    mode: Mutex<&'static str>,
+    /// Ref generation of the attached tab (see `Counted`).
+    generation: Arc<AtomicU64>,
+    /// One action or run at a time on the tab, across MCP, CLI, dashboard and `bagent run`.
+    action: Arc<tokio::sync::Mutex<()>>,
+    /// What holds `action`, for the busy error.
+    holder: Mutex<String>,
 }
 
 impl Service {
@@ -180,6 +233,10 @@ impl Service {
             runs: Mutex::default(),
             next_run: AtomicU64::new(1),
             host_overlay: AtomicBool::new(false),
+            mode: Mutex::new("daemon"),
+            generation: Arc::default(),
+            action: Arc::default(),
+            holder: Mutex::default(),
         }
     }
 
@@ -202,10 +259,7 @@ impl Service {
         let confirm = Arc::new(ConfirmChain {
             channel,
             listening: listening.clone(),
-            fallbacks: vec![
-                Arc::new(NativeDialogConfirm { timeout }),
-                Arc::new(TtyConfirm),
-            ],
+            fallbacks: fallbacks(timeout),
         });
         let mut svc = Self::from_parts(Parts {
             paths,
@@ -252,7 +306,7 @@ impl Service {
             cdp: None,
             session: None,
             tab: None,
-            browser,
+            browser: self.counted(browser),
             page: None,
             chrome_version: None,
         });
@@ -262,6 +316,32 @@ impl Service {
     /// The flow store, shared with in-process callers (MCP `flow_save` / `flow_heal`).
     pub fn store(&self) -> FlowStore {
         self.store.clone()
+    }
+
+    /// Reported by `status`, so `bagent mcp` knows whether it may replace this process.
+    pub fn set_mode(&self, mode: &'static str) {
+        *lock(&self.mode) = mode;
+    }
+
+    fn counted(&self, inner: Arc<dyn Browser>) -> Arc<dyn Browser> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Arc::new(Counted {
+            inner,
+            generation: self.generation.clone(),
+        })
+    }
+
+    /// Waits (up to `ACTION_WAIT`) until no other action or run is using the tab.
+    pub async fn exclusive(&self, what: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let g = match tokio::time::timeout(ACTION_WAIT, self.action.clone().lock_owned()).await {
+            Ok(g) => g,
+            Err(_) => bail!(
+                "the tab is busy with {}; try again when it finishes",
+                lock(&self.holder)
+            ),
+        };
+        *lock(&self.holder) = what.to_string();
+        Ok(g)
     }
 
     pub fn idle_for(&self) -> Duration {
@@ -332,7 +412,21 @@ impl Service {
                 Ok(json!({"paired": approve}))
             }
             Command::Snapshot { opts } => self.snapshot(&opts).await,
-            Command::Act { step, allow } => {
+            Command::Act {
+                step,
+                allow,
+                generation,
+            } => {
+                let _busy = self.exclusive("another client's action").await?;
+                if let (Some(Target::Ref(r)), Some(seen)) = (step.target(), generation) {
+                    let now = self.generation.load(Ordering::SeqCst);
+                    if seen != now {
+                        bail!(
+                            "stale ref {r}: the page was snapshotted again or navigated since \
+                             (snapshot {seen}, now {now}); take a new snapshot"
+                        );
+                    }
+                }
                 let g = self.guarded(task_id(id, "act"), &allow).await?;
                 let out = g.act(&step).await?;
                 if out.navigated {
@@ -366,7 +460,10 @@ impl Service {
                 self.flow_run(id, &name, vars.into_iter().collect(), &allow)
                     .await
             }
-            Command::Run(args) => crate::run::run(self, args, events).await,
+            Command::Run(args) => {
+                let _busy = self.exclusive("a `bagent run` task").await?;
+                crate::run::run(self, id, args, events).await
+            }
             Command::Unpair => {
                 self.relay()?.unpair()?;
                 Ok(json!({"unpaired": true}))
@@ -383,6 +480,7 @@ impl Service {
         });
         Ok(json!({
             "pid": std::process::id(),
+            "mode": *lock(&self.mode),
             "connected": conn.is_some(),
             "transport": transport,
             "tab": conn.as_ref().and_then(|c| c.tab.clone()),
@@ -461,8 +559,14 @@ impl Service {
     }
 
     /// Connects (reusing the open connection when the source is the same, since auto-connect
-    /// asks the user to Allow every new one) and attaches to the chosen tab.
+    /// asks the user to Allow every new one) and attaches to the chosen tab. Waits for any
+    /// action or run on the current tab to finish first.
     pub async fn attach(&self, a: AttachArgs) -> Result<Value> {
+        let _busy = self.exclusive("an attach").await?;
+        self.connect(a).await
+    }
+
+    async fn connect(&self, a: AttachArgs) -> Result<Value> {
         let source = self.source(&a).await?;
         let mut conn = self.conn.lock().await;
         let reuse = conn
@@ -504,8 +608,7 @@ impl Service {
                 (Arc::new(CdpBrowser::attach(cdp.clone(), None).await?), None)
             }
         };
-        page.set_upload_dirs(self.config.guard.upload_dirs.clone())
-            .await;
+        page.set_upload_dirs(self.config.guard.upload_dirs()).await;
         if self.host_overlay()
             && let Err(e) = page.set_overlay(true).await
         {
@@ -525,7 +628,7 @@ impl Service {
             cdp: Some(cdp),
             session,
             tab: Some(tab.clone()),
-            browser: page.clone(),
+            browser: self.counted(page.clone()),
             page: Some(page),
             chrome_version,
         });
@@ -568,7 +671,7 @@ impl Service {
         if let Some(c) = self.conn.lock().await.as_ref() {
             return Ok(c.browser.clone());
         }
-        self.attach(AttachArgs::default()).await?;
+        self.connect(AttachArgs::default()).await?;
         let conn = self.conn.lock().await;
         conn.as_ref()
             .map(|c| c.browser.clone())
@@ -647,6 +750,12 @@ impl Service {
     /// A snapshot of the attached tab, kept for diffs and recording. A dropped connection is
     /// reset so the next call reconnects.
     pub async fn take_snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
+        Ok(self.snapshot_gen(opts).await?.0)
+    }
+
+    /// `take_snapshot` and the ref generation its refs belong to (`Act.generation`).
+    pub async fn snapshot_gen(&self, opts: &SnapshotOpts) -> Result<(Snapshot, u64)> {
+        let _busy = self.exclusive("another client's snapshot").await?;
         let res = async {
             Ok(self
                 .guarded("snapshot".into(), &[])
@@ -657,7 +766,7 @@ impl Service {
         .await;
         let s = self.reset_on_disconnect(res).await?;
         *lock(&self.last) = Some(s.clone());
-        Ok(s)
+        Ok((s, self.generation.load(Ordering::SeqCst)))
     }
 
     /// The page URL and its visible text (or of `target`), not yet fenced.
@@ -680,8 +789,9 @@ impl Service {
     }
 
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Value> {
-        let s = self.take_snapshot(opts).await?;
+        let (s, generation) = self.snapshot_gen(opts).await?;
         let mut v = json!({
+            "generation": generation,
             "url": s.url,
             "title": s.title,
             "refs": s.refs.len(),
@@ -723,9 +833,8 @@ impl Service {
         Ok(json!({"flows": rows}))
     }
 
-    /// Replays with zero LLM calls. A failed step is returned to the caller to heal (host
-    /// mode); `bagent run` adds model healing later.
-    /// Stops the replay `run_id` before its next step; false if no such replay is running.
+    /// Stops run `run_id` (a replay or `bagent run`) before its next step; false if no such
+    /// run is in flight.
     pub fn cancel_run(&self, run_id: &str) -> bool {
         lock(&self.runs)
             .get(run_id)
@@ -733,11 +842,17 @@ impl Service {
             .is_some()
     }
 
-    /// Registers a replay under the request id (the dashboard passes its own run id), or a
-    /// fresh one when that is empty or already running.
-    fn start_run(&self, request_id: &str) -> (String, Arc<AtomicBool>) {
+    /// Registers a run under the request id (the dashboard passes its own run id), or a
+    /// fresh one when that is empty or already running. `end_run` unregisters it.
+    pub fn start_run(&self, request_id: &str) -> (String, Arc<AtomicBool>) {
         let mut runs = lock(&self.runs);
-        let id = if request_id.is_empty() || runs.contains_key(request_id) {
+        // The id names the run's recording, so it must be file-safe too.
+        let usable = !request_id.is_empty()
+            && request_id.len() <= 64
+            && request_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        let id = if !usable || runs.contains_key(request_id) {
             format!("run-{}", self.next_run.fetch_add(1, Ordering::SeqCst))
         } else {
             request_id.to_string()
@@ -747,6 +862,12 @@ impl Service {
         (id, cancel)
     }
 
+    pub fn end_run(&self, run_id: &str) {
+        lock(&self.runs).remove(run_id);
+    }
+
+    /// Replays with zero LLM calls. A failed step is returned to the caller to heal (host
+    /// mode); `bagent run` heals with a model.
     async fn flow_run(
         &self,
         request_id: &str,
@@ -757,11 +878,17 @@ impl Service {
         // Replayer classifies each step against the live snapshot, so imported or hand-edited
         // flows that lack the irreversible flag still confirm before a submit.
         let flow = self.flow(name).await?;
-        let g = self.guarded(format!("flow:{}", flow.name), allow).await?;
         let (run_id, cancel) = self.start_run(request_id);
-        let g = Arc::new(g.for_run(run_id.clone(), cancel));
-        let res = replay(g.clone(), self.store.clone(), flow.clone(), vars).await;
-        lock(&self.runs).remove(&run_id);
+        let res = async {
+            let _busy = self.exclusive(&format!("flow {:?}", flow.name)).await?;
+            let g = self.guarded(format!("flow:{}", flow.name), allow).await?;
+            let g = Arc::new(g.for_run(run_id.clone(), cancel));
+            let r = replay(g.clone(), self.store.clone(), flow.clone(), vars).await;
+            Ok::<_, anyhow::Error>((g, r))
+        }
+        .await;
+        self.end_run(&run_id);
+        let (g, res) = res?;
         let report = match res {
             Err(_) if g.cancelled() => {
                 return Ok(
@@ -801,6 +928,21 @@ impl Service {
         }
         Ok(v)
     }
+}
+
+/// Confirmation fallbacks after the dashboard or MCP: the OS dialog, then the terminal, but
+/// only when this process has one (a detached daemon or a host's stdio server does not).
+pub fn fallbacks(timeout: Duration) -> Vec<Arc<dyn Confirm>> {
+    use std::io::IsTerminal;
+    fallbacks_for(timeout, std::io::stdin().is_terminal())
+}
+
+fn fallbacks_for(timeout: Duration, interactive: bool) -> Vec<Arc<dyn Confirm>> {
+    let mut f: Vec<Arc<dyn Confirm>> = vec![Arc::new(NativeDialogConfirm { timeout })];
+    if interactive {
+        f.push(Arc::new(TtyConfirm));
+    }
+    f
 }
 
 /// Runs the replay on a blocking thread with `Handle::block_on`, which needs no `Send`:
@@ -1244,6 +1386,103 @@ mod tests {
         assert_eq!(d["outcome"], "cancelled", "{d}");
         // Step 1 ran, the submit never did.
         assert_eq!(gate.inner.acts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_ref_from_an_older_snapshot_is_refused() {
+        // M10: another client's snapshot renumbers refs; the host's e1 may be a new element.
+        let (s, fake, _) = svc("stale", Decision::Approve).await;
+        let snap = json!({"action": "snapshot", "opts": {"interactive": true}});
+        let mine = call(&s, snap.clone()).await.data.unwrap()["generation"].clone();
+        call(&s, snap.clone()).await;
+        let click = |generation: Value| {
+            json!({"action": "act", "generation": generation,
+                   "step": {"action": "click", "target": {"ref": "e1"}}})
+        };
+        let r = call(&s, click(mine)).await;
+        let e = r.error.unwrap();
+        assert!(
+            e.contains("stale ref") && e.contains("take a new snapshot"),
+            "{e}"
+        );
+        assert!(fake.acts.lock().unwrap().is_empty());
+        let now = call(&s, snap.clone()).await.data.unwrap()["generation"].clone();
+        let r = call(&s, click(now.clone())).await;
+        assert!(r.success, "{r:?}");
+        // A navigation voids refs too.
+        let go =
+            json!({"action": "act", "step": {"action": "navigate", "url": "https://shop.test/b"}});
+        assert!(call(&s, go).await.success);
+        assert!(!call(&s, click(now)).await.success);
+    }
+
+    #[tokio::test]
+    async fn host_acts_wait_for_a_running_replay() {
+        // M10: a dashboard flow_run and a host act never interleave on the tab.
+        let (s, _, _) = svc("mutex", Decision::Approve).await;
+        let s = Arc::new(s);
+        let gate = Arc::new(Gate {
+            inner: FakeBrowser::new("https://shop.test/form"),
+            acted: Notify::new(),
+            go: Notify::new(),
+        });
+        s.set_browser(gate.clone()).await;
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let s2 = s.clone();
+        let run = tokio::spawn(async move {
+            call(
+                &s2,
+                json!({"id": "u-3", "action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+            )
+            .await
+        });
+        gate.acted.notified().await;
+        let s3 = s.clone();
+        let act = tokio::spawn(async move {
+            call(
+                &s3,
+                json!({"action": "act", "step": {"action": "press", "key": "Tab"}}),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!act.is_finished(), "the act ran inside the replay");
+        // Release the fill; the submit and then the act each reach the gate in turn.
+        for _ in 0..2 {
+            gate.go.notify_one();
+            gate.acted.notified().await;
+        }
+        gate.go.notify_one();
+        assert_eq!(run.await.unwrap().data.unwrap()["outcome"], "done");
+        assert!(act.await.unwrap().success);
+        let acts = gate.inner.acts.lock().unwrap();
+        assert!(
+            matches!(acts.last(), Some(Action::Press { .. })),
+            "{acts:?}"
+        );
+        assert_eq!(acts.len(), 3);
+    }
+
+    #[test]
+    fn the_terminal_is_asked_only_when_interactive() {
+        // L16: a detached daemon or a host's stdio server has no terminal of its own.
+        assert_eq!(fallbacks_for(Duration::from_secs(1), false).len(), 1);
+        assert_eq!(fallbacks_for(Duration::from_secs(1), true).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_mode() {
+        // M13: `bagent mcp` must tell a dashboard from a plain daemon.
+        let (s, _, _) = svc("mode", Decision::Deny).await;
+        let mode =
+            || async { call(&s, json!({"action": "status"})).await.data.unwrap()["mode"].clone() };
+        assert_eq!(mode().await, "daemon");
+        s.set_mode("ui");
+        assert_eq!(mode().await, "ui");
     }
 
     #[tokio::test]

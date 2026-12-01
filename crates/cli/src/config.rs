@@ -59,6 +59,12 @@ impl Paths {
         self.data_dir.join("audit.jsonl")
     }
 
+    /// One line per `bagent run`, with its full model usage (the flow `runs` table keeps
+    /// only replays, and only healed steps' costs).
+    pub fn agent_runs(&self) -> PathBuf {
+        self.data_dir.join("agent-runs.jsonl")
+    }
+
     pub fn log_file(&self) -> PathBuf {
         self.data_dir.join("daemon.log")
     }
@@ -139,6 +145,21 @@ pub struct GuardConfig {
     pub confirm_timeout_secs: u64,
     /// Directories `upload` may read files from; empty refuses every upload.
     pub upload_dirs: Vec<PathBuf>,
+}
+
+impl GuardConfig {
+    /// `upload_dirs` with a leading `~/` expanded to `$HOME` (the page canonicalizes them,
+    /// which `~` would fail).
+    pub fn upload_dirs(&self) -> Vec<PathBuf> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.upload_dirs
+            .iter()
+            .map(|d| match (d.strip_prefix("~"), &home) {
+                (Ok(rest), Some(h)) => h.join(rest),
+                _ => d.clone(),
+            })
+            .collect()
+    }
 }
 
 impl Default for GuardConfig {
@@ -298,6 +319,21 @@ mod tests {
         assert_eq!(c.guard.upload_dirs, [PathBuf::from("/home/me/cv")]);
         assert_eq!(c.providers["local"].kind, "openai");
         assert_eq!(c.tiers.top.as_deref(), Some("anthropic/claude-opus-5-5"));
+    }
+
+    #[test]
+    fn upload_dirs_expand_home() {
+        let c =
+            Config::parse("[guard]\nupload_dirs = [\"~/cv\", \"/srv/x\", \"~other/y\"]").unwrap();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(
+            c.guard.upload_dirs(),
+            [
+                home.join("cv"),
+                PathBuf::from("/srv/x"),
+                PathBuf::from("~other/y")
+            ]
+        );
     }
 
     #[test]
