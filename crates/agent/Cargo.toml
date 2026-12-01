@@ -1,0 +1,25 @@
+[package]
+name = "bagent-agent"
+description = "Standalone agent: planner, single-action executor, verifier, tier routing with escalation, flow-first replay and recording."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bagent-core.workspace = true
+bagent-flow = { path = "../flow" }
+bagent-guard = { path = "../guard" }
+bagent-llm = { path = "../llm" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bagent-cdp = { path = "../cdp" }
+bagent-page = { path = "../page" }
+futures-util.workspace = true
+serde_json.workspace = true
