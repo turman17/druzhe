@@ -106,7 +106,7 @@ async fn chrome() -> (Chrome, CdpBrowser) {
     .await
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
-    let b = CdpBrowser::attach(t, session).await.unwrap();
+    let b = CdpBrowser::attach(t, Some(&session)).await.unwrap();
     (chrome, b)
 }
 

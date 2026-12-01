@@ -23,7 +23,7 @@ use tokio::sync::{Notify, mpsc};
 use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::{ConfirmChain, PairingSlot};
-use crate::connect::{self, ROOT_SESSION, RootSession, Tab};
+use crate::connect::{self, Tab};
 use crate::guarded::Guarded;
 
 /// How long `bagent pair` waits for the extension to show a code, and the code stays valid.
@@ -371,17 +371,14 @@ impl Service {
                     let _ = cdp.send(None, "Target.detachFromTarget", p).await;
                 }
                 let s = connect::attach_target(cdp.as_ref(), &tab.id).await?;
-                let b = CdpBrowser::attach(cdp.clone(), s.clone()).await?;
+                let b = CdpBrowser::attach(cdp.clone(), Some(&s)).await?;
                 (Arc::new(b), Some(s))
             }
             Source::Extension => {
                 let id = tab.id.parse().context("extension tab id")?;
                 self.relay()?.attach(id).await?;
-                let root: Arc<dyn CdpTransport> = Arc::new(RootSession::new(cdp.clone()));
-                (
-                    Arc::new(CdpBrowser::attach(root, ROOT_SESSION).await?),
-                    None,
-                )
+                // chrome.debugger addresses the tab root without a session id.
+                (Arc::new(CdpBrowser::attach(cdp.clone(), None).await?), None)
             }
         };
         let transport = match source {

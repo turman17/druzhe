@@ -1,78 +1,11 @@
 //! Reaching Chrome: browser WebSocket discovery, tab listing and attaching a `CdpBrowser` to
 //! a tab over either transport.
 
-use std::sync::Arc;
-
 use anyhow::{Context, Result, anyhow, bail};
-use async_trait::async_trait;
-use bagent_cdp::{CdpTransport, Event};
+use bagent_cdp::CdpTransport;
 use bagent_core::relay::TabInfo;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
-
-/// Session id `CdpBrowser` uses for the tab's own session over the relay. `chrome.debugger`
-/// addresses the attached tab with no session id, but `CdpBrowser` needs a named one.
-pub const ROOT_SESSION: &str = "root";
-
-/// Maps `ROOT_SESSION` to and from the relay's sessionless tab target.
-pub struct RootSession {
-    inner: Arc<dyn CdpTransport>,
-    events: broadcast::Sender<Event>,
-    pump: JoinHandle<()>,
-}
-
-impl RootSession {
-    /// Must run inside a tokio runtime.
-    pub fn new(inner: Arc<dyn CdpTransport>) -> Self {
-        let (events, _) = broadcast::channel(1024);
-        let mut rx = inner.events();
-        let tx = events.clone();
-        let pump = tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(mut e) => {
-                        if e.session_id.is_none() {
-                            e.session_id = Some(ROOT_SESSION.into());
-                        }
-                        let _ = tx.send(e);
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
-            }
-        });
-        Self {
-            inner,
-            events,
-            pump,
-        }
-    }
-}
-
-impl Drop for RootSession {
-    fn drop(&mut self) {
-        self.pump.abort();
-    }
-}
-
-#[async_trait]
-impl CdpTransport for RootSession {
-    async fn send(
-        &self,
-        session_id: Option<&str>,
-        method: &str,
-        params: Value,
-    ) -> bagent_core::Result<Value> {
-        let s = session_id.filter(|s| *s != ROOT_SESSION);
-        self.inner.send(s, method, params).await
-    }
-
-    fn events(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Tab {
@@ -163,7 +96,10 @@ pub async fn ws_from_port(port: u16) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use bagent_cdp::Event;
     use std::sync::Mutex;
+    use tokio::sync::broadcast;
 
     #[derive(Default)]
     struct FakeCdp {
@@ -201,48 +137,6 @@ mod tests {
             title: String::new(),
             active,
         }
-    }
-
-    #[tokio::test]
-    async fn root_session_maps_both_ways() {
-        let (tx, _) = broadcast::channel(8);
-        let inner = Arc::new(FakeCdp {
-            events: Some(tx.clone()),
-            ..FakeCdp::default()
-        });
-        let r = RootSession::new(inner.clone());
-        let mut rx = r.events();
-        r.send(Some(ROOT_SESSION), "Page.enable", json!({}))
-            .await
-            .unwrap();
-        r.send(Some("child"), "DOM.enable", json!({}))
-            .await
-            .unwrap();
-        assert_eq!(
-            *inner.sent.lock().unwrap(),
-            [
-                (None, "Page.enable".into()),
-                (Some("child".into()), "DOM.enable".into())
-            ]
-        );
-        // The pump subscribes asynchronously; give it a turn before emitting.
-        tokio::task::yield_now().await;
-        for s in [None, Some("child".to_string())] {
-            tx.send(Event {
-                session_id: s,
-                method: "X.y".into(),
-                params: Value::Null,
-            })
-            .unwrap();
-        }
-        assert_eq!(
-            rx.recv().await.unwrap().session_id.as_deref(),
-            Some(ROOT_SESSION)
-        );
-        assert_eq!(
-            rx.recv().await.unwrap().session_id.as_deref(),
-            Some("child")
-        );
     }
 
     #[tokio::test]
