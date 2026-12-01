@@ -302,23 +302,19 @@ impl Ui {
     }
 
     fn queue_confirm(&self, p: PendingConfirm) {
-        let run_id = lock(&self.runs).current(now_ms(), &self.waiting());
+        let waiting = self.waiting();
+        let run_id = lock(&self.runs).run_for_confirm(&p.req, now_ms(), &waiting);
         let id = {
             let mut n = lock(&self.next_confirm);
             *n += 1;
             *n
         };
-        // `ConfirmRequest` carries no action or placeholders yet; the summary describes it.
-        let view = json!({
-            "id": format!("c-{id}"),
-            "run_id": run_id,
-            "created_at": now_ms() / 1000,
-            "summary": p.req.summary,
-            "origin": p.req.origin,
-            "reason": p.req.reason,
-            "action": null,
-            "unresolved": [],
-        });
+        let view = runs::confirmation_view(
+            &format!("c-{id}"),
+            run_id.as_deref(),
+            &p.req,
+            now_ms() / 1000,
+        );
         lock(&self.pending).insert(
             id,
             Pending {
@@ -371,13 +367,12 @@ impl Ui {
     }
 
     async fn call(&self, cmd: Command) -> std::result::Result<Value, ApiError> {
-        let r = self
-            .svc
-            .handle(Request {
-                id: String::new(),
-                cmd,
-            })
-            .await;
+        self.call_as(String::new(), cmd).await
+    }
+
+    /// `call` under a request id; a flow run uses it as its run id, so Stop can cancel it.
+    async fn call_as(&self, id: String, cmd: Command) -> std::result::Result<Value, ApiError> {
+        let r = self.svc.handle(Request { id, cmd }).await;
         if r.success {
             Ok(r.data.unwrap_or(Value::Null))
         } else {
@@ -421,13 +416,14 @@ impl Ui {
         } else {
             Vec::new()
         };
-        let chrome =
-            (s["transport"] == "direct").then(|| json!({"version": null, "endpoint": null}));
+        let chrome = (s["transport"] == "direct").then(
+            || json!({"version": s["chrome"]["version"], "endpoint": s["chrome"]["endpoint"]}),
+        );
         let extension = (!s["relay"].is_null()).then(|| {
             json!({
                 "paired": self.svc.paths.relay_token().exists(),
-                "version": null,
-                "last_seen": null,
+                "version": s["relay"]["extension_version"],
+                "last_seen": s["relay"]["extension_last_seen"],
             })
         });
         json!({
@@ -652,8 +648,7 @@ async fn run_get(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult
         .ok_or_else(|| ApiError::not_found("such run"))
 }
 
-/// Ends the run and denies its pending confirmations. A replay already in progress finishes
-/// its current reversible steps: `Service` has no cancel yet, but nothing irreversible runs.
+/// Ends the run, denies its pending confirmations and cancels its replay before the next step.
 async fn run_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
     let waiting = ui.waiting();
     let live = lock(&ui.runs)
@@ -661,6 +656,7 @@ async fn run_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResul
         .ok_or_else(|| ApiError::not_found("such run"))?
         .is_live();
     if live {
+        ui.svc.cancel_run(&id);
         lock(&ui.runs).finish(
             &id,
             RunStatus::Stopped,
@@ -802,13 +798,12 @@ async fn flow_run(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Bytes
     ui.send_status_changes();
     let (ui2, rid) = (ui.clone(), run_id.clone());
     tokio::spawn(async move {
-        let res = ui2
-            .call(Command::FlowRun {
-                name: f.name.clone(),
-                vars,
-                allow: Vec::new(),
-            })
-            .await;
+        let cmd = Command::FlowRun {
+            name: f.name.clone(),
+            vars,
+            allow: Vec::new(),
+        };
+        let res = ui2.call_as(rid.clone(), cmd).await;
         let (status, error) = match res {
             Ok(v) => match v["outcome"].as_str() {
                 Some("done") => (RunStatus::Done, None),

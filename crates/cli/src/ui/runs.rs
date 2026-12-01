@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use bagent_core::Action;
+use bagent_core::{Action, ConfirmRequest};
 use bagent_guard::{AuditDecision, AuditEntry};
 use serde_json::{Value, json};
 
@@ -148,6 +148,52 @@ fn outcome(d: &AuditDecision) -> &'static str {
         AuditDecision::Denied => "denied",
         AuditDecision::Blocked => "blocked",
     }
+}
+
+/// `{{name}}` placeholders still in `action`'s strings, in order, without repeats.
+pub fn unresolved(action: &Action) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                let mut rest = s.as_str();
+                while let Some((_, after)) = rest.split_once("{{") {
+                    let Some((name, tail)) = after.split_once("}}") else {
+                        break;
+                    };
+                    let name = name.trim().to_string();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                    rest = tail;
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::to_value(action).unwrap_or_default(), &mut out);
+    out
+}
+
+/// A pending confirmation as the dashboard shows it (`Confirmation` in webui/API.md).
+pub fn confirmation_view(
+    id: &str,
+    run_id: Option<&str>,
+    req: &ConfirmRequest,
+    created_at: u64,
+) -> Value {
+    json!({
+        "id": id,
+        "run_id": run_id,
+        "created_at": created_at,
+        "summary": req.summary,
+        "origin": req.origin,
+        "reason": req.reason,
+        "action": req.action,
+        "unresolved": unresolved(&req.action),
+    })
 }
 
 #[derive(Debug, Default)]
@@ -365,6 +411,29 @@ impl Runs {
             .map(|r| r.id.clone())
     }
 
+    /// The run a confirmation belongs to: the one the daemon ran under that id (dashboard
+    /// replays), else the live run of the same task. Only a request without a task (older
+    /// callers) falls back to the latest live run, so another task's run is never blamed.
+    pub fn run_for_confirm(
+        &self,
+        req: &ConfirmRequest,
+        now_ms: u64,
+        waiting: &HashSet<String>,
+    ) -> Option<String> {
+        if let Some(r) = req.run_id.as_deref().and_then(|id| self.find(id)) {
+            return Some(r.id.clone());
+        }
+        if req.task_id.is_empty() {
+            return self.current(now_ms, waiting);
+        }
+        let key = task_key(&req.task_id);
+        self.runs
+            .iter()
+            .filter(|r| r.key == key && self.status(r, now_ms, waiting).is_live())
+            .max_by_key(|r| r.last_ms)
+            .map(|r| r.id.clone())
+    }
+
     /// Ids and statuses of every run, to notice changes over time.
     pub fn statuses(&self, now_ms: u64, waiting: &HashSet<String>) -> Vec<(String, RunStatus)> {
         self.runs
@@ -447,6 +516,55 @@ mod tests {
 
     fn none() -> HashSet<String> {
         HashSet::new()
+    }
+
+    fn confirm_req(task_id: &str, run_id: Option<&str>) -> ConfirmRequest {
+        ConfirmRequest {
+            summary: "fill textbox \"Email\"".into(),
+            origin: "https://shop.test".into(),
+            reason: "submit".into(),
+            action: Action::Fill {
+                target: Locator::role("textbox", "Email").into(),
+                value: "{{profile.email}} / {{ profile.name }} {{profile.email}}".into(),
+            },
+            run_id: run_id.map(String::from),
+            task_id: task_id.into(),
+        }
+    }
+
+    #[test]
+    fn confirmation_shows_action_and_unresolved_placeholders() {
+        let req = confirm_req("flow:apply", None);
+        let v = confirmation_view("c-1", Some("u-1"), &req, 42);
+        assert_eq!(v["run_id"], "u-1");
+        assert_eq!(
+            v["action"]["value"],
+            "{{profile.email}} / {{ profile.name }} {{profile.email}}"
+        );
+        assert_eq!(v["unresolved"], json!(["profile.email", "profile.name"]));
+        assert_eq!(v["created_at"], 42);
+    }
+
+    #[test]
+    fn confirmation_maps_to_its_exact_run() {
+        let mut r = Runs::default();
+        let flow = r.start_flow("apply", "f1", 1_000);
+        let i = r.push(entry("act:9-1", 2_000, AuditDecision::Allowed));
+        let host = r.run_id(i).to_string();
+        // The dashboard's own run id wins.
+        let req = confirm_req("flow:apply", Some(&flow));
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(flow.clone()));
+        // An unknown daemon run id: the live run of the same task.
+        let req = confirm_req("flow:apply", Some("run-7"));
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(flow));
+        let req = confirm_req("act:9-2", None);
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(host.clone()));
+        // A task with no run yet is not pinned on another task's run.
+        let req = confirm_req("act:5-1", None);
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), None);
+        // No task at all: the latest live run.
+        let req = confirm_req("", None);
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(host));
     }
 
     #[test]

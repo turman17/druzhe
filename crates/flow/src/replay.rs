@@ -323,6 +323,11 @@ impl<'a> Replayer<'a> {
                     .clone()
                     .or(classified)
                     .unwrap_or_else(|| "irreversible step".into()),
+                // Flow vars are substituted, vault placeholders are not; the confirming
+                // `Confirm` (the daemon's guard) knows the task and run.
+                action: action.clone(),
+                run_id: None,
+                task_id: String::new(),
             };
             if self.confirm.confirm(&req).await? == Decision::Deny {
                 return Ok(StepResult::Denied);

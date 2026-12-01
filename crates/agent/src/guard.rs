@@ -120,6 +120,9 @@ impl<'a> Guarded<'a> {
             summary,
             origin: origin(&self.inner.url().await?),
             reason,
+            action: action.clone(),
+            run_id: None,
+            task_id: self.task_id.clone(),
         };
         let d = self.confirm(&req).await?;
         if d == Decision::Deny {
