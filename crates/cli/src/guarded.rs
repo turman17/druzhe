@@ -155,7 +155,8 @@ impl Browser for Guarded {
                 irreversible: false,
                 note: None,
             };
-            if let Some(reason) = irreversible_reason(&step, snap.as_ref()) {
+            // No previous step here, so Enter/Space with unknown focus asks (fails closed).
+            if let Some(reason) = irreversible_reason(&step, None, snap.as_ref()) {
                 let req = ConfirmRequest {
                     summary: summary(action, snap.as_ref()),
                     origin: origin.clone(),

@@ -513,12 +513,9 @@ impl Service {
         vars: HashMap<String, String>,
         allow: &[String],
     ) -> Result<Value> {
-        let mut flow = self.flow(name).await?;
-        // Imported or hand-edited flows may lack the flag; the classifier fills it in so a
-        // submit never runs unconfirmed.
-        for s in &mut flow.steps {
-            s.irreversible |= irreversible_reason(s, None).is_some();
-        }
+        // Replayer classifies each step against the live snapshot, so imported or hand-edited
+        // flows that lack the irreversible flag still confirm before a submit.
+        let flow = self.flow(name).await?;
         let g = Arc::new(
             self.guarded(format!("flow:{}", flow.name), allow, false)
                 .await?,
@@ -573,7 +570,9 @@ async fn replay(
 ) -> Result<ReplayReport> {
     let rt = tokio::runtime::Handle::current();
     let report = tokio::task::spawn_blocking(move || {
-        rt.block_on(Replayer::new(&*g, &*g, &NoHeal, &store).run(&flow, &vars))
+        rt.block_on(
+            Replayer::new(&*g, &*g, &NoHeal, &store, &irreversible_reason).run(&flow, &vars),
+        )
     })
     .await
     .context("replay task")??;
