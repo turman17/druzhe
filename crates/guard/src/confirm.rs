@@ -213,6 +213,12 @@ mod tests {
             summary: "click \"Submit\"\u{1b}[2K\u{202E}".into(),
             origin: "https://x.test".into(),
             reason: "submit".into(),
+            action: bagent_core::Action::Fill {
+                target: bagent_core::Ref(1).into(),
+                value: "{{profile.email}}".into(),
+            },
+            run_id: Some("run-1".into()),
+            task_id: "flow:apply".into(),
         }
     }
 
@@ -293,6 +299,10 @@ mod tests {
         tokio::spawn(async move {
             let p = rx.recv().await.unwrap();
             assert_eq!(p.req.origin, "https://x.test");
+            // The queue's reader (dashboard) sees the action unresolved and the exact run.
+            assert_eq!(p.req.action, req().action);
+            assert_eq!(p.req.run_id.as_deref(), Some("run-1"));
+            assert_eq!(p.req.task_id, "flow:apply");
             p.respond(Decision::Approve);
         });
         assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Approve);

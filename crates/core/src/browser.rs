@@ -45,6 +45,15 @@ pub struct ConfirmRequest {
     pub summary: String,
     pub origin: String,
     pub reason: String,
+    /// The action as planned, vault placeholders (`{{profile.email}}`) left unresolved so a
+    /// confirmation UI can show them without the secrets.
+    pub action: Action,
+    /// The run this belongs to, when the caller tracks runs (daemon replays do).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// The audit task id, e.g. `flow:apply` or `act:123-4`.
+    #[serde(default)]
+    pub task_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +130,9 @@ mod tests {
             summary: "click".into(),
             origin: "https://x.test".into(),
             reason: "submit".into(),
+            action: a.clone(),
+            run_id: None,
+            task_id: "t".into(),
         };
         assert_eq!(block_on(c.confirm(&req)).unwrap(), Decision::Deny);
     }

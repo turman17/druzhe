@@ -39,15 +39,16 @@ const ENV_PROVIDERS: &[(&str, &str)] = &[
     ("openrouter", "OPENROUTER_API_KEY"),
 ];
 
-/// Top and cheap model per provider kind when `[tiers]` is empty.
-fn default_tiers(kind: &str) -> Option<(&'static str, &'static str)> {
-    Some(match kind {
-        "anthropic" => ("claude-sonnet-5-5", "claude-haiku-5-5"),
-        "openai" => ("gpt-6.2-astra", "gpt-6.2-sol"),
-        "gemini" => ("gemini-4-neon", "gemini-3.8-flash"),
-        "openrouter" => ("anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5"),
-        _ => return None,
-    })
+/// Top and cheap model of a provider kind on its official endpoint: the models `auto`
+/// chooses from besides those named in `[tiers]`.
+fn default_models(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "anthropic" => &["claude-sonnet-5-5", "claude-haiku-5-5"],
+        "openai" => &["gpt-6.2-astra", "gpt-6.2-sol"],
+        "gemini" => &["gemini-4-neon", "gemini-3.8-flash"],
+        "openrouter" => &["anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5"],
+        _ => &[],
+    }
 }
 
 /// The configured providers, else one per API key variable that is set.
@@ -95,7 +96,7 @@ fn build_provider(name: &str, p: &ProviderConfig) -> Result<Arc<dyn LlmProvider>
             })
         }
         "openrouter" => Arc::new(OpenAiCompat::openrouter(key()?)),
-        "openai" => {
+        "openai" | "ollama" => {
             let o = match &p.api_key {
                 Some(_) => OpenAiCompat::openai(key()?),
                 None => OpenAiCompat::ollama(),
@@ -116,54 +117,95 @@ fn build_provider(name: &str, p: &ProviderConfig) -> Result<Arc<dyn LlmProvider>
     })
 }
 
-/// Top and cheap `provider/model` specs: CLI flags, then `[tiers]`, then the defaults of the
-/// first provider. A tier left unset uses the other one.
-fn tier_specs(
-    config: &Config,
-    args: &RunArgs,
-    providers: &BTreeMap<String, ProviderConfig>,
-) -> Result<(String, String)> {
-    let top = args.tier_top.clone().or(config.tiers.top.clone());
-    let cheap = args.tier_cheap.clone().or(config.tiers.cheap.clone());
-    match (top, cheap) {
-        (Some(t), Some(c)) => Ok((t, c)),
-        (Some(t), None) => Ok((t.clone(), t)),
-        (None, Some(c)) => Ok((c.clone(), c)),
-        (None, None) => {
-            let first = ENV_PROVIDERS
-                .iter()
-                .find_map(|(k, _)| providers.get_key_value(*k))
-                .or_else(|| providers.iter().next());
-            let (name, p) = first.ok_or_else(|| {
-                anyhow!(
-                    "no model provider: set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY or \
-                     OPENROUTER_API_KEY for the daemon, or add [providers] to config.toml"
-                )
-            })?;
-            let (t, c) = default_tiers(&p.kind)
-                .ok_or_else(|| anyhow!("set [tiers] top and cheap for provider {name}"))?;
-            Ok((format!("{name}/{t}"), format!("{name}/{c}")))
-        }
+/// Stands in for a provider while `auto` chooses; never called.
+struct Unbuilt;
+
+#[async_trait]
+impl LlmProvider for Unbuilt {
+    async fn stream(&self, _: &ChatRequest) -> bagent_llm::Result<EventStream> {
+        Err(LlmError::Stream("provider not built".into()))
     }
 }
 
-/// Pins top, cheap and (if set) vision to their models, each behind a meter.
+/// `provider/model` per tier. A tier is fixed by `--tier-*`, else `[tiers]`; unset or `auto`
+/// lets the agent's router pick the cheapest candidate that meets the tier. Candidates are
+/// the fixed tier models plus each official-endpoint provider's defaults; unknown prices are
+/// skipped unless local. Vision is left out when nothing fits it.
+fn resolve_tiers(
+    config: &Config,
+    args: &RunArgs,
+    providers: &BTreeMap<String, ProviderConfig>,
+) -> Result<Vec<(Tier, String)>> {
+    if providers.is_empty() {
+        bail!(
+            "no model provider: set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY or \
+             OPENROUTER_API_KEY for the daemon, or add [providers] to config.toml"
+        );
+    }
+    let t = &config.tiers;
+    let wanted = [
+        (Tier::Top, args.tier_top.clone().or(t.top.clone())),
+        (Tier::Cheap, args.tier_cheap.clone().or(t.cheap.clone())),
+        (Tier::Vision, t.vision.clone()),
+    ]
+    .map(|(tier, spec)| (tier, spec.filter(|s| s != "auto")));
+
+    let mut specs: Vec<String> = wanted.iter().filter_map(|(_, s)| s.clone()).collect();
+    for (name, p) in providers.iter().filter(|(_, p)| p.base_url.is_none()) {
+        for m in default_models(&p.kind) {
+            specs.push(format!("{name}/{m}"));
+        }
+    }
+    let unbuilt: Arc<dyn LlmProvider> = Arc::new(Unbuilt);
+    let mut candidates = Vec::new();
+    for spec in &specs {
+        let (_, p) = split_spec(spec, providers)?;
+        // The full spec as the id: pricing and caps read only the part after the last '/'.
+        let m = Model::new(unbuilt.clone(), spec);
+        candidates.push(match &p.base_url {
+            Some(b) => m.with_base_url(b),
+            None => m,
+        });
+    }
+    let auto = Router::new(candidates);
+
+    let mut out = Vec::new();
+    for (tier, spec) in wanted {
+        match spec.or_else(|| auto.pick(tier).map(|m| m.model.clone())) {
+            Some(s) => out.push((tier, s)),
+            None if tier == Tier::Vision => {}
+            None => bail!(
+                "no configured model fits the {} tier automatically (unknown prices are never \
+                 picked unless local); set [tiers] {0} = \"provider/model\"",
+                tier_name(tier)
+            ),
+        }
+    }
+    Ok(out)
+}
+
+fn split_spec<'a>(
+    spec: &'a str,
+    providers: &'a BTreeMap<String, ProviderConfig>,
+) -> Result<(&'a str, &'a ProviderConfig)> {
+    let (name, model) = spec
+        .split_once('/')
+        .filter(|(_, m)| !m.is_empty())
+        .ok_or_else(|| anyhow!("tier model {spec:?} is not \"auto\" or provider/model"))?;
+    let p = providers
+        .get(name)
+        .ok_or_else(|| anyhow!("tier model {spec:?}: no provider named {name:?}"))?;
+    Ok((model, p))
+}
+
+/// Pins every tier to its model, each behind a meter labelled with the tier.
 fn router(config: &Config, args: &RunArgs, meter: &Arc<Mutex<Meter>>) -> Result<Router> {
     let providers = providers(config);
-    let (top, cheap) = tier_specs(config, args, &providers)?;
-    let mut tiers = vec![(Tier::Top, top), (Tier::Cheap, cheap)];
-    if let Some(v) = &config.tiers.vision {
-        tiers.push((Tier::Vision, v.clone()));
-    }
     let mut built: BTreeMap<String, Arc<dyn LlmProvider>> = BTreeMap::new();
     let mut router = Router::new(Vec::new());
-    for (tier, spec) in tiers {
-        let (name, model) = spec
-            .split_once('/')
-            .ok_or_else(|| anyhow!("tier model {spec:?} is not provider/model"))?;
-        let p = providers
-            .get(name)
-            .ok_or_else(|| anyhow!("tier model {spec:?}: no provider named {name:?}"))?;
+    for (tier, spec) in resolve_tiers(config, args, &providers)? {
+        let (model, p) = split_spec(&spec, &providers)?;
+        let name = &spec[..spec.len() - model.len() - 1];
         let inner = match built.get(name) {
             Some(i) => i.clone(),
             None => {
@@ -409,7 +451,7 @@ pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result
         .allowlist(OriginAllowlist::new(patterns)?)
         .vault(vault)
         .audit(AuditLog::open(&svc.paths.audit_log())?);
-    let agent = Agent::new(router, guard, svc.store().clone()).opts(AgentOpts {
+    let agent = Agent::new(router, guard, svc.store()).opts(AgentOpts {
         profile_keys: keys,
         ..AgentOpts::default()
     });
@@ -717,29 +759,73 @@ mod tests {
         assert_eq!(describe(&n), "navigate https://x.test/p");
     }
 
+    fn provider(kind: &str, base_url: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            kind: kind.into(),
+            api_key: Some("env:X".into()),
+            base_url: base_url.map(String::from),
+            script: None,
+        }
+    }
+
+    fn tiers(c: &Config, args: &RunArgs) -> Result<BTreeMap<&'static str, String>> {
+        Ok(resolve_tiers(c, args, &c.providers)?
+            .into_iter()
+            .map(|(t, s)| (tier_name(t), s))
+            .collect())
+    }
+
     #[test]
-    fn default_tiers_follow_the_first_env_provider() {
+    fn auto_picks_the_cheapest_default_meeting_each_tier() {
         let mut c = Config::default();
-        c.providers.insert(
-            "openai".into(),
-            ProviderConfig {
-                kind: "openai".into(),
-                api_key: Some("env:X".into()),
-                base_url: None,
-                script: None,
-            },
-        );
-        let (t, ch) = tier_specs(&c, &RunArgs::default(), &c.providers).unwrap();
-        assert_eq!(
-            (t.as_str(), ch.as_str()),
-            ("openai/gpt-6.2-astra", "openai/gpt-6.2-sol")
-        );
+        c.providers.insert("a".into(), provider("anthropic", None));
+        let t = tiers(&c, &RunArgs::default()).unwrap();
+        assert_eq!(t["top"], "a/claude-sonnet-5-5");
+        assert_eq!(t["cheap"], "a/claude-haiku-5-5");
+        assert_eq!(t["vision"], "a/claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn fixed_tiers_win_and_auto_fills_the_rest() {
+        let mut c = Config::default();
+        c.providers.insert("a".into(), provider("anthropic", None));
+        c.tiers.top = Some("a/claude-opus-5-5".into());
+        c.tiers.cheap = Some("a/claude-sonnet-5-5".into());
         let args = RunArgs {
-            tier_top: Some("openai/gpt-6.2-sol".into()),
+            tier_cheap: Some("auto".into()),
             ..RunArgs::default()
         };
-        let (t, ch) = tier_specs(&c, &args, &c.providers).unwrap();
-        assert_eq!(t, ch);
+        let t = tiers(&c, &args).unwrap();
+        assert_eq!(t["top"], "a/claude-opus-5-5");
+        assert_eq!(
+            t["cheap"], "a/claude-haiku-5-5",
+            "--tier-cheap=auto overrides config"
+        );
+    }
+
+    #[test]
+    fn auto_skips_unpriced_remote_models_but_takes_local_ones() {
+        let mut c = Config::default();
+        c.providers.insert(
+            "r".into(),
+            provider("openai", Some("https://llm.example/v1")),
+        );
+        c.tiers.top = Some("r/mystery-1".into());
+        let e = tiers(&c, &RunArgs::default()).unwrap_err();
+        assert!(format!("{e:#}").contains("cheap"), "{e:#}");
+
+        c.providers.insert(
+            "r".into(),
+            provider("ollama", Some("http://localhost:11434/v1")),
+        );
+        let t = tiers(&c, &RunArgs::default()).unwrap();
+        assert_eq!(t["cheap"], "r/mystery-1");
+    }
+
+    #[test]
+    fn no_provider_is_a_clear_error() {
+        let e = tiers(&Config::default(), &RunArgs::default()).unwrap_err();
+        assert!(format!("{e:#}").contains("no model provider"), "{e:#}");
     }
 
     #[test]

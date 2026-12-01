@@ -1,0 +1,656 @@
+//! Runs as the dashboard shows them, derived from the audit log. Every guarded action writes
+//! one line, so grouping lines by task gives each run's steps without a hook in `Service`.
+//! Runs the dashboard starts itself are tracked from start to finish; the rest (CLI, MCP) are
+//! split by an idle gap.
+
+use std::collections::HashSet;
+
+use bagent_core::{Action, ConfirmRequest};
+use bagent_guard::{AuditDecision, AuditEntry};
+use serde_json::{Value, json};
+
+/// A task with no new action for this long is a finished run.
+pub const RUN_GAP_MS: u64 = 120_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Running,
+    WaitingConfirm,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::WaitingConfirm => "waiting_confirm",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Running | Self::WaitingConfirm)
+    }
+}
+
+struct End {
+    at_ms: u64,
+    status: RunStatus,
+    error: Option<String>,
+}
+
+struct Run {
+    id: String,
+    /// Task id without a per-request counter, so one client's actions share a run.
+    key: String,
+    task: String,
+    flow_id: Option<String>,
+    started_ms: u64,
+    last_ms: u64,
+    steps: Vec<usize>,
+    /// Started by the dashboard: open until `finish`, however long it idles.
+    tracked: bool,
+    end: Option<End>,
+}
+
+impl Run {
+    fn mode(&self) -> &'static str {
+        if self.key.starts_with("flow:") {
+            "replay"
+        } else {
+            "host"
+        }
+    }
+
+    fn tier(&self) -> &'static str {
+        // Host-mode actions are picked by the host's model, the nearest thing to `top`.
+        if self.mode() == "replay" {
+            "replay"
+        } else {
+            "top"
+        }
+    }
+
+    fn is_open(&self, ts_ms: u64) -> bool {
+        self.end.is_none() && (self.tracked || ts_ms.saturating_sub(self.last_ms) < RUN_GAP_MS)
+    }
+}
+
+/// The audit log and the runs grouped from it, in file order.
+#[derive(Default)]
+pub struct Runs {
+    entries: Vec<(AuditEntry, usize)>,
+    runs: Vec<Run>,
+    next_tracked: u64,
+}
+
+/// `act:123-4` and `act:123-5` are the same client; `flow:apply` is one flow.
+fn task_key(task_id: &str) -> String {
+    match task_id.rsplit_once('-') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => head.into(),
+        _ => task_id.into(),
+    }
+}
+
+fn task_label(key: &str) -> String {
+    if let Some(name) = key.strip_prefix("flow:") {
+        format!("flow: {name}")
+    } else if key == "act" || key.starts_with("act:") {
+        "host actions".into()
+    } else {
+        key.into()
+    }
+}
+
+fn action_kind(a: &Action) -> String {
+    serde_json::to_value(a)
+        .ok()
+        .and_then(|v| v["action"].as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+fn summary(e: &AuditEntry) -> String {
+    let what = match &e.action {
+        Action::Navigate { url } => format!("navigate {url}"),
+        a => action_kind(a),
+    };
+    match &e.reason {
+        Some(r) => format!("{what}: {r}"),
+        None => what,
+    }
+}
+
+fn step_status(d: &AuditDecision) -> &'static str {
+    match d {
+        AuditDecision::Allowed | AuditDecision::Approved => "ok",
+        AuditDecision::Denied => "denied",
+        AuditDecision::Blocked => "failed",
+    }
+}
+
+fn audit_kind(e: &AuditEntry) -> &'static str {
+    match (&e.decision, &e.action) {
+        (AuditDecision::Blocked, _) => "blocked",
+        (AuditDecision::Approved | AuditDecision::Denied, _) => "confirm",
+        (_, Action::Navigate { .. }) => "navigate",
+        _ => "action",
+    }
+}
+
+fn outcome(d: &AuditDecision) -> &'static str {
+    match d {
+        AuditDecision::Allowed => "ok",
+        AuditDecision::Approved => "approved",
+        AuditDecision::Denied => "denied",
+        AuditDecision::Blocked => "blocked",
+    }
+}
+
+/// `{{name}}` placeholders still in `action`'s strings, in order, without repeats.
+pub fn unresolved(action: &Action) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                let mut rest = s.as_str();
+                while let Some((_, after)) = rest.split_once("{{") {
+                    let Some((name, tail)) = after.split_once("}}") else {
+                        break;
+                    };
+                    let name = name.trim().to_string();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                    rest = tail;
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::to_value(action).unwrap_or_default(), &mut out);
+    out
+}
+
+/// A pending confirmation as the dashboard shows it (`Confirmation` in webui/API.md).
+pub fn confirmation_view(
+    id: &str,
+    run_id: Option<&str>,
+    req: &ConfirmRequest,
+    created_at: u64,
+) -> Value {
+    json!({
+        "id": id,
+        "run_id": run_id,
+        "created_at": created_at,
+        "summary": req.summary,
+        "origin": req.origin,
+        "reason": req.reason,
+        "action": req.action,
+        "unresolved": unresolved(&req.action),
+    })
+}
+
+#[derive(Debug, Default)]
+pub struct AuditQuery {
+    pub q: Option<String>,
+    pub kind: Option<String>,
+    pub outcome: Option<String>,
+    pub run_id: Option<String>,
+    pub since: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+impl Runs {
+    /// Adds one audit line; returns the index of the run it joined.
+    pub fn push(&mut self, e: AuditEntry) -> usize {
+        let key = task_key(&e.task_id);
+        let open = self
+            .runs
+            .iter()
+            .rposition(|r| r.key == key && r.is_open(e.ts_ms));
+        let idx = open.unwrap_or_else(|| {
+            self.runs.push(Run {
+                id: format!("r-{}", self.entries.len()),
+                task: task_label(&key),
+                key,
+                flow_id: None,
+                started_ms: e.ts_ms,
+                last_ms: e.ts_ms,
+                steps: Vec::new(),
+                tracked: false,
+                end: None,
+            });
+            self.runs.len() - 1
+        });
+        let run = &mut self.runs[idx];
+        run.last_ms = run.last_ms.max(e.ts_ms);
+        run.steps.push(self.entries.len());
+        self.entries.push((e, idx));
+        idx
+    }
+
+    /// Opens a run for a flow the dashboard is about to replay; its audit lines join it.
+    pub fn start_flow(&mut self, name: &str, flow_id: &str, now_ms: u64) -> String {
+        self.next_tracked += 1;
+        let key = format!("flow:{name}");
+        // A replay of the same flow still idling from the CLI is over now.
+        for r in self.runs.iter_mut().filter(|r| r.key == key) {
+            if r.is_open(now_ms) {
+                r.end = Some(End {
+                    at_ms: r.last_ms,
+                    status: RunStatus::Done,
+                    error: None,
+                });
+            }
+        }
+        let id = format!("u-{}-{}", now_ms, self.next_tracked);
+        self.runs.push(Run {
+            id: id.clone(),
+            task: task_label(&key),
+            key,
+            flow_id: Some(flow_id.into()),
+            started_ms: now_ms,
+            last_ms: now_ms,
+            steps: Vec::new(),
+            tracked: true,
+            end: None,
+        });
+        id
+    }
+
+    /// Ends a run; false if it is unknown or already ended.
+    pub fn finish(
+        &mut self,
+        id: &str,
+        status: RunStatus,
+        error: Option<String>,
+        now_ms: u64,
+    ) -> bool {
+        match self.runs.iter_mut().find(|r| r.id == id) {
+            Some(r) if r.end.is_none() => {
+                r.end = Some(End {
+                    at_ms: now_ms,
+                    status,
+                    error,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.runs.retain(|r| r.tracked);
+        for r in &mut self.runs {
+            r.steps.clear();
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<&Run> {
+        self.runs.iter().find(|r| r.id == id)
+    }
+
+    pub fn run_id(&self, idx: usize) -> &str {
+        &self.runs[idx].id
+    }
+
+    fn status(&self, r: &Run, now_ms: u64, waiting: &HashSet<String>) -> RunStatus {
+        if let Some(end) = &r.end {
+            return end.status;
+        }
+        if waiting.contains(&r.id) {
+            return RunStatus::WaitingConfirm;
+        }
+        if r.tracked || now_ms.saturating_sub(r.last_ms) < RUN_GAP_MS {
+            return RunStatus::Running;
+        }
+        match r.steps.last().map(|&i| &self.entries[i].0.decision) {
+            Some(AuditDecision::Denied) => RunStatus::Stopped,
+            Some(AuditDecision::Blocked) => RunStatus::Failed,
+            _ => RunStatus::Done,
+        }
+    }
+
+    pub fn run_status(
+        &self,
+        id: &str,
+        now_ms: u64,
+        waiting: &HashSet<String>,
+    ) -> Option<RunStatus> {
+        self.find(id).map(|r| self.status(r, now_ms, waiting))
+    }
+
+    fn summary_of(&self, r: &Run, now_ms: u64, waiting: &HashSet<String>) -> Value {
+        let status = self.status(r, now_ms, waiting);
+        let ended = match &r.end {
+            Some(e) => Some(e.at_ms),
+            None if !status.is_live() => Some(r.last_ms),
+            None => None,
+        };
+        json!({
+            "id": r.id,
+            "task": r.task,
+            "status": status.as_str(),
+            "mode": r.mode(),
+            "flow_id": r.flow_id,
+            "started_at": r.started_ms / 1000,
+            "ended_at": ended.map(|t| t / 1000),
+            "totals": totals(),
+        })
+    }
+
+    pub fn step(&self, entry: usize) -> Value {
+        let (e, idx) = &self.entries[entry];
+        let r = &self.runs[*idx];
+        let n = r.steps.iter().position(|&i| i == entry).unwrap_or(0) + 1;
+        let mut v = json!({
+            "n": n,
+            "at": e.ts_ms / 1000,
+            "tier": r.tier(),
+            "model": null,
+            "action": e.action,
+            "summary": summary(e),
+            "status": step_status(&e.decision),
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cost_usd": 0.0,
+            "duration_ms": 0,
+        });
+        if matches!(e.decision, AuditDecision::Denied | AuditDecision::Blocked) {
+            v["error"] = json!(e.reason.clone().unwrap_or_else(|| "denied".into()));
+        }
+        v
+    }
+
+    /// Newest first.
+    pub fn summaries(&self, limit: usize, now_ms: u64, waiting: &HashSet<String>) -> Vec<Value> {
+        let mut runs: Vec<&Run> = self.runs.iter().collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
+        runs.into_iter()
+            .take(limit)
+            .map(|r| self.summary_of(r, now_ms, waiting))
+            .collect()
+    }
+
+    pub fn summary(&self, id: &str, now_ms: u64, waiting: &HashSet<String>) -> Option<Value> {
+        self.find(id).map(|r| self.summary_of(r, now_ms, waiting))
+    }
+
+    pub fn detail(&self, id: &str, now_ms: u64, waiting: &HashSet<String>) -> Option<Value> {
+        let r = self.find(id)?;
+        let mut v = self.summary_of(r, now_ms, waiting);
+        let origin = r.steps.last().map(|&i| self.entries[i].0.origin.clone());
+        v["origin"] = json!(origin.unwrap_or_default());
+        v["steps"] = r.steps.iter().map(|&i| self.step(i)).collect();
+        v["snapshot"] = Value::Null;
+        v["has_screenshot"] = json!(false);
+        if let Some(err) = r.end.as_ref().and_then(|e| e.error.clone()) {
+            v["error"] = json!(err);
+        }
+        Some(v)
+    }
+
+    /// The live run that started last, if any.
+    pub fn current(&self, now_ms: u64, waiting: &HashSet<String>) -> Option<String> {
+        self.runs
+            .iter()
+            .filter(|r| self.status(r, now_ms, waiting).is_live())
+            .max_by_key(|r| r.last_ms)
+            .map(|r| r.id.clone())
+    }
+
+    /// The run a confirmation belongs to: the one the daemon ran under that id (dashboard
+    /// replays), else the live run of the same task. Only a request without a task (older
+    /// callers) falls back to the latest live run, so another task's run is never blamed.
+    pub fn run_for_confirm(
+        &self,
+        req: &ConfirmRequest,
+        now_ms: u64,
+        waiting: &HashSet<String>,
+    ) -> Option<String> {
+        if let Some(r) = req.run_id.as_deref().and_then(|id| self.find(id)) {
+            return Some(r.id.clone());
+        }
+        if req.task_id.is_empty() {
+            return self.current(now_ms, waiting);
+        }
+        let key = task_key(&req.task_id);
+        self.runs
+            .iter()
+            .filter(|r| r.key == key && self.status(r, now_ms, waiting).is_live())
+            .max_by_key(|r| r.last_ms)
+            .map(|r| r.id.clone())
+    }
+
+    /// Ids and statuses of every run, to notice changes over time.
+    pub fn statuses(&self, now_ms: u64, waiting: &HashSet<String>) -> Vec<(String, RunStatus)> {
+        self.runs
+            .iter()
+            .map(|r| (r.id.clone(), self.status(r, now_ms, waiting)))
+            .collect()
+    }
+
+    /// Matching audit entries, newest first, and how many matched before `limit`.
+    pub fn audit(&self, q: &AuditQuery) -> (Vec<Value>, usize) {
+        let needle =
+            q.q.as_deref()
+                .map(str::to_lowercase)
+                .filter(|s| !s.is_empty());
+        let mut total = 0;
+        let mut out = Vec::new();
+        let limit = q.limit.unwrap_or(200);
+        for (i, (e, idx)) in self.entries.iter().enumerate().rev() {
+            let run = &self.runs[*idx];
+            let summary = summary(e);
+            let kind = audit_kind(e);
+            let outcome = outcome(&e.decision);
+            let at = (e.ts_ms / 1000) as i64;
+            let keep = q.kind.as_deref().is_none_or(|k| k.is_empty() || k == kind)
+                && q.outcome
+                    .as_deref()
+                    .is_none_or(|o| o.is_empty() || o == outcome)
+                && q.run_id
+                    .as_deref()
+                    .is_none_or(|id| id.is_empty() || id == run.id)
+                && q.since.is_none_or(|s| at >= s)
+                && needle.as_deref().is_none_or(|n| {
+                    [summary.as_str(), e.origin.as_str(), run.task.as_str()]
+                        .iter()
+                        .any(|f| f.to_lowercase().contains(n))
+                });
+            if !keep {
+                continue;
+            }
+            total += 1;
+            if out.len() < limit {
+                out.push(json!({
+                    "id": format!("a-{i}"),
+                    "at": at,
+                    "run_id": run.id,
+                    "kind": kind,
+                    "origin": e.origin,
+                    "summary": summary,
+                    "tier": run.tier(),
+                    "outcome": outcome,
+                }));
+            }
+        }
+        (out, total)
+    }
+}
+
+/// The audit log carries no model usage; flow replays make no LLM calls.
+fn totals() -> Value {
+    json!({"llm_calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bagent_core::Locator;
+
+    fn entry(task: &str, ts_ms: u64, decision: AuditDecision) -> AuditEntry {
+        let mut e = AuditEntry::now(
+            task,
+            "https://shop.test",
+            &Action::Click {
+                target: Locator::role("button", "Go").into(),
+            },
+            decision,
+        );
+        e.ts_ms = ts_ms;
+        e
+    }
+
+    fn none() -> HashSet<String> {
+        HashSet::new()
+    }
+
+    fn confirm_req(task_id: &str, run_id: Option<&str>) -> ConfirmRequest {
+        ConfirmRequest {
+            summary: "fill textbox \"Email\"".into(),
+            origin: "https://shop.test".into(),
+            reason: "submit".into(),
+            action: Action::Fill {
+                target: Locator::role("textbox", "Email").into(),
+                value: "{{profile.email}} / {{ profile.name }} {{profile.email}}".into(),
+            },
+            run_id: run_id.map(String::from),
+            task_id: task_id.into(),
+        }
+    }
+
+    #[test]
+    fn confirmation_shows_action_and_unresolved_placeholders() {
+        let req = confirm_req("flow:apply", None);
+        let v = confirmation_view("c-1", Some("u-1"), &req, 42);
+        assert_eq!(v["run_id"], "u-1");
+        assert_eq!(
+            v["action"]["value"],
+            "{{profile.email}} / {{ profile.name }} {{profile.email}}"
+        );
+        assert_eq!(v["unresolved"], json!(["profile.email", "profile.name"]));
+        assert_eq!(v["created_at"], 42);
+    }
+
+    #[test]
+    fn confirmation_maps_to_its_exact_run() {
+        let mut r = Runs::default();
+        let flow = r.start_flow("apply", "f1", 1_000);
+        let i = r.push(entry("act:9-1", 2_000, AuditDecision::Allowed));
+        let host = r.run_id(i).to_string();
+        // The dashboard's own run id wins.
+        let req = confirm_req("flow:apply", Some(&flow));
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(flow.clone()));
+        // An unknown daemon run id: the live run of the same task.
+        let req = confirm_req("flow:apply", Some("run-7"));
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(flow));
+        let req = confirm_req("act:9-2", None);
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(host.clone()));
+        // A task with no run yet is not pinned on another task's run.
+        let req = confirm_req("act:5-1", None);
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), None);
+        // No task at all: the latest live run.
+        let req = confirm_req("", None);
+        assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(host));
+    }
+
+    #[test]
+    fn groups_by_task_and_idle_gap() {
+        let mut r = Runs::default();
+        let a = r.push(entry("act:1-1", 1_000, AuditDecision::Allowed));
+        let b = r.push(entry("act:1-2", 2_000, AuditDecision::Allowed));
+        let c = r.push(entry("flow:apply", 2_500, AuditDecision::Allowed));
+        let d = r.push(entry("act:1-3", 2_000 + RUN_GAP_MS, AuditDecision::Allowed));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        let list = r.summaries(10, 2_000 + RUN_GAP_MS, &none());
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0]["status"], "running");
+        assert_eq!(list[2]["status"], "done");
+        assert_eq!(list[2]["task"], "host actions");
+        assert_eq!(list[1]["mode"], "replay");
+    }
+
+    #[test]
+    fn tracked_flow_run_collects_its_lines_until_finished() {
+        let mut r = Runs::default();
+        let id = r.start_flow("apply", "f1", 1_000);
+        r.push(entry(
+            "flow:apply",
+            1_000 + 10 * RUN_GAP_MS,
+            AuditDecision::Allowed,
+        ));
+        r.push(entry(
+            "flow:apply",
+            1_000 + 11 * RUN_GAP_MS,
+            AuditDecision::Approved,
+        ));
+        let now = 1_000 + 20 * RUN_GAP_MS;
+        assert_eq!(r.run_status(&id, now, &none()), Some(RunStatus::Running));
+        assert!(r.finish(&id, RunStatus::Done, None, now));
+        let d = r.detail(&id, now, &none()).unwrap();
+        assert_eq!(d["status"], "done");
+        assert_eq!(d["flow_id"], "f1");
+        assert_eq!(d["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(d["steps"][1]["n"], 2);
+        // After it ended, the next replay line starts a new run.
+        r.push(entry("flow:apply", now + 1, AuditDecision::Allowed));
+        assert_eq!(r.summaries(10, now + 1, &none()).len(), 2);
+    }
+
+    #[test]
+    fn waiting_confirm_and_denied_end() {
+        let mut r = Runs::default();
+        let i = r.push(entry("act:9-1", 1_000, AuditDecision::Denied));
+        let id = r.run_id(i).to_string();
+        let waiting: HashSet<String> = [id.clone()].into();
+        assert_eq!(
+            r.run_status(&id, 1_500, &waiting),
+            Some(RunStatus::WaitingConfirm)
+        );
+        assert_eq!(r.current(1_500, &none()), Some(id.clone()));
+        assert_eq!(
+            r.run_status(&id, 1_000 + RUN_GAP_MS, &none()),
+            Some(RunStatus::Stopped)
+        );
+        assert_eq!(r.current(1_000 + RUN_GAP_MS, &none()), None);
+    }
+
+    #[test]
+    fn audit_filters_newest_first() {
+        let mut r = Runs::default();
+        r.push(entry("act:1-1", 1_000, AuditDecision::Allowed));
+        r.push(entry("act:1-2", 2_000, AuditDecision::Blocked));
+        r.push(entry("act:1-3", 3_000, AuditDecision::Approved));
+        let (all, total) = r.audit(&AuditQuery::default());
+        assert_eq!(total, 3);
+        assert_eq!(all[0]["id"], "a-2");
+        assert_eq!(all[0]["kind"], "confirm");
+        let (b, total) = r.audit(&AuditQuery {
+            outcome: Some("blocked".into()),
+            ..Default::default()
+        });
+        assert_eq!((total, b[0]["kind"].as_str()), (1, Some("blocked")));
+        let (lim, total) = r.audit(&AuditQuery {
+            q: Some("SHOP.test".into()),
+            limit: Some(1),
+            since: Some(2),
+            ..Default::default()
+        });
+        assert_eq!((lim.len(), total), (1, 2));
+    }
+}

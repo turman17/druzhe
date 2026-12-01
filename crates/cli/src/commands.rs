@@ -27,6 +27,18 @@ pub struct Cli {
 pub enum Cmd {
     /// Run the daemon in the foreground (other commands start it on demand).
     Daemon,
+    /// MCP server on stdio for Claude, Codex, Gemini and other hosts (holds the Chrome
+    /// connection and serves the daemon socket while it runs).
+    Mcp,
+    /// Run the daemon in the foreground with the web dashboard; prints its URL.
+    Ui {
+        /// Port on 127.0.0.1; 0 picks a free one.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Print the URL without opening a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Daemon and connection status.
     Status,
     /// Stop the daemon.
@@ -298,7 +310,13 @@ impl Cmd {
     /// The API command for commands that go to the daemon.
     pub fn to_command(&self) -> Result<Option<Command>> {
         Ok(Some(match self {
-            Cmd::Daemon | Cmd::Config { .. } | Cmd::Pair | Cmd::Run(_) | Cmd::Bench { .. } => {
+            Cmd::Daemon
+            | Cmd::Mcp
+            | Cmd::Ui { .. }
+            | Cmd::Config { .. }
+            | Cmd::Pair
+            | Cmd::Run(_)
+            | Cmd::Bench { .. } => {
                 return Ok(None);
             }
             Cmd::Unpair => Command::Unpair,
@@ -370,6 +388,16 @@ pub async fn run(cli: Cli) -> Result<i32> {
         Cmd::Daemon => {
             let config = Config::load(&paths.config_file())?;
             daemon::run(paths, config).await?;
+            return Ok(0);
+        }
+        Cmd::Mcp => {
+            let config = Config::load(&paths.config_file())?;
+            crate::mcp::run(paths, config).await?;
+            return Ok(0);
+        }
+        Cmd::Ui { port, no_open } => {
+            let config = Config::load(&paths.config_file())?;
+            crate::ui::run(paths, config, *port, !*no_open).await?;
             return Ok(0);
         }
         Cmd::Config { cmd } => {

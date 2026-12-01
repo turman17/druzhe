@@ -1,0 +1,1113 @@
+//! `bagent ui`: the dashboard (ADR 0008). Runs the daemon in this process with a loopback HTTP
+//! server next to the socket, so the dashboard, the CLI and MCP share one Chrome connection.
+//! Every request needs the right `Host`; `/api` also needs the per-start Bearer token, and
+//! writes a same-origin `Origin`. The JSON API is specified in docs/api.md.
+
+mod runs;
+mod settings;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, Request as HttpRequest, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use bagent_core::{Decision, Flow};
+use bagent_flow::FlowStore;
+use bagent_guard::{AuditEntry, PendingConfirm};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::api::{Command, Request};
+use crate::config::{Config, Paths};
+use crate::daemon;
+use crate::service::Service;
+use runs::{AuditQuery, RunStatus, Runs};
+
+/// Same policy as the `<meta>` tag in webui/src/index.html.
+const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; font-src 'self'";
+const TICK: Duration = Duration::from_millis(250);
+const CONNECTION_POLL: Duration = Duration::from_secs(2);
+
+#[derive(RustEmbed)]
+#[folder = "../../webui/dist/"]
+struct Assets;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[derive(Debug, Clone)]
+struct Event {
+    name: &'static str,
+    data: Value,
+}
+
+struct Pending {
+    view: Value,
+    run_id: Option<String>,
+    asked: Instant,
+    reply: PendingConfirm,
+}
+
+#[derive(Default)]
+struct Tail {
+    offset: u64,
+    partial: Vec<u8>,
+}
+
+/// Dashboard state, shared by the HTTP handlers and the background workers.
+pub struct Ui {
+    svc: Arc<Service>,
+    store: FlowStore,
+    token: String,
+    hosts: [String; 2],
+    origins: [String; 2],
+    runs: Mutex<Runs>,
+    tail: Mutex<Tail>,
+    /// Run statuses as last sent, to send `run_status` when one changes by itself.
+    sent: Mutex<HashMap<String, RunStatus>>,
+    pending: Mutex<BTreeMap<u64, Pending>>,
+    next_confirm: Mutex<u64>,
+    events: broadcast::Sender<Event>,
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+
+    fn not_found(what: &str) -> Self {
+        Self(StatusCode::NOT_FOUND, format!("no {what}"))
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+type ApiResult = std::result::Result<Json<Value>, ApiError>;
+
+fn parse<T: DeserializeOwned>(body: &Bytes) -> std::result::Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::bad(format!("bad body: {e}")))
+}
+
+impl Ui {
+    /// `port` is where the server listens; only that port is accepted in `Host` and `Origin`.
+    pub fn new(svc: Arc<Service>, store: FlowStore, token: String, port: u16) -> Arc<Self> {
+        let (events, _) = broadcast::channel(256);
+        let ui = Arc::new(Self {
+            svc,
+            store,
+            token,
+            hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")],
+            origins: [
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+            ],
+            runs: Mutex::default(),
+            tail: Mutex::default(),
+            sent: Mutex::default(),
+            pending: Mutex::default(),
+            next_confirm: Mutex::new(0),
+            events,
+        });
+        ui.ingest_audit();
+        ui.mark_sent();
+        ui
+    }
+
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/api/status", get(status))
+            .route("/api/runs", get(runs_list))
+            .route("/api/runs/current", get(run_current))
+            .route("/api/runs/{id}", get(run_get))
+            .route("/api/runs/{id}/stop", post(run_stop))
+            .route("/api/runs/{id}/screenshot", get(screenshot))
+            .route("/api/confirmations", get(confirmations))
+            .route("/api/confirmations/{id}", post(decide))
+            .route("/api/flows", get(flows))
+            .route("/api/flows/import", post(flow_import))
+            .route("/api/flows/{id}", get(flow_get).delete(flow_delete))
+            .route("/api/flows/{id}/vars", put(flow_vars))
+            .route("/api/flows/{id}/export", get(flow_export))
+            .route("/api/flows/{id}/run", post(flow_run))
+            .route("/api/audit", get(audit))
+            .route("/api/usage", get(usage))
+            .route("/api/settings", get(settings_get).put(settings_put))
+            .route("/api/connection", get(connection_get).put(connection_put))
+            .route("/api/connection/pair", post(pair))
+            .route("/api/connection/tabs/{id}/attach", post(attach))
+            .route("/api/events", get(events))
+            .route("/api/{*rest}", axum::routing::any(api_not_found))
+            .fallback(static_file)
+            .layer(middleware::from_fn_with_state(self.clone(), guard))
+            .with_state(self.clone())
+    }
+
+    /// Starts the workers: confirmation intake, the audit tail, expiry and connection polling.
+    pub fn spawn_workers(self: &Arc<Self>, confirms: Option<mpsc::Receiver<PendingConfirm>>) {
+        if let Some(mut rx) = confirms {
+            let ui = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(p) = rx.recv().await {
+                    let Some(ui) = ui.upgrade() else { return };
+                    ui.queue_confirm(p);
+                }
+            });
+        }
+        let ui = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(TICK);
+            let mut last_conn: Option<(Value, Instant)> = None;
+            loop {
+                tick.tick().await;
+                let Some(ui) = ui.upgrade() else { return };
+                ui.ingest_audit();
+                ui.expire_confirms();
+                ui.send_status_changes();
+                if last_conn
+                    .as_ref()
+                    .is_none_or(|(_, at)| at.elapsed() >= CONNECTION_POLL)
+                {
+                    let key = ui.connection_key().await;
+                    if last_conn.as_ref().is_some_and(|(k, _)| *k != key) {
+                        let c = ui.connection().await;
+                        ui.emit("connection", c);
+                    }
+                    last_conn = Some((key, Instant::now()));
+                }
+            }
+        });
+    }
+
+    fn emit(&self, name: &'static str, data: Value) {
+        // No subscriber is fine.
+        let _ = self.events.send(Event { name, data });
+    }
+
+    fn waiting(&self) -> HashSet<String> {
+        lock(&self.pending)
+            .values()
+            .filter_map(|p| p.run_id.clone())
+            .collect()
+    }
+
+    fn mark_sent(&self) {
+        let st = lock(&self.runs).statuses(now_ms(), &self.waiting());
+        *lock(&self.sent) = st.into_iter().collect();
+    }
+
+    fn run_status_event(&self, run_id: &str) -> Option<Value> {
+        let s = lock(&self.runs).summary(run_id, now_ms(), &self.waiting())?;
+        Some(json!({"run_id": run_id, "status": s["status"], "totals": s["totals"]}))
+    }
+
+    /// Sends `run_status` for runs whose status changed since last sent (idle end, a
+    /// confirmation arriving or resolving, a finish).
+    fn send_status_changes(&self) {
+        let waiting = self.waiting();
+        let now = lock(&self.runs).statuses(now_ms(), &waiting);
+        let changed: Vec<String> = {
+            let mut sent = lock(&self.sent);
+            now.into_iter()
+                .filter(|(id, st)| sent.insert(id.clone(), *st) != Some(*st))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        for id in changed {
+            if let Some(ev) = self.run_status_event(&id) {
+                self.emit("run_status", ev);
+            }
+        }
+    }
+
+    /// Reads new lines of audit.jsonl into `runs` and sends each as a `run_step`.
+    fn ingest_audit(&self) {
+        let path = self.svc.paths.audit_log();
+        let mut tail = lock(&self.tail);
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            return;
+        };
+        let len = f.metadata().map_or(0, |m| m.len());
+        let mut runs = lock(&self.runs);
+        if len < tail.offset {
+            // Rotated or truncated: start over.
+            *tail = Tail::default();
+            runs.clear();
+        }
+        if len == tail.offset || f.seek(SeekFrom::Start(tail.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        tail.offset += buf.len() as u64;
+        tail.partial.extend_from_slice(&buf);
+        let Some(end) = tail.partial.iter().rposition(|&b| b == b'\n') else {
+            return;
+        };
+        let complete: Vec<u8> = tail.partial.drain(..=end).collect();
+        drop(tail);
+        let mut steps = Vec::new();
+        for line in complete.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            match serde_json::from_slice::<AuditEntry>(line) {
+                Ok(e) => {
+                    let n = runs.len();
+                    let run = runs.push(e);
+                    steps.push((runs.run_id(run).to_string(), runs.step(n)));
+                }
+                Err(e) => tracing::warn!("audit line skipped: {e}"),
+            }
+        }
+        drop(runs);
+        for (run_id, step) in steps {
+            self.emit("run_step", json!({"run_id": run_id, "step": step}));
+        }
+        self.send_status_changes();
+    }
+
+    fn queue_confirm(&self, p: PendingConfirm) {
+        let waiting = self.waiting();
+        let run_id = lock(&self.runs).run_for_confirm(&p.req, now_ms(), &waiting);
+        let id = {
+            let mut n = lock(&self.next_confirm);
+            *n += 1;
+            *n
+        };
+        let view = runs::confirmation_view(
+            &format!("c-{id}"),
+            run_id.as_deref(),
+            &p.req,
+            now_ms() / 1000,
+        );
+        lock(&self.pending).insert(
+            id,
+            Pending {
+                view: view.clone(),
+                run_id,
+                asked: Instant::now(),
+                reply: p,
+            },
+        );
+        self.emit("confirmation", view);
+        self.send_status_changes();
+    }
+
+    /// Answers a pending confirmation; false if it is not pending (any more).
+    fn resolve(&self, id: &str, d: Decision) -> bool {
+        let n = id.strip_prefix("c-").and_then(|n| n.parse::<u64>().ok());
+        let Some(p) = n.and_then(|n| lock(&self.pending).remove(&n)) else {
+            return false;
+        };
+        p.reply.respond(d);
+        let decision = if d == Decision::Approve {
+            "approve"
+        } else {
+            "deny"
+        };
+        self.emit(
+            "confirmation_resolved",
+            json!({"id": id, "decision": decision}),
+        );
+        self.send_status_changes();
+        true
+    }
+
+    /// The guard's own timeout already denied these; drop them from the list.
+    fn expire_confirms(&self) {
+        let timeout = Duration::from_secs(self.svc.config.guard.confirm_timeout_secs);
+        let expired: Vec<u64> = lock(&self.pending)
+            .iter()
+            .filter(|(_, p)| p.asked.elapsed() >= timeout)
+            .map(|(n, _)| *n)
+            .collect();
+        for n in expired {
+            if lock(&self.pending).remove(&n).is_some() {
+                self.emit(
+                    "confirmation_resolved",
+                    json!({"id": format!("c-{n}"), "decision": "expired"}),
+                );
+            }
+        }
+    }
+
+    async fn call(&self, cmd: Command) -> std::result::Result<Value, ApiError> {
+        self.call_as(String::new(), cmd).await
+    }
+
+    /// `call` under a request id; a flow run uses it as its run id, so Stop can cancel it.
+    async fn call_as(&self, id: String, cmd: Command) -> std::result::Result<Value, ApiError> {
+        let r = self.svc.handle(Request { id, cmd }).await;
+        if r.success {
+            Ok(r.data.unwrap_or(Value::Null))
+        } else {
+            Err(ApiError::bad(
+                r.error.unwrap_or_else(|| "request failed".into()),
+            ))
+        }
+    }
+
+    fn config(&self) -> Result<Config> {
+        Config::load(&self.svc.paths.config_file())
+    }
+
+    async fn connection_key(&self) -> Value {
+        let s = self.call(Command::Status).await.unwrap_or_default();
+        json!([s["connected"], s["transport"], s["tab"], s["relay"]])
+    }
+
+    async fn connection(&self) -> Value {
+        let s = self.call(Command::Status).await.unwrap_or_default();
+        let connected = s["connected"] == true;
+        let config = self.config().unwrap_or_else(|_| self.svc.config.clone());
+        let mode = settings::connection_mode(&config);
+        let ext_connected = s["relay"]["extension_connected"] == true;
+        let pairing_required = mode == "extension" && !s["relay"].is_null() && !ext_connected;
+        let status = match (connected, pairing_required) {
+            (true, _) => "connected",
+            (false, true) => "pairing",
+            (false, false) => "disconnected",
+        };
+        // Only list tabs on a live connection: listing would otherwise connect (and make
+        // Chrome ask the user to Allow).
+        let tabs: Vec<Value> = if connected {
+            let t = self.call(Command::Tabs).await.unwrap_or_default();
+            t["tabs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| json!({"id": t["id"], "title": t["title"], "url": t["url"], "attached": t["active"]}))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let chrome = (s["transport"] == "direct").then(
+            || json!({"version": s["chrome"]["version"], "endpoint": s["chrome"]["endpoint"]}),
+        );
+        let extension = (!s["relay"].is_null()).then(|| {
+            json!({
+                "paired": self.svc.paths.relay_token().exists(),
+                "version": s["relay"]["extension_version"],
+                "last_seen": s["relay"]["extension_last_seen"],
+            })
+        });
+        json!({
+            "mode": mode,
+            "status": status,
+            "chrome": chrome,
+            "extension": extension,
+            "pairing_required": pairing_required,
+            "tabs": tabs,
+        })
+    }
+
+    fn vars_file(&self) -> PathBuf {
+        self.svc.paths.data_dir.join("flow-vars.json")
+    }
+
+    fn var_defaults(&self) -> HashMap<String, BTreeMap<String, String>> {
+        std::fs::read(self.vars_file())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_var_defaults(&self, all: &HashMap<String, BTreeMap<String, String>>) -> Result<()> {
+        let path = self.vars_file();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(all)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    async fn flow(&self, id: &str) -> std::result::Result<Flow, ApiError> {
+        self.store
+            .get(id)
+            .await
+            .map_err(anyhow::Error::from)?
+            .ok_or_else(|| ApiError::not_found("such flow"))
+    }
+
+    async fn flow_summary(&self, f: &Flow) -> Result<Value> {
+        let runs = self.store.runs(&f.id).await?;
+        Ok(json!({
+            "id": f.id,
+            "name": f.name,
+            "version": f.version,
+            "url_patterns": f.url_patterns,
+            "vars": f.vars,
+            "step_count": f.steps.len(),
+            "runs": runs.len(),
+            "last_run_at": runs.iter().map(|r| r.started_at).max(),
+            "updated_at": f.updated_at,
+        }))
+    }
+
+    async fn flow_detail(&self, f: &Flow) -> Result<Value> {
+        // Steps are versioned but not timestamped: v1 is the recording, the latest the last patch.
+        let versions: Vec<Value> = (1..=f.version)
+            .rev()
+            .map(|v| {
+                let (at, change) = if v == 1 {
+                    (f.created_at, "recorded")
+                } else {
+                    (f.updated_at, "patched")
+                };
+                json!({"version": v, "updated_at": at, "change": change})
+            })
+            .collect();
+        let summary = self.flow_summary(f).await?;
+        Ok(json!({
+            "flow": f,
+            "var_defaults": self.var_defaults().remove(&f.id).unwrap_or_default(),
+            "versions": versions,
+            "runs": summary["runs"],
+            "last_run_at": summary["last_run_at"],
+        }))
+    }
+}
+
+fn header_str(h: &HeaderMap, name: header::HeaderName) -> &str {
+    h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+/// Constant-time, so the token cannot be guessed byte by byte from response timing.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn deny(code: StatusCode, msg: &str) -> Response {
+    (code, Json(json!({"error": msg}))).into_response()
+}
+
+async fn guard(State(ui): State<Arc<Ui>>, req: HttpRequest, next: Next) -> Response {
+    let h = req.headers();
+    // An exact Host defeats DNS rebinding; static files are checked too.
+    let host = header_str(h, header::HOST);
+    if !ui.hosts.iter().any(|ok| ok == host) {
+        return deny(StatusCode::FORBIDDEN, "bad host");
+    }
+    let api = req.uri().path().starts_with("/api/");
+    if api {
+        let auth = header_str(h, header::AUTHORIZATION);
+        if !auth
+            .strip_prefix("Bearer ")
+            .is_some_and(|t| same(t, &ui.token))
+        {
+            return deny(StatusCode::UNAUTHORIZED, "missing or stale token");
+        }
+        let write = !matches!(*req.method(), Method::GET | Method::HEAD);
+        let origin = header_str(h, header::ORIGIN);
+        if write && !ui.origins.iter().any(|ok| ok == origin) {
+            return deny(StatusCode::FORBIDDEN, "bad origin");
+        }
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+async fn static_file(uri: Uri) -> Response {
+    let path = match uri.path().trim_start_matches('/') {
+        "" => "index.html",
+        p => p,
+    };
+    match Assets::get(path) {
+        Some(f) => (
+            [
+                (header::CONTENT_TYPE, mime_for(path)),
+                // A restarted daemon must not run against a stale cached app.js.
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            f.data.into_owned(),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+fn mime_for(path: &str) -> &'static str {
+    match path.rsplit('.').next() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json") => "application/json",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("such endpoint")
+}
+
+async fn status(State(ui): State<Arc<Ui>>) -> ApiResult {
+    let conn = ui.connection_key().await;
+    let waiting = ui.waiting();
+    let run = {
+        let runs = lock(&ui.runs);
+        let now = now_ms();
+        runs.current(now, &waiting)
+            .and_then(|id| runs.summary(&id, now, &waiting))
+    };
+    let status = if conn[0] == true {
+        "connected"
+    } else {
+        "disconnected"
+    };
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "connection": status,
+        "run": run,
+        "pending_confirmations": lock(&ui.pending).len(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct Limit {
+    limit: Option<usize>,
+}
+
+async fn runs_list(State(ui): State<Arc<Ui>>, Query(q): Query<Limit>) -> ApiResult {
+    let list = lock(&ui.runs).summaries(q.limit.unwrap_or(20), now_ms(), &ui.waiting());
+    Ok(Json(json!(list)))
+}
+
+async fn run_current(State(ui): State<Arc<Ui>>) -> ApiResult {
+    let waiting = ui.waiting();
+    let runs = lock(&ui.runs);
+    let now = now_ms();
+    let run = runs
+        .current(now, &waiting)
+        .and_then(|id| runs.detail(&id, now, &waiting));
+    Ok(Json(json!({"run": run})))
+}
+
+async fn run_get(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
+    lock(&ui.runs)
+        .detail(&id, now_ms(), &ui.waiting())
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("such run"))
+}
+
+/// Ends the run, denies its pending confirmations and cancels its replay before the next step.
+async fn run_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
+    let waiting = ui.waiting();
+    let live = lock(&ui.runs)
+        .run_status(&id, now_ms(), &waiting)
+        .ok_or_else(|| ApiError::not_found("such run"))?
+        .is_live();
+    if live {
+        ui.svc.cancel_run(&id);
+        lock(&ui.runs).finish(
+            &id,
+            RunStatus::Stopped,
+            Some("stopped from the dashboard".into()),
+            now_ms(),
+        );
+        let ids: Vec<String> = lock(&ui.pending)
+            .values()
+            .filter(|p| p.run_id.as_deref() == Some(id.as_str()))
+            .filter_map(|p| p.view["id"].as_str().map(String::from))
+            .collect();
+        for c in ids {
+            ui.resolve(&c, Decision::Deny);
+        }
+        ui.send_status_changes();
+    }
+    run_get(State(ui), Path(id)).await
+}
+
+async fn screenshot() -> ApiError {
+    ApiError::not_found("screenshot")
+}
+
+async fn confirmations(State(ui): State<Arc<Ui>>) -> ApiResult {
+    let list: Vec<Value> = lock(&ui.pending).values().map(|p| p.view.clone()).collect();
+    Ok(Json(json!(list)))
+}
+
+#[derive(Deserialize)]
+struct DecideBody {
+    decision: String,
+}
+
+async fn decide(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Bytes) -> ApiResult {
+    let b: DecideBody = parse(&body)?;
+    let d = match b.decision.as_str() {
+        "approve" => Decision::Approve,
+        "deny" => Decision::Deny,
+        other => {
+            return Err(ApiError::bad(format!(
+                "decision must be approve or deny, got {other:?}"
+            )));
+        }
+    };
+    if !ui.resolve(&id, d) {
+        return Err(ApiError::not_found("pending confirmation with that id"));
+    }
+    Ok(Json(json!({"id": id, "decision": b.decision})))
+}
+
+async fn flows(State(ui): State<Arc<Ui>>) -> ApiResult {
+    let mut out = Vec::new();
+    for f in ui.store.list().await.map_err(anyhow::Error::from)? {
+        out.push(ui.flow_summary(&f).await?);
+    }
+    Ok(Json(json!(out)))
+}
+
+async fn flow_get(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
+    let f = ui.flow(&id).await?;
+    Ok(Json(ui.flow_detail(&f).await?))
+}
+
+#[derive(Deserialize)]
+struct VarsBody {
+    defaults: BTreeMap<String, String>,
+}
+
+async fn flow_vars(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Bytes) -> ApiResult {
+    let b: VarsBody = parse(&body)?;
+    let f = ui.flow(&id).await?;
+    if let Some(name) = b.defaults.keys().find(|k| !f.vars.contains(k)) {
+        return Err(ApiError::bad(format!("flow has no var {name:?}")));
+    }
+    let mut all = ui.var_defaults();
+    all.insert(f.id.clone(), b.defaults);
+    ui.save_var_defaults(&all)?;
+    Ok(Json(ui.flow_detail(&f).await?))
+}
+
+async fn flow_delete(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
+    let f = ui.flow(&id).await?;
+    ui.store.delete(&f.id).await.map_err(anyhow::Error::from)?;
+    let mut all = ui.var_defaults();
+    if all.remove(&f.id).is_some() {
+        ui.save_var_defaults(&all)?;
+    }
+    Ok(Json(json!({"id": f.id})))
+}
+
+async fn flow_export(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
+    Ok(Json(json!(ui.flow(&id).await?)))
+}
+
+async fn flow_import(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
+    let f: Flow = parse(&body)?;
+    let store_err = |e: bagent_flow::StoreError| ApiError::from(anyhow::Error::from(e));
+    if ui.store.get(&f.id).await.map_err(store_err)?.is_some()
+        || ui
+            .store
+            .by_name(&f.name)
+            .await
+            .map_err(store_err)?
+            .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("a flow with id {:?} or name {:?} exists", f.id, f.name),
+        ));
+    }
+    let json = serde_json::to_string(&f).map_err(anyhow::Error::from)?;
+    let f = ui
+        .store
+        .import_json(&json)
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(ui.flow_summary(&f).await?))
+}
+
+#[derive(Deserialize, Default)]
+struct RunBody {
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
+}
+
+/// Starts a replay and returns its run id at once; progress arrives as events.
+async fn flow_run(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Bytes) -> ApiResult {
+    let b: RunBody = if body.is_empty() {
+        RunBody::default()
+    } else {
+        parse(&body)?
+    };
+    let f = ui.flow(&id).await?;
+    let mut vars = ui.var_defaults().remove(&f.id).unwrap_or_default();
+    vars.extend(b.vars);
+    // Lines written before this run belong to earlier runs.
+    ui.ingest_audit();
+    let run_id = lock(&ui.runs).start_flow(&f.name, &f.id, now_ms());
+    ui.send_status_changes();
+    let (ui2, rid) = (ui.clone(), run_id.clone());
+    tokio::spawn(async move {
+        let cmd = Command::FlowRun {
+            name: f.name.clone(),
+            vars,
+            allow: Vec::new(),
+        };
+        let res = ui2.call_as(rid.clone(), cmd).await;
+        let (status, error) = match res {
+            Ok(v) => match v["outcome"].as_str() {
+                Some("done") => (RunStatus::Done, None),
+                Some("denied") => (RunStatus::Stopped, Some("denied by the user".to_string())),
+                _ => (
+                    RunStatus::Failed,
+                    Some(
+                        v["reason"]
+                            .as_str()
+                            .or(v["error"].as_str())
+                            .unwrap_or("replay failed")
+                            .to_string(),
+                    ),
+                ),
+            },
+            Err(e) => (RunStatus::Failed, Some(e.1)),
+        };
+        // Take in the run's last lines before closing it, or they would start a new run.
+        ui2.ingest_audit();
+        lock(&ui2.runs).finish(&rid, status, error, now_ms());
+        ui2.send_status_changes();
+    });
+    Ok(Json(json!({"run_id": run_id})))
+}
+
+#[derive(Deserialize)]
+struct AuditParams {
+    q: Option<String>,
+    kind: Option<String>,
+    outcome: Option<String>,
+    run_id: Option<String>,
+    since: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn audit(State(ui): State<Arc<Ui>>, Query(p): Query<AuditParams>) -> ApiResult {
+    let since = match p.since.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(
+            s.parse()
+                .map_err(|_| ApiError::bad("since must be unix seconds"))?,
+        ),
+        None => None,
+    };
+    let (entries, total) = lock(&ui.runs).audit(&AuditQuery {
+        q: p.q,
+        kind: p.kind,
+        outcome: p.outcome,
+        run_id: p.run_id,
+        since,
+        limit: p.limit,
+    });
+    Ok(Json(json!({"entries": entries, "total": total})))
+}
+
+#[derive(Deserialize)]
+struct Days {
+    days: Option<u32>,
+}
+
+/// UTC `YYYY-MM-DD` of a unix time (Howard Hinnant's civil-from-days).
+fn ymd(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn usage_row(key: String, label: String) -> Value {
+    json!({
+        "key": key, "label": label, "runs": 0, "llm_calls": 0, "input_tokens": 0,
+        "output_tokens": 0, "cost_usd": 0.0, "replay_steps": 0, "llm_steps": 0,
+    })
+}
+
+fn add_run(row: &mut Value, r: &bagent_flow::RunRecord, steps: usize) {
+    let healed = r.healed_steps as usize;
+    let add = |row: &mut Value, k: &str, n: f64| {
+        row[k] = json!(row[k].as_f64().unwrap_or(0.0) + n);
+    };
+    add(row, "runs", 1.0);
+    add(row, "llm_calls", f64::from(r.llm_calls));
+    // The runs table keeps one token count; it is mostly prompt.
+    add(row, "input_tokens", r.tokens as f64);
+    add(row, "cost_usd", r.cost_usd);
+    add(row, "replay_steps", steps.saturating_sub(healed) as f64);
+    add(row, "llm_steps", healed as f64);
+    for k in [
+        "runs",
+        "llm_calls",
+        "input_tokens",
+        "output_tokens",
+        "replay_steps",
+        "llm_steps",
+    ] {
+        row[k] = json!(row[k].as_f64().unwrap_or(0.0) as u64);
+    }
+}
+
+/// Per run and per day, from the flow store's runs table.
+async fn usage(State(ui): State<Arc<Ui>>, Query(q): Query<Days>) -> ApiResult {
+    let days = q.days.unwrap_or(30).clamp(1, 366);
+    let today = (now_ms() / 1000) as i64 / 86_400;
+    let first = today - i64::from(days) + 1;
+    let mut by_day: BTreeMap<String, Value> = (first..=today)
+        .map(|d| {
+            let k = ymd(d * 86_400);
+            (k.clone(), usage_row(k.clone(), k))
+        })
+        .collect();
+    let mut by_task = Vec::new();
+    for f in ui.store.list().await.map_err(anyhow::Error::from)? {
+        for r in ui.store.runs(&f.id).await.map_err(anyhow::Error::from)? {
+            if r.started_at.div_euclid(86_400) < first {
+                continue;
+            }
+            let id = r.id.unwrap_or_default();
+            let mut row = usage_row(format!("flow-run-{id}"), format!("flow: {}", f.name));
+            add_run(&mut row, &r, f.steps.len());
+            row["started_at"] = json!(r.started_at);
+            by_task.push(row);
+            if let Some(day) = by_day.get_mut(&ymd(r.started_at)) {
+                add_run(day, &r, f.steps.len());
+            }
+        }
+    }
+    by_task.sort_by_key(|r| std::cmp::Reverse(r["started_at"].as_i64()));
+    for r in &mut by_task {
+        r.as_object_mut().map(|o| o.remove("started_at"));
+    }
+    Ok(Json(json!({
+        "days": days,
+        "by_task": by_task,
+        "by_day": by_day.into_values().collect::<Vec<_>>(),
+    })))
+}
+
+async fn settings_get(State(ui): State<Arc<Ui>>) -> ApiResult {
+    Ok(Json(settings::view(&ui.config()?)))
+}
+
+/// Saved to config.toml; the daemon picks the change up on its next start.
+async fn settings_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
+    let s: settings::Settings = parse(&body)?;
+    let mut c = ui.config()?;
+    settings::apply(&mut c, s).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    settings::save(&ui.svc.paths.config_file(), &c)?;
+    Ok(Json(settings::view(&c)))
+}
+
+async fn connection_get(State(ui): State<Arc<Ui>>) -> ApiResult {
+    Ok(Json(ui.connection().await))
+}
+
+#[derive(Deserialize)]
+struct ModeBody {
+    mode: String,
+}
+
+async fn connection_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
+    let b: ModeBody = parse(&body)?;
+    let mut c = ui.config()?;
+    settings::set_connection_mode(&mut c, &b.mode).map_err(|e| ApiError::bad(e.to_string()))?;
+    settings::save(&ui.svc.paths.config_file(), &c)?;
+    Ok(Json(ui.connection().await))
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    code: String,
+}
+
+async fn pair(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
+    let b: PairBody = parse(&body)?;
+    let code = b.code.trim().to_string();
+    if code.is_empty() {
+        return Err(ApiError::bad("empty pairing code"));
+    }
+    ui.call(Command::PairConfirm {
+        code,
+        approve: true,
+    })
+    .await?;
+    Ok(Json(ui.connection().await))
+}
+
+async fn attach(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
+    ui.call(Command::Attach {
+        ws_url: None,
+        port: None,
+        user_data_dir: None,
+        extension: false,
+        tab: Some(id),
+    })
+    .await?;
+    let c = ui.connection().await;
+    ui.emit("connection", c.clone());
+    Ok(Json(c))
+}
+
+async fn events(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
+    let rx = ui.events.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let e = SseEvent::default().event(ev.name).data(ev.data.to_string());
+                    return Some((Ok::<_, Infallible>(e), rx));
+                }
+                // A slow client misses some events; the UI refetches on the next one.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+fn gen_token() -> Result<String> {
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .context("generate dashboard token")?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn init_logging(path: &FsPath) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open log {}", path.display()))?;
+    let filter = tracing_subscriber::EnvFilter::try_from_env("BAGENT_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(Mutex::new(file))
+        .try_init();
+    Ok(())
+}
+
+fn open_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Err(e) = std::process::Command::new(opener)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        eprintln!("could not open a browser ({e}); open the URL above");
+    }
+}
+
+/// `bagent ui`: the daemon in the foreground plus the dashboard, until Ctrl-C or `bagent stop`.
+/// The dashboard takes the confirmation queue, so confirmations wait for it (never a dialog).
+pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<()> {
+    std::fs::create_dir_all(&paths.data_dir)?;
+    init_logging(&paths.log_file())?;
+    let socket = daemon::bind(&paths.socket())
+        .await
+        .context("`bagent ui` runs the daemon itself; stop the running one with `bagent stop`")?;
+    let pid_file = paths.pid_file();
+    std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
+    let result = async {
+        let svc = Arc::new(Service::open(paths.clone(), config).await?);
+        let db = format!("sqlite://{}", paths.flows_db().display());
+        let store = FlowStore::open(&db).await.with_context(|| db.clone())?;
+        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .with_context(|| format!("bind 127.0.0.1:{port}"))?;
+        let port = tcp.local_addr()?.port();
+        let ui = Ui::new(svc.clone(), store, gen_token()?, port);
+        ui.spawn_workers(svc.take_confirm_queue());
+        let url = format!("http://127.0.0.1:{port}/#token={}", ui.token);
+        println!("{url}");
+        if open {
+            open_browser(&url);
+        }
+        tracing::info!(port, "dashboard started");
+        // The user ends this process; never exit for idleness while the dashboard is up.
+        let forever = Duration::from_secs(u64::MAX / 4);
+        tokio::select! {
+            r = axum::serve(tcp, ui.router()) => r.context("dashboard server"),
+            r = daemon::serve(socket, svc, forever) => r,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
+    }
+    .await;
+    let _ = std::fs::remove_file(paths.socket());
+    let _ = std::fs::remove_file(&pid_file);
+    tracing::info!("daemon stopped");
+    result
+}
