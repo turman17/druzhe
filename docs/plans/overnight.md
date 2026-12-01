@@ -30,7 +30,6 @@ In A Clockwork Orange, Nadsat takes Slavic words and spells them in Latin letter
 - Chosen: **Druzhe** (друже, "friend!", how Ukrainians call out to a friend). No software or AI product
   uses it. crates.io, npm, druzhe.ai, .dev and .app are all free. druzhe.com is a small community site.
 - The design swaps Druh -> Druzhe after the current pass. Code rename and domain registration wait for the user.
-- The design uses the name. Renaming the code and binary (`bagent` -> `druh`) waits for user approval.
 
 ## 4. Figma design (team "Smart Workout App", new file "Druh — UI v2", to be renamed Druzhe)
 Process: figma-use + figma-generate-design skills, design tokens first (variables, light + dark),
