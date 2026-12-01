@@ -1,0 +1,17 @@
+//! Shared vocabulary for browser-agent crates: refs, actions, flows, snapshots,
+//! the `Browser`/`Confirm` traits and the daemon <-> extension relay protocol.
+
+mod action;
+mod browser;
+mod error;
+mod flow;
+mod refs;
+pub mod relay;
+mod snapshot;
+
+pub use action::{Action, Locator, Postcondition, Target, WaitCond};
+pub use browser::{ActOutcome, Browser, Confirm, ConfirmRequest, Decision, SnapshotOpts};
+pub use error::{Error, Result};
+pub use flow::{Flow, Step, Tier};
+pub use refs::Ref;
+pub use snapshot::{RefInfo, Snapshot};

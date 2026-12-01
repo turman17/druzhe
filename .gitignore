@@ -4,3 +4,4 @@ docs/plans/*.status/
 .env
 .env.*
 !.env.example
+/target

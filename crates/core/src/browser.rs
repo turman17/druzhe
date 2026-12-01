@@ -1,0 +1,127 @@
+//! Traits use `async-trait` because the daemon picks a transport (direct CDP, extension
+//! relay, test fake) at runtime and holds it as `Arc<dyn Browser>`; native async fn in
+//! traits is not object-safe.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::{Action, Postcondition, Result, Snapshot, Target};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotOpts {
+    /// Only interactive elements (`-i`).
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default)]
+    pub compact: bool,
+    /// CSS selector to scope the snapshot to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActOutcome {
+    /// URL after the action settled.
+    pub url: String,
+    /// True when the action caused a top-level navigation, which invalidates refs.
+    pub navigated: bool,
+}
+
+#[async_trait]
+pub trait Browser: Send + Sync {
+    async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot>;
+    async fn act(&self, action: &Action) -> Result<ActOutcome>;
+    /// Visible text of the page, or of `scope` when given.
+    async fn read_text(&self, scope: Option<&Target>) -> Result<String>;
+    async fn url(&self) -> Result<String>;
+    async fn check(&self, cond: &Postcondition) -> Result<bool>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmRequest {
+    /// Human-readable action summary, e.g. `click "Submit application"`.
+    pub summary: String,
+    pub origin: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Approve,
+    Deny,
+}
+
+/// Out-of-band confirmation (elicitation, dialog, tty). Implementations must never let a
+/// model answer.
+#[async_trait]
+pub trait Confirm: Send + Sync {
+    async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Ref;
+    use std::sync::Arc;
+
+    struct Fake;
+
+    #[async_trait]
+    impl Browser for Fake {
+        async fn snapshot(&self, _: &SnapshotOpts) -> Result<Snapshot> {
+            Ok(Snapshot::default())
+        }
+        async fn act(&self, _: &Action) -> Result<ActOutcome> {
+            Ok(ActOutcome::default())
+        }
+        async fn read_text(&self, _: Option<&Target>) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn url(&self) -> Result<String> {
+            Ok("about:blank".into())
+        }
+        async fn check(&self, _: &Postcondition) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    struct Deny;
+
+    #[async_trait]
+    impl Confirm for Deny {
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Decision> {
+            Ok(Decision::Deny)
+        }
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn traits_are_object_safe() {
+        let b: Arc<dyn Browser> = Arc::new(Fake);
+        let c: Arc<dyn Confirm> = Arc::new(Deny);
+        let a = Action::Click {
+            target: Ref(1).into(),
+        };
+        assert_eq!(block_on(b.url()).unwrap(), "about:blank");
+        assert!(!block_on(b.act(&a)).unwrap().navigated);
+        let req = ConfirmRequest {
+            summary: "click".into(),
+            origin: "https://x.test".into(),
+            reason: "submit".into(),
+        };
+        assert_eq!(block_on(c.confirm(&req)).unwrap(), Decision::Deny);
+    }
+}
