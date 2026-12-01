@@ -78,6 +78,31 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allow: Vec<String>,
     },
+    /// Runs a task with the standalone agent. Streams `{"id", "event"}` lines before the
+    /// final response.
+    Run(RunArgs),
+    /// Forgets the extension pairing token.
+    Unpair,
+}
+
+/// `bagent run`: the task and its overrides.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunArgs {
+    pub task: String,
+    /// Flow name to replay or save under; default: derived from the task text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// `provider/model`, overriding `[tiers]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_top: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_cheap: Option<String>,
+    #[serde(default)]
+    pub no_overlay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,6 +188,16 @@ mod tests {
             serde_json::to_value(Response::err("7", "boom")).unwrap(),
             json!({"id": "7", "success": false, "error": "boom"})
         );
+    }
+
+    #[test]
+    fn run_wire_format() {
+        let r: Request =
+            serde_json::from_value(json!({"action": "run", "task": "do it", "flow": "f"})).unwrap();
+        let Command::Run(a) = &r.cmd else { panic!() };
+        assert_eq!((a.task.as_str(), a.flow.as_deref()), ("do it", Some("f")));
+        assert!(!a.no_overlay);
+        assert_eq!(serde_json::to_value(&r).unwrap()["action"], "run");
     }
 
     #[test]

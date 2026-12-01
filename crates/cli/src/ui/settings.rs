@@ -109,6 +109,8 @@ pub fn apply(c: &mut Config, s: Settings) -> Result<()> {
                 kind: p.kind,
                 api_key,
                 base_url: p.base_url.filter(|u| !u.is_empty()),
+                // Not editable in the UI; keep a hand-written one.
+                script: c.providers.get(&p.id).and_then(|old| old.script.clone()),
             },
         );
         if prev.is_some() {

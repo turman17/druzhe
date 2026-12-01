@@ -26,6 +26,9 @@ use crate::confirm::{ConfirmChain, PairingSlot};
 use crate::connect::{self, Tab};
 use crate::guarded::Guarded;
 
+/// Where a command streams progress events (`bagent run` steps) to the client.
+pub type Events = mpsc::UnboundedSender<Value>;
+
 /// How long `bagent pair` waits for the extension to show a code, and the code stays valid.
 const PAIR_WAIT: Duration = Duration::from_secs(120);
 
@@ -46,6 +49,8 @@ struct Conn {
     session: Option<String>,
     tab: Option<Tab>,
     browser: Arc<dyn Browser>,
+    /// The same tab as `browser` when it is a real Chrome page (overlay toggle).
+    page: Option<Arc<CdpBrowser>>,
     /// `Browser.getVersion` product, e.g. `Chrome/131.0.6778.86` (direct only).
     chrome_version: Option<String>,
 }
@@ -175,6 +180,7 @@ impl Service {
             session: None,
             tab: None,
             browser,
+            page: None,
             chrome_version: None,
         });
         *lock(&self.last) = None;
@@ -202,8 +208,13 @@ impl Service {
     }
 
     pub async fn handle(&self, req: Request) -> Response {
+        self.handle_with(req, None).await
+    }
+
+    /// `handle`, with a sink for the progress events a command emits (`run` steps).
+    pub async fn handle_with(&self, req: Request, events: Option<Events>) -> Response {
         self.touch();
-        let res = self.dispatch(&req.id, req.cmd).await;
+        let res = self.dispatch(&req.id, req.cmd, events).await;
         self.touch();
         match res {
             Ok(data) => Response::ok(req.id, data),
@@ -216,7 +227,7 @@ impl Service {
         }
     }
 
-    async fn dispatch(&self, id: &str, cmd: Command) -> Result<Value> {
+    async fn dispatch(&self, id: &str, cmd: Command, events: Option<Events>) -> Result<Value> {
         match cmd {
             Command::Status => self.status().await,
             Command::Shutdown => {
@@ -281,6 +292,11 @@ impl Service {
             Command::FlowRun { name, vars, allow } => {
                 self.flow_run(id, &name, vars.into_iter().collect(), &allow)
                     .await
+            }
+            Command::Run(args) => crate::run::run(self, args, events).await,
+            Command::Unpair => {
+                self.relay()?.unpair()?;
+                Ok(json!({"unpaired": true}))
             }
         }
     }
@@ -395,7 +411,7 @@ impl Service {
         };
         let tabs = self.list_tabs(&source, cdp.as_ref()).await?;
         let tab = connect::pick_tab(&tabs, a.tab.as_deref())?.clone();
-        let (browser, session): (Arc<dyn Browser>, _) = match &source {
+        let (page, session) = match &source {
             Source::Direct(_) => {
                 if let Some((_, Some(old))) = &reuse {
                     let p = json!({"sessionId": old});
@@ -412,6 +428,8 @@ impl Service {
                 (Arc::new(CdpBrowser::attach(cdp.clone(), None).await?), None)
             }
         };
+        page.set_upload_dirs(self.config.guard.upload_dirs.clone())
+            .await;
         let chrome_version = match (&source, known_version) {
             (Source::Direct(_), None) => chrome_version(cdp.as_ref()).await,
             (_, v) => v,
@@ -426,7 +444,8 @@ impl Service {
             cdp: Some(cdp),
             session,
             tab: Some(tab.clone()),
-            browser,
+            browser: page.clone(),
+            page: Some(page),
             chrome_version,
         });
         *lock(&self.last) = None;
@@ -473,6 +492,15 @@ impl Service {
         conn.as_ref()
             .map(|c| c.browser.clone())
             .ok_or_else(|| anyhow!("not connected"))
+    }
+
+    /// The attached tab as a Chrome page, when it is one (not a test fake).
+    pub async fn page(&self) -> Option<Arc<CdpBrowser>> {
+        self.conn.lock().await.as_ref().and_then(|c| c.page.clone())
+    }
+
+    pub fn confirm(&self) -> Arc<dyn Confirm> {
+        self.confirm.clone()
     }
 
     /// A guarded browser for one task. `allow` overrides the config allowlist when non-empty.

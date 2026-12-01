@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::mpsc;
 
 use crate::api::{Command, Request, Response};
 use crate::config::{Config, Paths};
@@ -118,9 +119,9 @@ async fn handle_conn(
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(req) => {
                 inflight.fetch_add(1, Ordering::SeqCst);
-                let resp = svc.handle(req).await;
+                let resp = handle_streaming(&svc, req, &mut w).await;
                 inflight.fetch_sub(1, Ordering::SeqCst);
-                resp
+                resp?
             }
             Err(e) => {
                 let id = serde_json::from_str::<serde_json::Value>(&line)
@@ -130,10 +131,35 @@ async fn handle_conn(
                 Response::err(id, format!("bad request: {e}"))
             }
         };
-        let mut out = serde_json::to_vec(&resp)?;
-        out.push(b'\n');
-        w.write_all(&out).await?;
+        write_line(&mut w, &resp).await?;
     }
+    Ok(())
+}
+
+/// Handles one request, writing the events it emits as `{"id", "event"}` lines meanwhile.
+async fn handle_streaming(svc: &Service, req: Request, w: &mut OwnedWriteHalf) -> Result<Response> {
+    let id = req.id.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handled = svc.handle_with(req, Some(tx));
+    tokio::pin!(handled);
+    let resp = loop {
+        tokio::select! {
+            resp = &mut handled => break resp,
+            Some(event) = rx.recv() => {
+                write_line(w, &serde_json::json!({"id": id, "event": event})).await?;
+            }
+        }
+    };
+    while let Ok(event) = rx.try_recv() {
+        write_line(w, &serde_json::json!({"id": id, "event": event})).await?;
+    }
+    Ok(resp)
+}
+
+async fn write_line(w: &mut OwnedWriteHalf, v: &impl serde::Serialize) -> Result<()> {
+    let mut out = serde_json::to_vec(v)?;
+    out.push(b'\n');
+    w.write_all(&out).await?;
     Ok(())
 }
 
@@ -180,6 +206,15 @@ impl Client {
     }
 
     pub async fn call(&mut self, cmd: Command) -> Result<Response> {
+        self.call_streaming(cmd, |_| {}).await
+    }
+
+    /// Like `call`, passing each event the daemon streams before the response to `on_event`.
+    pub async fn call_streaming(
+        &mut self,
+        cmd: Command,
+        mut on_event: impl FnMut(serde_json::Value),
+    ) -> Result<Response> {
         // The pid keeps ids (and so audit task ids) distinct across CLI invocations.
         let req = Request {
             id: format!("{}-{}", std::process::id(), self.next_id),
@@ -189,12 +224,18 @@ impl Client {
         let mut out = serde_json::to_vec(&req)?;
         out.push(b'\n');
         self.w.write_all(&out).await?;
-        let line = self
-            .lines
-            .next_line()
-            .await?
-            .ok_or_else(|| anyhow!("daemon closed the connection"))?;
-        Ok(serde_json::from_str(&line)?)
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await?
+                .ok_or_else(|| anyhow!("daemon closed the connection"))?;
+            let mut v: serde_json::Value = serde_json::from_str(&line)?;
+            match v.get_mut("event") {
+                Some(event) => on_event(event.take()),
+                None => return Ok(serde_json::from_value(v)?),
+            }
+        }
     }
 }
 
