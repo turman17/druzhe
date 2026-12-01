@@ -1,4 +1,6 @@
-# Design brief: Druh UI v2 (Figma)
+# Design brief: Druzhe UI v2 (Figma)
+
+NAME CHANGE: the product is **Druzhe** (друже, "friend!"), not Druh. Druh is taken. Use Druzhe / друже everywhere.
 
 File: https://www.figma.com/design/d0Tpf9sEQEOjxSCYPgdRYO (key d0Tpf9sEQEOjxSCYPgdRYO, team "Smart
 Workout App"). Use this file and do not create another. An earlier attempt was stopped, so look at the

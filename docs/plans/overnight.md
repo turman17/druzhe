@@ -24,14 +24,15 @@ If usage limits stop the session, resume from the first unchecked step here
 ## 3. Name (Nadsat-style Ukrainian)
 In A Clockwork Orange, Nadsat takes Slavic words and spells them in Latin letters: "droog" from друг
 (friend), "viddy" from видіти (to see). The product name follows the same rule, in Ukrainian.
-- Chosen: **Druh** (друг, "friend"). It is Nadsat's best-known word ("droog"), in its Ukrainian
-  form. The agent is your droog in the browser. It is short, easy to type, and works as the CLI
-  name (`druh run`, `druh mcp`).
-- Alternatives kept for the user: **Kermo** (кермо, steering wheel), **Bachu** (бачу, "I see"),
-  **Shvydko** (швидко, "fast").
+- Checked with fetchira, crates.io, npm, GitHub and DNS on 2026-12-01. Druh is taken (druh.dev /
+  druh.ai, an AI meeting teammate). Kermo, Bachu, Kermach and Shturman are taken. Pobratym is
+  associated with veterans' mental-health projects.
+- Chosen: **Druzhe** (друже, "friend!", how Ukrainians call out to a friend). No software or AI product
+  uses it. crates.io, npm, druzhe.ai, .dev and .app are all free. druzhe.com is a small community site.
+- The design swaps Druh -> Druzhe after the current pass. Code rename and domain registration wait for the user.
 - The design uses the name. Renaming the code and binary (`bagent` -> `druh`) waits for user approval.
 
-## 4. Figma design (team "Smart Workout App", new file "Druh — UI v2")
+## 4. Figma design (team "Smart Workout App", new file "Druh — UI v2", to be renamed Druzhe)
 Process: figma-use + figma-generate-design skills, design tokens first (variables, light + dark),
 then components, then screens. It follows frontend best practice: 8 pt grid, WCAG AA contrast,
 visible focus states, reduced-motion variants, and consistent states (empty, loading, error).
