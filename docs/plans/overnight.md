@@ -6,7 +6,7 @@ If usage limits stop the session, resume from the first unchecked step here
 (`/loop resume docs/plans/overnight.md` keeps it going on its own).
 
 ## 1. Finish build tasks
-- [ ] X4 merged into feat/v1, verify green, worktree removed.
+- [x] X4 merged into feat/v1, verify green, worktree removed.
 - [ ] H2-prep (what can run without the user): `cargo install --path crates/cli`; register
       `bagent mcp` in Claude Code; host-mode end-to-end on the fixture sites through a headless
       `claude -p` session using our MCP tools (record -> replay with 0 LLM calls -> gated submit);
