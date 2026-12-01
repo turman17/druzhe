@@ -83,9 +83,7 @@ async fn open() -> Env {
     .await
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
-    let b = CdpBrowser::attach(t.clone(), session.clone())
-        .await
-        .unwrap();
+    let b = CdpBrowser::attach(t.clone(), Some(&session)).await.unwrap();
     Env {
         _chrome: chrome,
         t,

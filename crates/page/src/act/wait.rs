@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use bagent_cdp::{CdpTransport, Event, wait_for_event};
+use bagent_cdp::{CdpTransport, Event};
 use bagent_core::{Error, Result};
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -19,8 +19,8 @@ const IDLE_QUIET: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(50);
 
 /// Id and loader of the top-level frame.
-pub async fn top_frame(cdp: &dyn CdpTransport, top: &str) -> Result<(String, String)> {
-    let t = cdp.send(Some(top), "Page.getFrameTree", json!({})).await?;
+pub async fn top_frame(cdp: &dyn CdpTransport, top: Option<&str>) -> Result<(String, String)> {
+    let t = cdp.send(top, "Page.getFrameTree", json!({})).await?;
     let f = &t["frameTree"]["frame"];
     Ok((
         f["id"].as_str().unwrap_or_default().to_string(),
@@ -28,35 +28,99 @@ pub async fn top_frame(cdp: &dyn CdpTransport, top: &str) -> Result<(String, Str
     ))
 }
 
-fn is_load(e: &Event, top: &str) -> bool {
-    e.session_id.as_deref() == Some(top) && e.method == "Page.loadEventFired"
+fn is_load(e: &Event, top: Option<&str>) -> bool {
+    e.session_id.as_deref() == top && e.method == "Page.loadEventFired"
+}
+
+/// What a wait on the event stream saw.
+enum Seen {
+    Event,
+    /// The receiver fell behind and dropped events; the caller must poll page state instead.
+    Lagged,
+    Timeout,
+}
+
+/// Waits up to `limit` for an event matching `pred`. Unlike `bagent_cdp::wait_for_event`, a
+/// lagged receiver is reported, since the event waited for may be among the dropped ones.
+async fn next_event(
+    events: &mut broadcast::Receiver<Event>,
+    limit: Duration,
+    pred: impl Fn(&Event) -> bool,
+) -> Result<Seen> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            events.recv(),
+        )
+        .await
+        {
+            Err(_) => return Ok(Seen::Timeout),
+            Ok(Ok(e)) if pred(&e) => return Ok(Seen::Event),
+            Ok(Ok(_)) => {}
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => return Ok(Seen::Lagged),
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return Err(Error::Transport("connection closed".into()));
+            }
+        }
+    }
+}
+
+/// Polls until the top frame shows the document of `loader` and it has finished loading.
+async fn wait_loader(
+    cdp: &dyn CdpTransport,
+    top: Option<&str>,
+    loader: &str,
+    limit: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Ok((_, l)) = top_frame(cdp, top).await
+            && l == loader
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            return wait_load(cdp, top, left).await;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout("page did not load".into()));
+        }
+        sleep(POLL).await;
+    }
 }
 
 /// Navigates the top frame and waits for its load event (not for same-document navigations).
-pub async fn navigate(cdp: &dyn CdpTransport, top: &str, url: &str) -> Result<()> {
+pub async fn navigate(cdp: &dyn CdpTransport, top: Option<&str>, url: &str) -> Result<()> {
+    let started = Instant::now();
     let mut events = cdp.events();
     let r = cdp
-        .send(Some(top), "Page.navigate", json!({ "url": url }))
+        .send(top, "Page.navigate", json!({ "url": url }))
         .await?;
     if let Some(err) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
         return Err(Error::Other(format!("navigation to {url} failed: {err}")));
     }
-    if r["loaderId"].as_str().is_none() {
+    let Some(loader) = r["loaderId"].as_str() else {
         return Ok(());
+    };
+    let timed_out = || {
+        Error::Timeout(format!(
+            "{url} did not finish loading in {}s",
+            NAV_TIMEOUT.as_secs()
+        ))
+    };
+    match next_event(&mut events, NAV_TIMEOUT, |e| is_load(e, top)).await? {
+        Seen::Event => Ok(()),
+        Seen::Lagged => {
+            let left = NAV_TIMEOUT.saturating_sub(started.elapsed());
+            wait_loader(cdp, top, loader, left)
+                .await
+                .map_err(|_| timed_out())
+        }
+        Seen::Timeout => Err(timed_out()),
     }
-    wait_for_event(&mut events, NAV_TIMEOUT, |e| is_load(e, top))
-        .await
-        .map(|_| ())
-        .map_err(|_| {
-            Error::Timeout(format!(
-                "{url} did not finish loading in {}s",
-                NAV_TIMEOUT.as_secs()
-            ))
-        })
 }
 
 /// Waits until the top document's `readyState` is `complete`.
-pub async fn wait_load(cdp: &dyn CdpTransport, top: &str, limit: Duration) -> Result<()> {
+pub async fn wait_load(cdp: &dyn CdpTransport, top: Option<&str>, limit: Duration) -> Result<()> {
     let deadline = Instant::now() + limit;
     loop {
         // Evaluation fails while a navigation swaps documents; keep polling.
@@ -77,10 +141,10 @@ pub async fn wait_load(cdp: &dyn CdpTransport, top: &str, limit: Duration) -> Re
 
 /// Waits for the load to complete and then for no network requests in flight (counted from
 /// the call on) for a quiet period.
-pub async fn wait_idle(cdp: &dyn CdpTransport, top: &str, limit: Duration) -> Result<()> {
+pub async fn wait_idle(cdp: &dyn CdpTransport, top: Option<&str>, limit: Duration) -> Result<()> {
     let deadline = Instant::now() + limit;
     let mut events = cdp.events();
-    cdp.send(Some(top), "Network.enable", json!({})).await?;
+    cdp.send(top, "Network.enable", json!({})).await?;
     wait_load(cdp, top, limit).await?;
     let mut inflight: i64 = 0;
     let mut quiet_since = Instant::now();
@@ -102,11 +166,15 @@ pub async fn wait_idle(cdp: &dyn CdpTransport, top: &str, limit: Duration) -> Re
         };
         match timeout(wake - now, events.recv()).await {
             Err(_) => {}
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                // Dropped request events make the count unreliable: start over from now.
+                inflight = 0;
+                quiet_since = Instant::now();
+            }
             Ok(Err(broadcast::error::RecvError::Closed)) => {
                 return Err(Error::Transport("connection closed".into()));
             }
-            Ok(Ok(e)) if e.session_id.as_deref() == Some(top) => {
+            Ok(Ok(e)) if e.session_id.as_deref() == top => {
                 match e.method.as_str() {
                     "Network.requestWillBeSent" => inflight += 1,
                     "Network.loadingFinished" | "Network.loadingFailed" => {
@@ -122,14 +190,16 @@ pub async fn wait_idle(cdp: &dyn CdpTransport, top: &str, limit: Duration) -> Re
 }
 
 /// After an input action: if the top frame starts navigating within a short window, waits for
-/// that navigation to stop loading. `events` must be subscribed before the action ran.
+/// that navigation to stop loading. `events` must be subscribed before the action ran. When
+/// events were dropped, polls the document's `readyState` instead.
 pub async fn settle(
+    cdp: &dyn CdpTransport,
     events: &mut broadcast::Receiver<Event>,
-    top: &str,
+    top: Option<&str>,
     frame_id: &str,
 ) -> Result<()> {
-    let started = wait_for_event(events, SETTLE_WINDOW, |e| {
-        e.session_id.as_deref() == Some(top)
+    let started = next_event(events, SETTLE_WINDOW, |e| {
+        e.session_id.as_deref() == top
             && matches!(
                 e.method.as_str(),
                 "Page.frameRequestedNavigation"
@@ -138,24 +208,33 @@ pub async fn settle(
             )
             && e.params["frameId"].as_str() == Some(frame_id)
     })
-    .await;
-    if started.is_err() {
-        return Ok(());
-    }
-    wait_for_event(events, NAV_TIMEOUT, |e| {
-        is_load(e, top)
-            || (e.session_id.as_deref() == Some(top)
-                && e.method == "Page.frameStoppedLoading"
-                && e.params["frameId"].as_str() == Some(frame_id))
-    })
-    .await
-    .map(|_| ())
-    .map_err(|_| {
+    .await?;
+    let seen = match started {
+        Seen::Timeout => return Ok(()),
+        Seen::Lagged => Seen::Lagged,
+        Seen::Event => {
+            next_event(events, NAV_TIMEOUT, |e| {
+                is_load(e, top)
+                    || (e.session_id.as_deref() == top
+                        && e.method == "Page.frameStoppedLoading"
+                        && e.params["frameId"].as_str() == Some(frame_id))
+            })
+            .await?
+        }
+    };
+    let timed_out = || {
         Error::Timeout(format!(
             "navigation did not finish in {}s",
             NAV_TIMEOUT.as_secs()
         ))
-    })
+    };
+    match seen {
+        Seen::Event => Ok(()),
+        Seen::Lagged => wait_load(cdp, top, NAV_TIMEOUT)
+            .await
+            .map_err(|_| timed_out()),
+        Seen::Timeout => Err(timed_out()),
+    }
 }
 
 #[cfg(test)]
@@ -177,7 +256,7 @@ mod tests {
         let f = Fake::new(|_, _, _| {
             Ok(json!({"frameId": "F", "errorText": "net::ERR_NAME_NOT_RESOLVED"}))
         });
-        let e = navigate(&f, "T", "https://nope.invalid/")
+        let e = navigate(&f, Some("T"), "https://nope.invalid/")
             .await
             .unwrap_err();
         assert!(e.to_string().contains("ERR_NAME_NOT_RESOLVED"));
@@ -186,7 +265,7 @@ mod tests {
     #[tokio::test]
     async fn same_document_navigation_does_not_wait() {
         let f = Fake::new(|_, _, _| Ok(json!({"frameId": "F"})));
-        navigate(&f, "T", "#a").await.unwrap();
+        navigate(&f, Some("T"), "#a").await.unwrap();
     }
 
     #[tokio::test]
@@ -202,7 +281,9 @@ mod tests {
             tx.send(other).unwrap();
             tx.send(ev("Page.loadEventFired", json!({}))).unwrap();
         });
-        navigate(f.as_ref(), "T", "https://a.test/").await.unwrap();
+        navigate(f.as_ref(), Some("T"), "https://a.test/")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -210,7 +291,7 @@ mod tests {
         let f = Fake::new(|_, _, _| Ok(json!({})));
         let mut rx = f.events.subscribe();
         let t = Instant::now();
-        settle(&mut rx, "T", "F").await.unwrap();
+        settle(&f, &mut rx, Some("T"), "F").await.unwrap();
         assert!(t.elapsed() < Duration::from_millis(400));
     }
 
@@ -224,7 +305,7 @@ mod tests {
         f.events
             .send(ev("Page.frameStoppedLoading", json!({"frameId": "F"})))
             .unwrap();
-        settle(&mut rx, "T", "F").await.unwrap();
+        settle(&f, &mut rx, Some("T"), "F").await.unwrap();
         assert!(rx.try_recv().is_err());
     }
 
@@ -242,7 +323,7 @@ mod tests {
             tx.send(ev("Network.loadingFinished", json!({}))).unwrap();
         });
         let t = Instant::now();
-        wait_idle(f.as_ref(), "T", Duration::from_secs(5))
+        wait_idle(f.as_ref(), Some("T"), Duration::from_secs(5))
             .await
             .unwrap();
         assert!(
@@ -250,5 +331,81 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
+    }
+
+    /// Floods `tx` past the fake's channel capacity so receivers lag.
+    fn flood(tx: &broadcast::Sender<Event>) {
+        for _ in 0..100 {
+            tx.send(ev("Network.dataReceived", json!({}))).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn navigate_polls_the_new_document_when_the_load_event_was_dropped() {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = polls.clone();
+        let f = std::sync::Arc::new(Fake::new(move |_, m, _| match m {
+            "Page.navigate" => Ok(json!({"frameId": "F", "loaderId": "L2"})),
+            "Page.getFrameTree" => {
+                Ok(json!({"frameTree": {"frame": {"id": "F", "loaderId": "L2"}}}))
+            }
+            "Runtime.evaluate" => {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({"result": {"value": "complete"}}))
+            }
+            _ => Ok(json!({})),
+        }));
+        let tx = f.events.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(20)).await;
+            flood(&tx);
+        });
+        timeout(
+            Duration::from_secs(3),
+            navigate(f.as_ref(), Some("T"), "https://a.test/"),
+        )
+        .await
+        .expect("navigate resyncs instead of waiting out the timeout")
+        .unwrap();
+        assert!(polls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn settle_polls_ready_state_when_events_were_dropped() {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = polls.clone();
+        let f = Fake::new(move |_, m, _| match m {
+            "Runtime.evaluate" => {
+                let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({"result": {"value": if i < 3 { "loading" } else { "complete" }}}))
+            }
+            _ => Ok(json!({})),
+        });
+        let mut rx = f.events.subscribe();
+        flood(&f.events);
+        settle(&f, &mut rx, Some("T"), "F").await.unwrap();
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn sessionless_root_matches_sessionless_load_events() {
+        let f = std::sync::Arc::new(Fake::new(|_, _, _| {
+            Ok(json!({"frameId": "F", "loaderId": "L"}))
+        }));
+        let tx = f.events.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(20)).await;
+            tx.send(ev("Page.loadEventFired", json!({}))).unwrap();
+            let mut root = ev("Page.loadEventFired", json!({}));
+            root.session_id = None;
+            tx.send(root).unwrap();
+        });
+        timeout(
+            Duration::from_secs(3),
+            navigate(f.as_ref(), None, "https://a.test/"),
+        )
+        .await
+        .expect("the root load event matches")
+        .unwrap();
     }
 }

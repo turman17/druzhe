@@ -10,7 +10,7 @@ use crate::capture::exception_text;
 /// result cut to `max_chars` characters.
 pub async fn read_text(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     selector: Option<&str>,
     max_chars: usize,
 ) -> Result<String> {
@@ -21,7 +21,7 @@ pub async fn read_text(
     );
     let r = cdp
         .send(
-            Some(session),
+            session,
             "Runtime.evaluate",
             json!({"expression": expr, "returnByValue": true}),
         )

@@ -13,7 +13,7 @@ use crate::resolve::ResolvedNode;
 
 /// Isolated-world contexts for same-process child frames, keyed by (session, frame id) and
 /// reused while the frame shows the same document (loader id).
-pub type ContextCache = HashMap<(String, String), (String, i64)>;
+pub type ContextCache = HashMap<(Option<String>, String), (String, i64)>;
 
 const DEEP_JS: &str = "const deep = (root, sel) => { const out = Array.from(root.querySelectorAll(sel)); \
     for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...deep(el.shadowRoot, sel)); \
@@ -23,7 +23,7 @@ const DEEP_JS: &str = "const deep = (root, sel) => { const out = Array.from(root
 /// isolated-world context to evaluate in.
 #[derive(Debug, Clone)]
 struct Doc {
-    session: String,
+    session: Option<String>,
     url: String,
     context: Option<i64>,
 }
@@ -50,19 +50,19 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 
 fn collect_frames(
     tree: &Value,
-    session: &str,
+    session: Option<&str>,
     main: bool,
     frames: &Frames,
-    out: &mut Vec<(String, String, String, String, bool)>,
+    out: &mut Vec<(Option<String>, String, String, String, bool)>,
 ) {
     let f = &tree["frame"];
     let id = f["id"].as_str().unwrap_or_default();
     // Out-of-process frames are searched through their own session.
-    if !main && frames.session_of(id).is_some_and(|s| s != session) {
+    if !main && frames.session_of(id).is_some_and(|s| Some(s) != session) {
         return;
     }
     out.push((
-        session.to_string(),
+        session.map(str::to_string),
         id.to_string(),
         f["url"].as_str().unwrap_or_default().to_string(),
         f["loaderId"].as_str().unwrap_or_default().to_string(),
@@ -79,12 +79,12 @@ async fn documents(
     cache: &mut ContextCache,
 ) -> Result<Vec<Doc>> {
     let mut raw = Vec::new();
-    let mut sessions = vec![frames.top.as_str()];
-    sessions.extend(frames.oopifs.keys().map(|s| s.as_str()));
+    let mut sessions = vec![frames.top.as_deref()];
+    sessions.extend(frames.oopifs.keys().map(|s| Some(s.as_str())));
     for s in sessions {
         // A detaching frame session must not fail the whole search.
-        let Ok(tree) = cdp.send(Some(s), "Page.getFrameTree", json!({})).await else {
-            if s == frames.top {
+        let Ok(tree) = cdp.send(s, "Page.getFrameTree", json!({})).await else {
+            if s == frames.top.as_deref() {
                 return Err(Error::Transport("page session is gone".into()));
             }
             continue;
@@ -102,7 +102,7 @@ async fn documents(
                 _ => {
                     let Ok(w) = cdp
                         .send(
-                            Some(&session),
+                            session.as_deref(),
                             "Page.createIsolatedWorld",
                             json!({"frameId": frame_id, "worldName": "bagent"}),
                         )
@@ -132,7 +132,7 @@ async fn query_js(cdp: &dyn CdpTransport, doc: &Doc, expr: &str) -> Result<Vec<i
     if let Some(c) = doc.context {
         p["contextId"] = c.into();
     }
-    let s = Some(doc.session.as_str());
+    let s = doc.session.as_deref();
     let r = cdp.send(s, "Runtime.evaluate", p).await?;
     if let Some(e) = r.get("exceptionDetails") {
         return Err(Error::Locator(js_error(e).to_string()));
@@ -177,7 +177,7 @@ async fn query_ax(
     role: Option<&str>,
     name: Option<&str>,
 ) -> Result<Vec<i64>> {
-    let s = Some(doc.session.as_str());
+    let s = doc.session.as_deref();
     let mut p = json!({"expression": "document", "objectGroup": ACT_GROUP});
     if let Some(c) = doc.context {
         p["contextId"] = c.into();
@@ -254,7 +254,7 @@ pub async fn locate_all(
     frames: &Frames,
     cache: &mut ContextCache,
     loc: &Locator,
-) -> Result<Vec<(String, i64)>> {
+) -> Result<Vec<(Option<String>, i64)>> {
     loc.validate()?;
     let js = js_strategies(loc)?;
     let (role, name) = (non_empty(&loc.role), non_empty(&loc.name));
@@ -313,7 +313,7 @@ pub async fn locate_unique(
     };
     let r = cdp
         .send(
-            Some(&session),
+            session.as_deref(),
             "DOM.resolveNode",
             json!({"backendNodeId": bid, "objectGroup": ACT_GROUP}),
         )
@@ -393,11 +393,11 @@ mod tests {
     }
 
     fn frames() -> Frames {
-        let mut f = Frames::new("T");
+        let mut f = Frames::new(Some("T"));
         f.oopifs.insert(
             "S2".into(),
             Oopif {
-                parent: "T".into(),
+                parent: Some("T".into()),
                 frame_id: "O".into(),
             },
         );
@@ -414,7 +414,14 @@ mod tests {
         let hits = locate_all(&f, &frames(), &mut cache, &Locator::css("button"))
             .await
             .unwrap();
-        assert_eq!(hits, [("T".into(), 1), ("T".into(), 2), ("S2".into(), 3)]);
+        assert_eq!(
+            hits,
+            [
+                (Some("T".into()), 1),
+                (Some("T".into()), 2),
+                (Some("S2".into()), 3)
+            ]
+        );
         // The isolated world is reused on the next search of the same document.
         locate_all(&f, &frames(), &mut cache, &Locator::css("button"))
             .await
@@ -432,7 +439,7 @@ mod tests {
         let hits = locate_all(&f, &frames(), &mut ContextCache::new(), &loc)
             .await
             .unwrap();
-        assert_eq!(hits, [("S2".into(), 3)]);
+        assert_eq!(hits, [(Some("S2".into()), 3)]);
     }
 
     #[tokio::test]
@@ -443,10 +450,10 @@ mod tests {
             css: Some(".x".into()),
             ..Locator::role("button", "Go")
         };
-        let n = locate_unique(&f, &Frames::new("T"), &mut ContextCache::new(), &loc)
+        let n = locate_unique(&f, &Frames::new(Some("T")), &mut ContextCache::new(), &loc)
             .await
             .unwrap();
-        assert_eq!((n.session.as_str(), n.backend_node_id), ("T", 4));
+        assert_eq!((n.session.as_deref(), n.backend_node_id), (Some("T"), 4));
         let q = &f.calls("Accessibility.queryAXTree")[0].1;
         assert_eq!(
             (q["role"].as_str(), q["accessibleName"].as_str()),
@@ -459,7 +466,7 @@ mod tests {
         let f = page(HashMap::from([("top", vec![1, 2])]), vec![]);
         let e = locate_unique(
             &f,
-            &Frames::new("T"),
+            &Frames::new(Some("T")),
             &mut ContextCache::new(),
             &Locator::css("a"),
         )
@@ -469,7 +476,7 @@ mod tests {
         let f = page(HashMap::new(), vec![]);
         let e = locate_unique(
             &f,
-            &Frames::new("T"),
+            &Frames::new(Some("T")),
             &mut ContextCache::new(),
             &Locator::css("a"),
         )
@@ -489,7 +496,7 @@ mod tests {
         });
         let e = locate_all(
             &f,
-            &Frames::new("T"),
+            &Frames::new(Some("T")),
             &mut ContextCache::new(),
             &Locator::css("##"),
         )

@@ -78,9 +78,7 @@ async fn open() -> Env {
     .await
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
-    let b = CdpBrowser::attach(t.clone(), session.clone())
-        .await
-        .unwrap();
+    let b = CdpBrowser::attach(t.clone(), Some(&session)).await.unwrap();
     Env {
         _chrome: chrome,
         t,
@@ -314,6 +312,7 @@ async fn form_controls() {
             p.to_string_lossy().into_owned()
         })
         .collect();
+    e.b.set_upload_dirs(vec![dir.clone()]).await;
     e.act(Action::Upload {
         target: Locator::label_of("Resume"),
         paths: files,

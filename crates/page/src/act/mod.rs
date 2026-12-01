@@ -24,6 +24,7 @@ use crate::resolve::ResolvedNode;
 pub use form::{check, fill, select, type_into, upload};
 pub use keys::{KeyCombo, press, type_text};
 pub use locate::{ContextCache, glob_match, locate_all, locate_unique};
+pub(crate) use mouse::frame_offset;
 pub use mouse::{click, clickable_point, scroll};
 pub use wait::{NAV_TIMEOUT, navigate, settle, top_frame, wait_idle, wait_load};
 
@@ -33,21 +34,21 @@ pub const ACT_GROUP: &str = "bagent-act";
 /// An out-of-process iframe session: the session that hosts its `<iframe>` and its frame id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Oopif {
-    pub parent: String,
+    pub parent: Option<String>,
     pub frame_id: String,
 }
 
 /// The page's top-level session and its out-of-process iframe sessions, keyed by session id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frames {
-    pub top: String,
+    pub top: Option<String>,
     pub oopifs: HashMap<String, Oopif>,
 }
 
 impl Frames {
-    pub fn new(top: impl Into<String>) -> Self {
+    pub fn new(top: Option<&str>) -> Self {
         Self {
-            top: top.into(),
+            top: top.map(str::to_string),
             oopifs: HashMap::new(),
         }
     }
@@ -77,7 +78,7 @@ async fn call(
 ) -> Result<Value> {
     let r = cdp
         .send(
-            Some(&node.session),
+            node.session.as_deref(),
             "Runtime.callFunctionOn",
             json!({"objectId": node.object_id, "functionDeclaration": func, "arguments": args,
                    "returnByValue": true, "awaitPromise": true}),
@@ -98,7 +99,7 @@ async fn call_node(
 ) -> Result<Option<ResolvedNode>> {
     let r = cdp
         .send(
-            Some(&node.session),
+            node.session.as_deref(),
             "Runtime.callFunctionOn",
             json!({"objectId": node.object_id, "functionDeclaration": func,
                    "objectGroup": ACT_GROUP}),
@@ -108,16 +109,20 @@ async fn call_node(
         return Err(js_error(e));
     }
     match r["result"]["objectId"].as_str() {
-        Some(id) => Ok(Some(described(cdp, &node.session, id).await?)),
+        Some(id) => Ok(Some(described(cdp, node.session.as_deref(), id).await?)),
         None => Ok(None),
     }
 }
 
 /// A node for a remote object id: its backend id comes from `DOM.describeNode`.
-async fn described(cdp: &dyn CdpTransport, session: &str, object_id: &str) -> Result<ResolvedNode> {
+async fn described(
+    cdp: &dyn CdpTransport,
+    session: Option<&str>,
+    object_id: &str,
+) -> Result<ResolvedNode> {
     let d = cdp
         .send(
-            Some(session),
+            session,
             "DOM.describeNode",
             json!({ "objectId": object_id }),
         )
@@ -126,7 +131,7 @@ async fn described(cdp: &dyn CdpTransport, session: &str, object_id: &str) -> Re
         .as_i64()
         .ok_or_else(|| Error::NotFound("element has no DOM node".into()))?;
     Ok(ResolvedNode {
-        session: session.to_string(),
+        session: session.map(str::to_string),
         backend_node_id,
         object_id: object_id.to_string(),
     })
@@ -135,7 +140,7 @@ async fn described(cdp: &dyn CdpTransport, session: &str, object_id: &str) -> Re
 /// Evaluates `expr` in `session` (optionally in an execution context) and returns its value.
 async fn evaluate(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     context: Option<i64>,
     expr: &str,
 ) -> Result<Value> {
@@ -143,7 +148,7 @@ async fn evaluate(
     if let Some(c) = context {
         p["contextId"] = c.into();
     }
-    let r = cdp.send(Some(session), "Runtime.evaluate", p).await?;
+    let r = cdp.send(session, "Runtime.evaluate", p).await?;
     if let Some(e) = r.get("exceptionDetails") {
         return Err(js_error(e));
     }
@@ -151,11 +156,11 @@ async fn evaluate(
 }
 
 /// Releases action-created remote objects in `sessions`; failures are harmless.
-pub async fn release(cdp: &dyn CdpTransport, sessions: &[&str]) {
+pub async fn release(cdp: &dyn CdpTransport, sessions: &[Option<&str>]) {
     for &s in sessions {
         let _ = cdp
             .send(
-                Some(s),
+                s,
                 "Runtime.releaseObjectGroup",
                 json!({ "objectGroup": ACT_GROUP }),
             )

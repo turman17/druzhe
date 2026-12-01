@@ -146,11 +146,11 @@ const CURSOR_SCAN_JS: &str = r#"
 /// out-of-process iframe frame ids to their own flat sessions.
 pub async fn capture(
     cdp: &dyn CdpTransport,
-    page_session: &str,
+    page_session: Option<&str>,
     frame_sessions: &HashMap<String, String>,
     scope: Option<&str>,
 ) -> Result<Capture> {
-    let s = Some(page_session);
+    let s = page_session;
     cdp.send(s, "DOM.enable", json!({})).await?;
     cdp.send(s, "Accessibility.enable", json!({})).await?;
 
@@ -175,7 +175,7 @@ pub async fn capture(
     Ok(Capture {
         url: meta["url"].as_str().unwrap_or_default().into(),
         title: meta["title"].as_str().unwrap_or_default().into(),
-        page_session: page_session.into(),
+        page_session: page_session.map(str::to_string),
         frame,
     })
 }
@@ -184,12 +184,12 @@ pub async fn capture(
 /// session; same-process frames are read through the host session with a `frameId`.
 pub(crate) fn ax_session<'a>(
     frame: Option<&str>,
-    host: &'a str,
+    host: Option<&'a str>,
     frame_sessions: &'a HashMap<String, String>,
-) -> (Value, &'a str) {
+) -> (Value, Option<&'a str>) {
     match frame {
         Some(f) => match frame_sessions.get(f) {
-            Some(s) => (json!({}), s.as_str()),
+            Some(s) => (json!({}), Some(s.as_str())),
             None => (json!({ "frameId": f }), host),
         },
         None => (json!({}), host),
@@ -210,11 +210,11 @@ pub(crate) fn frame_loader<'a>(tree: &'a Value, frame: Option<&str>) -> Option<&
 
 pub(crate) async fn current_loader(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     frame: Option<&str>,
 ) -> Option<String> {
     let tree = cdp
-        .send(Some(session), "Page.getFrameTree", json!({}))
+        .send(session, "Page.getFrameTree", json!({}))
         .await
         .ok()?;
     frame_loader(&tree["frameTree"], frame).map(str::to_string)
@@ -222,7 +222,7 @@ pub(crate) async fn current_loader(
 
 async fn capture_frame(
     cdp: &dyn CdpTransport,
-    host: &str,
+    host: Option<&str>,
     frame_id: Option<&str>,
     frame_sessions: &HashMap<String, String>,
     depth: usize,
@@ -231,14 +231,12 @@ async fn capture_frame(
     let (params, session) = ax_session(frame_id, host, frame_sessions);
     if session != host {
         // Defensive: the attach-time enable may have been missed for an OOPIF session.
-        let _ = cdp.send(Some(session), "DOM.enable", json!({})).await;
-        let _ = cdp
-            .send(Some(session), "Accessibility.enable", json!({}))
-            .await;
+        let _ = cdp.send(session, "DOM.enable", json!({})).await;
+        let _ = cdp.send(session, "Accessibility.enable", json!({})).await;
     }
     let loader = current_loader(cdp, session, frame_id).await;
     let nodes = parse_full_tree(
-        cdp.send(Some(session), "Accessibility.getFullAXTree", params)
+        cdp.send(session, "Accessibility.getFullAXTree", params)
             .await?,
     )?;
     let loader_after = match loader {
@@ -291,7 +289,7 @@ async fn capture_frame(
 
     Ok(FrameCapture {
         frame_id: frame_id.map(str::to_string),
-        session: session.to_string(),
+        session: session.map(str::to_string),
         loader,
         loader_after,
         nodes,
@@ -302,10 +300,10 @@ async fn capture_frame(
     })
 }
 
-async fn evaluate(cdp: &dyn CdpTransport, session: &str, expr: &str) -> Result<Value> {
+async fn evaluate(cdp: &dyn CdpTransport, session: Option<&str>, expr: &str) -> Result<Value> {
     let r = cdp
         .send(
-            Some(session),
+            session,
             "Runtime.evaluate",
             json!({"expression": expr, "returnByValue": true}),
         )
@@ -326,10 +324,10 @@ pub(crate) fn exception_text(e: &Value) -> &str {
         .unwrap_or("")
 }
 
-async fn release(cdp: &dyn CdpTransport, session: &str, group: &str) {
+async fn release(cdp: &dyn CdpTransport, session: Option<&str>, group: &str) {
     let _ = cdp
         .send(
-            Some(session),
+            session,
             "Runtime.releaseObjectGroup",
             json!({ "objectGroup": group }),
         )
@@ -339,12 +337,12 @@ async fn release(cdp: &dyn CdpTransport, session: &str, group: &str) {
 /// Object ids held by a remote JS array, in index order.
 async fn array_object_ids(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     array: &str,
 ) -> Result<Vec<String>> {
     let props = cdp
         .send(
-            Some(session),
+            session,
             "Runtime.getProperties",
             json!({ "objectId": array, "ownProperties": true }),
         )
@@ -368,7 +366,7 @@ async fn array_object_ids(
 /// match of `selector`, mapped to the match's page-order index.
 async fn scope_backend_ids(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     selector: &str,
 ) -> Result<BTreeMap<i64, usize>> {
     let expr = format!(
@@ -378,7 +376,7 @@ async fn scope_backend_ids(
     );
     let r = cdp
         .send(
-            Some(session),
+            session,
             "Runtime.evaluate",
             json!({"expression": expr, "returnByValue": false, "objectGroup": SCOPE_GROUP}),
         )
@@ -397,7 +395,7 @@ async fn scope_backend_ids(
     }
     let described = join_all(matches.iter().map(|id| {
         cdp.send(
-            Some(session),
+            session,
             "DOM.describeNode",
             json!({ "objectId": id, "depth": -1, "pierce": true }),
         )
@@ -424,7 +422,10 @@ fn collect_backend_ids(node: &Value, idx: usize, ids: &mut BTreeMap<i64, usize>)
     }
 }
 
-async fn cursor_scan(cdp: &dyn CdpTransport, session: &str) -> Result<BTreeMap<i64, CursorInfo>> {
+async fn cursor_scan(
+    cdp: &dyn CdpTransport,
+    session: Option<&str>,
+) -> Result<BTreeMap<i64, CursorInfo>> {
     let r = cursor_scan_inner(cdp, session).await;
     release(cdp, session, CURSOR_GROUP).await;
     r
@@ -432,9 +433,9 @@ async fn cursor_scan(cdp: &dyn CdpTransport, session: &str) -> Result<BTreeMap<i
 
 async fn cursor_scan_inner(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
 ) -> Result<BTreeMap<i64, CursorInfo>> {
-    let s = Some(session);
+    let s = session;
     // Elements stay in the page as a JS array; backend ids come from their object ids, so
     // the DOM is never tagged.
     let r = cdp
@@ -488,22 +489,18 @@ async fn cursor_scan_inner(
 /// Calls `function` on each node in parallel; returns the non-empty string results.
 pub(crate) async fn call_on_nodes(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     nodes: &[i64],
     function: &str,
 ) -> Vec<(i64, String)> {
     let calls = nodes.iter().map(|&bid| async move {
         let node = cdp
-            .send(
-                Some(session),
-                "DOM.resolveNode",
-                json!({ "backendNodeId": bid }),
-            )
+            .send(session, "DOM.resolveNode", json!({ "backendNodeId": bid }))
             .await
             .ok()?;
         let r = cdp
             .send(
-                Some(session),
+                session,
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": node["object"]["objectId"],
@@ -522,12 +519,12 @@ pub(crate) async fn call_on_nodes(
 /// Child frame id and `title`/`name` label of an `<iframe>` element.
 async fn describe_iframe(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     bid: i64,
 ) -> Result<(Option<String>, Option<String>)> {
     let d = cdp
         .send(
-            Some(session),
+            session,
             "DOM.describeNode",
             json!({ "backendNodeId": bid, "depth": 1 }),
         )
@@ -574,11 +571,14 @@ mod tests {
     #[test]
     fn ax_session_uses_oopif_session_or_frame_param() {
         let m = HashMap::from([("oop".to_string(), "S2".to_string())]);
-        assert_eq!(ax_session(Some("oop"), "S1", &m), (json!({}), "S2"));
         assert_eq!(
-            ax_session(Some("same"), "S1", &m),
-            (json!({"frameId": "same"}), "S1")
+            ax_session(Some("oop"), Some("S1"), &m),
+            (json!({}), Some("S2"))
         );
-        assert_eq!(ax_session(None, "S1", &m), (json!({}), "S1"));
+        assert_eq!(
+            ax_session(Some("same"), Some("S1"), &m),
+            (json!({"frameId": "same"}), Some("S1"))
+        );
+        assert_eq!(ax_session(None, Some("S1"), &m), (json!({}), Some("S1")));
     }
 }
