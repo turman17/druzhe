@@ -1,0 +1,316 @@
+//! `Confirm` implementations. Every one denies on anything but an explicit human approval.
+
+use std::io::{BufRead, BufReader, Write};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bagent_core::{Confirm, ConfirmRequest, Decision, Error, Result};
+use tokio::sync::{mpsc, oneshot};
+
+const TITLE: &str = "browser-agent";
+
+/// Page-derived text can carry terminal escapes or bidi overrides that disguise the prompt.
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let invisible = matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || invisible { ' ' } else { c }
+        })
+        .collect()
+}
+
+fn message(req: &ConfirmRequest) -> String {
+    format!(
+        "{TITLE} needs your confirmation\n\nAction: {}\nSite: {}\nReason: {}",
+        clean(&req.summary),
+        clean(&req.origin),
+        clean(&req.reason)
+    )
+}
+
+/// Asks on the controlling terminal (`/dev/tty`), not stdin, so whatever drives the process's
+/// stdin (a model, a pipe) can't answer. Only `y` or `yes` approves.
+#[derive(Debug, Clone, Default)]
+pub struct TtyConfirm;
+
+fn ask<R: BufRead, W: Write>(req: &ConfirmRequest, mut r: R, mut w: W) -> Result<Decision> {
+    write!(w, "\n{}\nApprove? [y/N] ", message(req))?;
+    w.flush()?;
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    Ok(match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Decision::Approve,
+        _ => Decision::Deny,
+    })
+}
+
+#[async_trait]
+impl Confirm for TtyConfirm {
+    async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision> {
+        let req = req.clone();
+        tokio::task::spawn_blocking(move || {
+            let tty = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")?;
+            ask(&req, BufReader::new(tty.try_clone()?), tty)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("tty confirm task: {e}")))?
+    }
+}
+
+/// OS dialog: `osascript` on macOS, `zenity` on Linux. The message is passed as its own argv
+/// element and never spliced into a script or markup. Errors (no dialog tool) let the caller
+/// fall back to another `Confirm`; a timeout or close is a deny.
+#[derive(Debug, Clone)]
+pub struct NativeDialogConfirm {
+    pub timeout: Duration,
+}
+
+impl Default for NativeDialogConfirm {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(300),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Os {
+    Mac,
+    Linux,
+}
+
+const OSASCRIPT: &[&str] = &[
+    "on run argv",
+    "set t to (item 2 of argv) as integer",
+    "display dialog (item 1 of argv) with title \"browser-agent\" buttons {\"Deny\", \"Approve\"} \
+     default button \"Deny\" cancel button \"Deny\" with icon caution giving up after t",
+    "end run",
+];
+
+fn dialog_command(os: Os, msg: &str, timeout: Duration) -> (&'static str, Vec<String>) {
+    let secs = timeout.as_secs().max(1).to_string();
+    match os {
+        Os::Mac => {
+            let mut args: Vec<String> = OSASCRIPT
+                .iter()
+                .flat_map(|l| ["-e".to_string(), l.to_string()])
+                .collect();
+            // `msg` never starts with '-' (it opens with TITLE), so osascript reads it as argv.
+            args.extend([msg.to_string(), secs]);
+            ("osascript", args)
+        }
+        Os::Linux => (
+            "zenity",
+            vec![
+                "--question".into(),
+                "--no-markup".into(),
+                format!("--title={TITLE}"),
+                "--ok-label=Approve".into(),
+                "--cancel-label=Deny".into(),
+                "--default-cancel".into(),
+                format!("--timeout={secs}"),
+                format!("--text={msg}"),
+            ],
+        ),
+    }
+}
+
+fn approved(os: Os, success: bool, stdout: &str) -> bool {
+    success
+        && match os {
+            Os::Mac => {
+                stdout.contains("button returned:Approve") && !stdout.contains("gave up:true")
+            }
+            Os::Linux => true,
+        }
+}
+
+#[async_trait]
+impl Confirm for NativeDialogConfirm {
+    async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision> {
+        let os = if cfg!(target_os = "macos") {
+            Os::Mac
+        } else if cfg!(target_os = "linux") {
+            Os::Linux
+        } else {
+            return Err(Error::Other("no native dialog on this OS".into()));
+        };
+        let (prog, args) = dialog_command(os, &message(req), self.timeout);
+        let out = tokio::process::Command::new(prog)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await?;
+        let ok = approved(
+            os,
+            out.status.success(),
+            &String::from_utf8_lossy(&out.stdout),
+        );
+        Ok(if ok {
+            Decision::Approve
+        } else {
+            Decision::Deny
+        })
+    }
+}
+
+/// A confirmation waiting in a [`ChannelConfirm`] queue (MCP elicitation, dashboard).
+#[derive(Debug)]
+pub struct PendingConfirm {
+    pub req: ConfirmRequest,
+    reply: oneshot::Sender<Decision>,
+}
+
+impl PendingConfirm {
+    pub fn respond(self, d: Decision) {
+        // The asker may have timed out already; that is a deny either way.
+        let _ = self.reply.send(d);
+    }
+}
+
+/// Queues requests for another task to answer. No answer within `timeout`, a dropped
+/// [`PendingConfirm`] or a closed queue all mean deny.
+#[derive(Debug, Clone)]
+pub struct ChannelConfirm {
+    tx: mpsc::Sender<PendingConfirm>,
+    timeout: Duration,
+}
+
+impl ChannelConfirm {
+    pub fn new(timeout: Duration) -> (Self, mpsc::Receiver<PendingConfirm>) {
+        let (tx, rx) = mpsc::channel(16);
+        (Self { tx, timeout }, rx)
+    }
+}
+
+#[async_trait]
+impl Confirm for ChannelConfirm {
+    async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision> {
+        let (reply, rx) = oneshot::channel();
+        let pending = PendingConfirm {
+            req: req.clone(),
+            reply,
+        };
+        let answer = tokio::time::timeout(self.timeout, async {
+            self.tx.send(pending).await.ok()?;
+            rx.await.ok()
+        })
+        .await;
+        Ok(answer.ok().flatten().unwrap_or(Decision::Deny))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn req() -> ConfirmRequest {
+        ConfirmRequest {
+            summary: "click \"Submit\"\u{1b}[2K\u{202E}".into(),
+            origin: "https://x.test".into(),
+            reason: "submit".into(),
+        }
+    }
+
+    #[test]
+    fn tty_only_yes_approves() {
+        for (input, want) in [
+            ("y\n", Decision::Approve),
+            (" YES \n", Decision::Approve),
+            ("\n", Decision::Deny),
+            ("n\n", Decision::Deny),
+            ("yep\n", Decision::Deny),
+            ("", Decision::Deny),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(
+                ask(&req(), Cursor::new(input), &mut out).unwrap(),
+                want,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_strips_escapes() {
+        let mut out = Vec::new();
+        ask(&req(), Cursor::new("n\n"), &mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("click \"Submit\""));
+        assert!(!s.contains('\u{1b}') && !s.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn osascript_gets_message_as_argv() {
+        let evil = "browser-agent \" & do shell script \"touch /tmp/pwn\" & \"";
+        let (prog, args) = dialog_command(Os::Mac, evil, Duration::from_secs(60));
+        assert_eq!(prog, "osascript");
+        let scripts: Vec<&String> = args
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .take(OSASCRIPT.len())
+            .collect();
+        assert!(scripts.iter().all(|s| !s.contains("do shell script")));
+        assert_eq!(args[args.len() - 2], evil);
+        assert_eq!(args[args.len() - 1], "60");
+    }
+
+    #[test]
+    fn zenity_gets_message_as_one_arg_without_markup() {
+        let evil = "<b>x</b>\n--ok-label=hi";
+        let (prog, args) = dialog_command(Os::Linux, evil, Duration::from_secs(5));
+        assert_eq!(prog, "zenity");
+        assert!(args.contains(&"--no-markup".to_string()));
+        assert!(args.contains(&"--default-cancel".to_string()));
+        assert_eq!(args.last().unwrap(), &format!("--text={evil}"));
+        assert_eq!(
+            args.iter().filter(|a| a.starts_with("--ok-label")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn mac_dialog_result_parsing() {
+        assert!(approved(
+            Os::Mac,
+            true,
+            "button returned:Approve, gave up:false\n"
+        ));
+        assert!(!approved(Os::Mac, true, "button returned:, gave up:true\n"));
+        assert!(!approved(Os::Mac, false, ""));
+        assert!(approved(Os::Linux, true, ""));
+        assert!(!approved(Os::Linux, false, ""));
+    }
+
+    #[tokio::test]
+    async fn channel_relays_answer() {
+        let (c, mut rx) = ChannelConfirm::new(Duration::from_secs(5));
+        tokio::spawn(async move {
+            let p = rx.recv().await.unwrap();
+            assert_eq!(p.req.origin, "https://x.test");
+            p.respond(Decision::Approve);
+        });
+        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Approve);
+    }
+
+    #[tokio::test]
+    async fn channel_timeout_denies() {
+        let (c, _rx) = ChannelConfirm::new(Duration::from_millis(30));
+        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Deny);
+    }
+
+    #[tokio::test]
+    async fn channel_dropped_or_closed_denies() {
+        let (c, mut rx) = ChannelConfirm::new(Duration::from_secs(5));
+        tokio::spawn(async move { drop(rx.recv().await) });
+        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Deny);
+        let (c, rx) = ChannelConfirm::new(Duration::from_secs(5));
+        drop(rx);
+        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Deny);
+    }
+}
