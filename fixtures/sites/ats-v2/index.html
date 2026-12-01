@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Senior Software Engineer - Acme Robotics</title>
+<link rel="stylesheet" href="../ats/style.css"></head>
+<body>
+<!-- Heal variant of ats/: new ids and classes, fields reordered, label text tweaked. -->
+<header class="posting-header">
+  <h1 class="posting-title">Senior Software Engineer</h1>
+  <p class="posting-company">Acme Robotics · Remote</p>
+</header>
+<form id="job-apply" class="apply-v2" novalidate>
+  <h2>Apply for this job</h2>
+  <div class="app-field"><label for="cand-email">Email address *</label>
+    <input id="cand-email" name="email" type="email" autocomplete="email" required></div>
+  <div class="app-field"><label for="cand-fname">Given name *</label>
+    <input id="cand-fname" name="first_name" type="text" autocomplete="given-name" required></div>
+  <div class="app-field"><label for="cand-lname">Family name *</label>
+    <input id="cand-lname" name="last_name" type="text" autocomplete="family-name" required></div>
+  <div class="app-field"><label for="cand-cv">Upload resume *</label>
+    <input id="cand-cv" name="resume" type="file" accept=".pdf,.doc,.docx,.txt" aria-describedby="cv-name" required>
+    <span id="cv-name">No file chosen</span></div>
+  <div class="app-field"><label for="cand-tel">Phone number *</label>
+    <input id="cand-tel" name="phone" type="tel" autocomplete="tel" pattern="[+0-9 ()\-]{7,}" required></div>
+  <div class="app-field"><label for="loc-search">Current location *</label>
+    <input id="loc-search" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false"
+           aria-controls="loc-list" autocomplete="off" required>
+    <input type="hidden" name="location">
+    <ul id="loc-list" role="listbox" hidden>
+      <li role="option">Berlin, Germany</li><li role="option">Kyiv, Ukraine</li>
+      <li role="option">Lisbon, Portugal</li><li role="option">London, United Kingdom</li>
+      <li role="option">New York, NY, United States</li><li role="option">San Francisco, CA, United States</li>
+      <li role="option">Toronto, ON, Canada</li><li role="option">Warsaw, Poland</li>
+    </ul></div>
+  <fieldset class="app-field"><legend>Do you require visa sponsorship to work here? *</legend>
+    <label><input type="radio" name="visa_sponsorship" value="no" required> No</label>
+    <label><input type="radio" name="visa_sponsorship" value="yes"> Yes</label></fieldset>
+  <div class="app-field"><label for="cq-motivation">What draws you to Acme Robotics? *</label>
+    <textarea id="cq-motivation" name="question_why" rows="4" required></textarea></div>
+  <div class="app-field"><label for="cq-source">Where did you find this role? *</label>
+    <select id="cq-source" name="question_heard" required>
+      <option value="">Choose one</option><option>LinkedIn</option><option>Company website</option>
+      <option>Referral</option><option>Job board</option><option>Other</option>
+    </select></div>
+  <div class="app-field"><label for="cand-li">LinkedIn URL</label>
+    <input id="cand-li" name="linkedin" type="url" placeholder="linkedin.com/in/you"></div>
+  <fieldset id="self-id"><legend>Equal Employment Opportunity (optional)</legend>
+    <div class="app-field"><label for="sid-veteran">Veteran status</label>
+      <select id="sid-veteran" name="eeo_veteran"><option value="">Choose one</option>
+        <option>I am not a protected veteran</option><option>I identify as one or more of the classifications of protected veteran</option>
+        <option>I don't wish to answer</option></select></div>
+    <div class="app-field"><label for="sid-gender">Gender identity</label>
+      <select id="sid-gender" name="eeo_gender"><option value="">Choose one</option><option>Male</option>
+        <option>Female</option><option>Decline To Self Identify</option></select></div>
+    <div class="app-field"><label for="sid-race">Race / ethnicity</label>
+      <select id="sid-race" name="eeo_race"><option value="">Choose one</option><option>Asian</option>
+        <option>Black or African American</option><option>Hispanic or Latino</option><option>White</option>
+        <option>Two or More Races</option><option>Decline To Self Identify</option></select></div>
+  </fieldset>
+  <p role="alert"></p>
+  <button type="submit" class="btn-apply">Send application</button>
+</form>
+<script src="../ats/form.js"></script>
+</body></html>

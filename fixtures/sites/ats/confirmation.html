@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Application submitted</title></head>
+<body>
+<main>
+  <h1>Thank you for applying!</h1>
+  <p id="confirmation">Your application for Senior Software Engineer has been submitted.</p>
+  <pre id="submitted"></pre>
+</main>
+<script>
+  const data = sessionStorage.getItem('application');
+  if (!data) document.getElementById('confirmation').textContent = 'No application found.';
+  else document.getElementById('submitted').textContent = JSON.stringify(JSON.parse(data), null, 2);
+</script>
+</body></html>
