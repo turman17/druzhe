@@ -61,7 +61,7 @@ async fn record_fixtures() {
     let (_chrome, t, session) = open().await;
     for name in FIXTURES {
         goto(&t, &session, name).await;
-        let mut cap = capture(t.as_ref(), &session, &Default::default(), None)
+        let mut cap = capture(t.as_ref(), Some(&session), &Default::default(), None)
             .await
             .unwrap();
         // Machine-independent URL so fixtures don't churn between checkouts.
@@ -76,7 +76,7 @@ async fn record_fixtures() {
 async fn live_snapshot_resolve_and_read() {
     let (_chrome, t, session) = open().await;
     goto(&t, &session, "form").await;
-    let mut page = Page::new(t.clone(), session.clone());
+    let mut page = Page::new(t.clone(), Some(session.clone()));
     let opts = SnapshotOpts {
         interactive: true,
         ..Default::default()

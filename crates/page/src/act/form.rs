@@ -1,6 +1,6 @@
 //! Form controls: fill, type, select, check and file upload.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bagent_cdp::CdpTransport;
 use bagent_core::{Error, Result};
@@ -30,7 +30,7 @@ const FILL_JS: &str = r#"function(value) {
     const proto = isArea ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
     if (el.value !== value && value !== '')
-        throw new Error('input type=' + el.type + ' rejected the value ' + JSON.stringify(value));
+        throw new Error('input type=' + el.type + ' rejected the value');
     el.dispatchEvent(new win.InputEvent('input', {bubbles: true, inputType: 'insertReplacementText', data: value}));
     el.dispatchEvent(new win.Event('change', {bubbles: true}));
     return 'done';
@@ -127,10 +127,10 @@ pub async fn fill(
     if r == "editable" {
         call(cdp, node, SELECT_CONTENTS_JS, json!([])).await?;
         if value.is_empty() {
-            keys::press(cdp, &frames.top, "Delete").await?;
+            keys::press(cdp, frames.top.as_deref(), "Delete").await?;
         } else {
             cdp.send(
-                Some(&frames.top),
+                frames.top.as_deref(),
                 "Input.insertText",
                 json!({ "text": value }),
             )
@@ -159,7 +159,7 @@ pub async fn type_into(
             ));
         }
     }
-    keys::type_text(cdp, &frames.top, text).await
+    keys::type_text(cdp, frames.top.as_deref(), text).await
 }
 
 /// Selects options of a native `<select>` by value or visible label.
@@ -210,20 +210,54 @@ pub async fn check(
     Ok(())
 }
 
+/// File name of `p` for error messages: full paths (and vault-resolved values) stay out of
+/// errors, which reach the model and the run log.
+fn file_name(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map_or_else(|| "(file)".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Canonical path of `p` if it is a file inside one of `allowed` (after resolving symlinks).
+fn allowed_file(p: &str, allowed: &[PathBuf]) -> Result<PathBuf> {
+    if allowed.is_empty() {
+        return Err(Error::Other(
+            "file upload is disabled: no upload directories are configured".into(),
+        ));
+    }
+    let name = file_name(p);
+    let abs = Path::new(p)
+        .canonicalize()
+        .map_err(|_| Error::NotFound(format!("file {name:?} not found")))?;
+    let inside = allowed
+        .iter()
+        .filter_map(|d| d.canonicalize().ok())
+        .any(|d| abs.starts_with(d));
+    if !inside {
+        return Err(Error::Other(format!(
+            "file {name:?} is outside the allowed upload directories"
+        )));
+    }
+    if !abs.is_file() {
+        return Err(Error::NotFound(format!("{name:?} is not a file")));
+    }
+    Ok(abs)
+}
+
 /// Puts local files into a file input (the element, its label's control, or a descendant).
-pub async fn upload(cdp: &dyn CdpTransport, node: &ResolvedNode, paths: &[String]) -> Result<()> {
+/// Every file must resolve to a path inside one of `allowed`.
+pub async fn upload(
+    cdp: &dyn CdpTransport,
+    node: &ResolvedNode,
+    paths: &[String],
+    allowed: &[PathBuf],
+) -> Result<()> {
     if paths.is_empty() {
         return Err(Error::Other("upload needs at least one file path".into()));
     }
     let mut files = Vec::with_capacity(paths.len());
     for p in paths {
-        let abs = Path::new(p)
-            .canonicalize()
-            .map_err(|e| Error::NotFound(format!("file {p:?}: {e}")))?;
-        if !abs.is_file() {
-            return Err(Error::NotFound(format!("{p:?} is not a file")));
-        }
-        files.push(abs.to_string_lossy().into_owned());
+        files.push(allowed_file(p, allowed)?.to_string_lossy().into_owned());
     }
     let input = call_node(cdp, node, FILE_INPUT_JS).await?.ok_or_else(|| {
         Error::Other(
@@ -246,7 +280,7 @@ pub async fn upload(cdp: &dyn CdpTransport, node: &ResolvedNode, paths: &[String
         }
     }
     cdp.send(
-        Some(&input.session),
+        input.session.as_deref(),
         "DOM.setFileInputFiles",
         json!({"files": files, "backendNodeId": input.backend_node_id}),
     )
@@ -262,7 +296,7 @@ mod tests {
 
     fn node() -> ResolvedNode {
         ResolvedNode {
-            session: "S".into(),
+            session: Some("S".into()),
             backend_node_id: 5,
             object_id: "obj5".into(),
         }
@@ -275,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn js_errors_surface_without_stack() {
         let f = Fake::new(|_, _, _| Ok(thrown("element is a <select>; use select")));
-        let e = fill(&f, &Frames::new("T"), &node(), "x")
+        let e = fill(&f, &Frames::new(Some("T")), &node(), "x")
             .await
             .unwrap_err()
             .to_string();
@@ -285,7 +319,9 @@ mod tests {
     #[tokio::test]
     async fn fill_input_passes_value_and_sends_no_keys() {
         let f = Fake::new(|_, _, _| Ok(json!({"result": {"value": "done"}})));
-        fill(&f, &Frames::new("T"), &node(), "Ada").await.unwrap();
+        fill(&f, &Frames::new(Some("T")), &node(), "Ada")
+            .await
+            .unwrap();
         let c = f.calls("Runtime.callFunctionOn");
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].1["arguments"], json!([{"value": "Ada"}]));
@@ -301,7 +337,9 @@ mod tests {
                 json!({"result": {}})
             })
         });
-        fill(&f, &Frames::new("T"), &node(), "Hello").await.unwrap();
+        fill(&f, &Frames::new(Some("T")), &node(), "Hello")
+            .await
+            .unwrap();
         let ins = f.calls("Input.insertText");
         assert_eq!(ins, vec![(Some("T".to_string()), json!({"text": "Hello"}))]);
     }
@@ -313,7 +351,9 @@ mod tests {
                 json!({"result": {"value": {"kind": "checkbox", "checked": true, "disabled": false}}}),
             )
         });
-        check(&f, &Frames::new("T"), &node(), true).await.unwrap();
+        check(&f, &Frames::new(Some("T")), &node(), true)
+            .await
+            .unwrap();
         assert!(f.calls("Input.dispatchMouseEvent").is_empty());
     }
 
@@ -322,7 +362,7 @@ mod tests {
         let f = Fake::new(|_, _, _| {
             Ok(json!({"result": {"value": {"kind": "radio", "checked": true, "disabled": false}}}))
         });
-        let e = check(&f, &Frames::new("T"), &node(), false)
+        let e = check(&f, &Frames::new(Some("T")), &node(), false)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("can't be unchecked"));
@@ -346,39 +386,109 @@ mod tests {
             }
             _ => Ok(json!({})),
         });
-        check(&f, &Frames::new("S"), &node(), true).await.unwrap();
+        check(&f, &Frames::new(Some("S")), &node(), true)
+            .await
+            .unwrap();
         assert_eq!(f.calls("Input.dispatchMouseEvent").len(), 3);
+    }
+
+    /// A fresh directory under the temp dir, removed by the caller.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bagent-upload-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn input_page() -> Fake {
+        Fake::new(|_, m, _| match m {
+            "Runtime.callFunctionOn" => Ok(json!({"result": {"objectId": "input1"}})),
+            "DOM.describeNode" => Ok(json!({"node": {"backendNodeId": 42}})),
+            _ => Ok(json!({})),
+        })
     }
 
     #[tokio::test]
     async fn upload_rejects_missing_files_before_touching_the_page() {
+        let dir = temp_dir("missing");
         let f = Fake::new(|_, _, _| Ok(json!({})));
-        let e = upload(&f, &node(), &["/no/such/file.pdf".into()])
+        let missing = dir.join("file.pdf").to_string_lossy().into_owned();
+        let e = upload(&f, &node(), &[missing], std::slice::from_ref(&dir))
             .await
-            .unwrap_err();
-        assert!(e.to_string().contains("/no/such/file.pdf"));
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("\"file.pdf\""), "{e}");
+        assert!(!e.contains(&*dir.to_string_lossy()), "no full path: {e}");
         assert!(f.log.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn upload_sets_files_on_the_found_input() {
-        let file = std::env::temp_dir().join("bagent-upload-unit.txt");
+        let dir = temp_dir("ok");
+        let file = dir.join("cv.txt");
         std::fs::write(&file, "x").unwrap();
-        let f = Fake::new(|_, m, _| match m {
-            "Runtime.callFunctionOn" => Ok(json!({"result": {"objectId": "input1"}})),
-            "DOM.describeNode" => Ok(json!({"node": {"backendNodeId": 42}})),
-            _ => Ok(json!({})),
-        });
-        upload(&f, &node(), &[file.to_string_lossy().into()])
-            .await
-            .unwrap();
+        let f = input_page();
+        upload(
+            &f,
+            &node(),
+            &[file.to_string_lossy().into()],
+            std::slice::from_ref(&dir),
+        )
+        .await
+        .unwrap();
         let set = f.calls("DOM.setFileInputFiles");
         assert_eq!(set[0].1["backendNodeId"], 42);
-        assert!(
-            set[0].1["files"][0]
-                .as_str()
-                .unwrap()
-                .ends_with("bagent-upload-unit.txt")
-        );
+        assert!(set[0].1["files"][0].as_str().unwrap().ends_with("cv.txt"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_is_disabled_without_allowed_dirs() {
+        let dir = temp_dir("none");
+        let file = dir.join("cv.txt");
+        std::fs::write(&file, "x").unwrap();
+        let f = input_page();
+        let e = upload(&f, &node(), &[file.to_string_lossy().into()], &[])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no upload directories"), "{e}");
+        assert!(f.log.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_files_outside_and_symlink_escapes() {
+        let root = temp_dir("escape");
+        let (allowed, secret_dir) = (root.join("uploads"), root.join("secret"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret = secret_dir.join("id_rsa");
+        std::fs::write(&secret, "k").unwrap();
+        let link = allowed.join("cv.pdf");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let dotdot = allowed.join("../secret/id_rsa");
+        let f = input_page();
+        for p in [&secret, &link, &dotdot] {
+            let e = upload(
+                &f,
+                &node(),
+                &[p.to_string_lossy().into()],
+                std::slice::from_ref(&allowed),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("outside the allowed upload directories"), "{e}");
+            assert!(!e.contains(&*root.to_string_lossy()), "no full path: {e}");
+        }
+        assert!(f.log.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fill_rejection_does_not_echo_the_value() {
+        assert!(!FILL_JS.contains("rejected the value ' + JSON.stringify(value)"));
+        assert!(FILL_JS.contains("rejected the value'"));
     }
 }

@@ -11,7 +11,7 @@ use bagent_core::{Action, Result, Target};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::act::top_frame;
+use crate::act::{Frames, frame_offset, top_frame};
 use crate::refs::RefMap;
 use crate::resolve::ResolvedNode;
 
@@ -28,10 +28,10 @@ pub struct Overlay {
 
 impl Overlay {
     /// Injects the overlay into the current document of `top` and every document it loads next.
-    pub async fn enable(cdp: &dyn CdpTransport, top: &str) -> Result<Self> {
+    pub async fn enable(cdp: &dyn CdpTransport, top: Option<&str>) -> Result<Self> {
         let r = cdp
             .send(
-                Some(top),
+                top,
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({"source": SCRIPT, "worldName": WORLD}),
             )
@@ -44,9 +44,9 @@ impl Overlay {
     }
 
     /// Removes the overlay from the current document and stops injecting it.
-    pub async fn disable(self, cdp: &dyn CdpTransport, top: &str) -> Result<()> {
+    pub async fn disable(self, cdp: &dyn CdpTransport, top: Option<&str>) -> Result<()> {
         cdp.send(
-            Some(top),
+            top,
             "Page.removeScriptToEvaluateOnNewDocument",
             json!({ "identifier": self.script }),
         )
@@ -56,16 +56,17 @@ impl Overlay {
     }
 
     /// Before an action: highlights `node` and glides the cursor to it (waiting for the glide),
-    /// or only shows the caption when there is no target or it is in an out-of-process frame.
+    /// or only shows the caption when there is no target or its box can't be found.
     pub async fn before(
         &self,
         cdp: &dyn CdpTransport,
-        top: &str,
+        frames: &Frames,
         node: Option<&ResolvedNode>,
         caption: &str,
     ) {
-        let rect = match node.filter(|n| n.session == top) {
-            Some(n) => rect(cdp, n).await,
+        let top = frames.top.as_deref();
+        let rect = match node {
+            Some(n) => rect(cdp, frames, n).await,
             None => None,
         };
         let op = match rect {
@@ -80,25 +81,25 @@ impl Overlay {
     }
 
     /// After a click: a ripple under the cursor.
-    pub async fn clicked(&self, cdp: &dyn CdpTransport, top: &str) {
+    pub async fn clicked(&self, cdp: &dyn CdpTransport, top: Option<&str>) {
         let _ = run(cdp, top, "__bagentOverlay.ripple()").await;
     }
 }
 
 /// Runs `op` in the overlay world of `top`'s current document, installing the overlay first
 /// when this document does not have it yet.
-async fn run(cdp: &dyn CdpTransport, top: &str, op: &str) -> Result<Value> {
+async fn run(cdp: &dyn CdpTransport, top: Option<&str>, op: &str) -> Result<Value> {
     let (frame, _) = top_frame(cdp, top).await?;
     let w = cdp
         .send(
-            Some(top),
+            top,
             "Page.createIsolatedWorld",
             json!({"frameId": frame, "worldName": WORLD}),
         )
         .await?;
     let r = cdp
         .send(
-            Some(top),
+            top,
             "Runtime.evaluate",
             json!({"expression": format!("{SCRIPT}\n{op}"), "contextId": w["executionContextId"],
                    "returnByValue": true}),
@@ -107,9 +108,11 @@ async fn run(cdp: &dyn CdpTransport, top: &str, op: &str) -> Result<Value> {
     Ok(r["result"]["value"].clone())
 }
 
-/// Viewport bounding box of `node`'s content quads after scrolling it into view, as overlay JSON.
-async fn rect(cdp: &dyn CdpTransport, node: &ResolvedNode) -> Option<Value> {
-    let s = Some(node.session.as_str());
+/// Top-level viewport bounding box of `node`'s content quads after scrolling it into view, as
+/// overlay JSON. Out-of-process frames report their own viewport, so their iframe offsets are
+/// added.
+async fn rect(cdp: &dyn CdpTransport, frames: &Frames, node: &ResolvedNode) -> Option<Value> {
+    let s = node.session.as_deref();
     let bid = json!({ "backendNodeId": node.backend_node_id });
     let _ = cdp.send(s, "DOM.scrollIntoViewIfNeeded", bid.clone()).await;
     let q = cdp.send(s, "DOM.getContentQuads", bid).await.ok()?;
@@ -124,6 +127,10 @@ async fn rect(cdp: &dyn CdpTransport, node: &ResolvedNode) -> Option<Value> {
     let max = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let (x, y) = (min(&xs), min(&ys));
     let (w, h) = (max(&xs) - x, max(&ys) - y);
+    let (ox, oy) = frame_offset(cdp, frames, node.session.as_deref())
+        .await
+        .ok()?;
+    let (x, y) = (x + ox as f64, y + oy as f64);
     (w > 0.0 && h > 0.0).then(|| json!({"x": x, "y": y, "w": w, "h": h}))
 }
 
@@ -220,6 +227,9 @@ mod tests {
             "DOM.resolveNode" => Ok(json!({"object": {"objectId": "btn"}})),
             "DOM.getContentQuads" => Ok(json!({"quads": [[10, 10, 30, 10, 30, 20, 10, 20]]})),
             "DOM.getNodeForLocation" => Ok(json!({"backendNodeId": 5})),
+            "DOM.getBoxModel" => {
+                Ok(json!({"model": {"content": [100, 200, 400, 200, 400, 500, 100, 500]}}))
+            }
             _ => Ok(json!({})),
         }))
     }
@@ -245,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn enable_injects_per_document_in_an_isolated_world() {
         let f = page();
-        let o = Overlay::enable(f.as_ref(), "T").await.unwrap();
+        let o = Overlay::enable(f.as_ref(), Some("T")).await.unwrap();
         let add = &f.calls("Page.addScriptToEvaluateOnNewDocument")[0].1;
         assert_eq!(add["worldName"], WORLD);
         assert!(
@@ -261,7 +271,7 @@ mod tests {
         );
         assert_eq!(overlay_log(&f).len(), 1);
 
-        o.disable(f.as_ref(), "T").await.unwrap();
+        o.disable(f.as_ref(), Some("T")).await.unwrap();
         let rm = &f.calls("Page.removeScriptToEvaluateOnNewDocument")[0].1;
         assert_eq!(rm["identifier"], "S7");
         assert!(overlay_log(&f).last().unwrap().contains(".remove()"));
@@ -270,7 +280,7 @@ mod tests {
     #[tokio::test]
     async fn click_highlights_and_moves_the_cursor_before_input() {
         let f = page();
-        let b = CdpBrowser::attach(f.clone(), "T").await.unwrap();
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
         b.set_overlay(true).await.unwrap();
         b.act(&Action::Click {
             target: Locator::role("button", "Go").into(),
@@ -293,7 +303,7 @@ mod tests {
     #[tokio::test]
     async fn actions_without_target_only_set_the_caption() {
         let f = page();
-        let b = CdpBrowser::attach(f.clone(), "T").await.unwrap();
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
         b.set_overlay(true).await.unwrap();
         b.act(&Action::Press { key: "Tab".into() }).await.unwrap();
         assert!(
@@ -307,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn off_by_default_and_removed_when_turned_off() {
         let f = page();
-        let b = CdpBrowser::attach(f.clone(), "T").await.unwrap();
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
         b.act(&Action::Press { key: "Tab".into() }).await.unwrap();
         assert!(f.calls("Page.createIsolatedWorld").is_empty());
         b.set_overlay(true).await.unwrap();
@@ -325,15 +335,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oopif_targets_get_the_caption_only() {
+    async fn oopif_targets_get_a_box_offset_by_their_iframe() {
         let f = page();
-        let o = Overlay::enable(f.as_ref(), "T").await.unwrap();
+        let o = Overlay::enable(f.as_ref(), Some("T")).await.unwrap();
         let n = ResolvedNode {
-            session: "S1".into(),
+            session: Some("S1".into()),
             backend_node_id: 5,
             object_id: "x".into(),
         };
-        o.before(f.as_ref(), "T", Some(&n), "Clicking Go").await;
+        let mut frames = Frames::new(Some("T"));
+        frames.oopifs.insert(
+            "S1".into(),
+            crate::act::Oopif {
+                parent: Some("T".into()),
+                frame_id: "F1".into(),
+            },
+        );
+        o.before(f.as_ref(), &frames, Some(&n), "Clicking Go").await;
+        let last = overlay_log(&f).last().unwrap().clone();
+        // Quad (10..30, 10..20) inside an iframe whose content box starts at (100, 200).
+        assert!(
+            last.contains(r#".point({"h":10.0,"w":20.0,"x":110.0,"y":210.0}"#),
+            "{last}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_oopif_targets_get_the_caption_only() {
+        let f = page();
+        let o = Overlay::enable(f.as_ref(), Some("T")).await.unwrap();
+        let n = ResolvedNode {
+            session: Some("GONE".into()),
+            backend_node_id: 5,
+            object_id: "x".into(),
+        };
+        o.before(f.as_ref(), &Frames::new(Some("T")), Some(&n), "Clicking Go")
+            .await;
         assert!(overlay_log(&f).last().unwrap().contains(".say("));
     }
 

@@ -211,18 +211,18 @@ fn key_event(kind: &str, k: &Key, modifiers: u8, commands: &[&str]) -> Value {
 }
 
 /// Presses a key combo in the focused element of the page.
-pub async fn press(cdp: &dyn CdpTransport, top: &str, combo: &str) -> Result<()> {
+pub async fn press(cdp: &dyn CdpTransport, top: Option<&str>, combo: &str) -> Result<()> {
     let combo: KeyCombo = combo.parse()?;
     for e in combo.events() {
-        cdp.send(Some(top), "Input.dispatchKeyEvent", e).await?;
+        cdp.send(top, "Input.dispatchKeyEvent", e).await?;
     }
     Ok(())
 }
 
 /// Types `text` at the caret like a keyboard: ASCII as key events, other characters through
 /// `Input.insertText`, newlines as Enter. Long text is inserted line by line.
-pub async fn type_text(cdp: &dyn CdpTransport, top: &str, text: &str) -> Result<()> {
-    let s = Some(top);
+pub async fn type_text(cdp: &dyn CdpTransport, top: Option<&str>, text: &str) -> Result<()> {
+    let s = top;
     if text.chars().count() > KEY_EVENT_MAX_CHARS {
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
@@ -346,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn type_text_sends_keys_enter_and_insert_text() {
         let f = Fake::new(|_, _, _| Ok(json!({})));
-        type_text(&f, "T", "a\né").await.unwrap();
+        type_text(&f, Some("T"), "a\né").await.unwrap();
         let log = f.log.lock().unwrap();
         let seq: Vec<String> = log
             .iter()
@@ -371,7 +371,7 @@ mod tests {
     async fn long_text_is_inserted_per_line() {
         let f = Fake::new(|_, _, _| Ok(json!({})));
         let line = "x".repeat(200);
-        type_text(&f, "T", &format!("{line}\n{line}"))
+        type_text(&f, Some("T"), &format!("{line}\n{line}"))
             .await
             .unwrap();
         assert_eq!(f.calls("Input.insertText").len(), 2);

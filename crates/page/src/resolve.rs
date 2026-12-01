@@ -20,7 +20,7 @@ const OBJECT_GROUP: &str = "bagent";
 /// A resolved ref: the node's backend id and a remote object in `session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedNode {
-    pub session: String,
+    pub session: Option<String>,
     pub backend_node_id: i64,
     pub object_id: String,
 }
@@ -34,7 +34,7 @@ fn stale(r: Ref) -> Error {
 
 pub async fn resolve_ref(
     cdp: &dyn CdpTransport,
-    page_session: &str,
+    page_session: Option<&str>,
     frame_sessions: &HashMap<String, String>,
     refs: &RefMap,
     r: Ref,
@@ -47,13 +47,13 @@ pub async fn resolve_ref(
         Some((s, _)) => s.clone(),
         None => ax_session(frame, page_session, frame_sessions)
             .1
-            .to_string(),
+            .map(str::to_string),
     };
 
     if let Some((_, loader)) = &entry.document {
         // A frame tree that can't be read leaves the check to the node lookup below.
         if let Ok(tree) = cdp
-            .send(Some(&session), "Page.getFrameTree", json!({}))
+            .send(session.as_deref(), "Page.getFrameTree", json!({}))
             .await
             && frame_loader(&tree["frameTree"], frame) != Some(loader.as_str())
         {
@@ -62,7 +62,7 @@ pub async fn resolve_ref(
     }
 
     if let Some(bid) = entry.backend_node_id
-        && let Some(object_id) = live_object(cdp, &session, bid).await
+        && let Some(object_id) = live_object(cdp, session.as_deref(), bid).await
     {
         return Ok(ResolvedNode {
             session,
@@ -72,8 +72,8 @@ pub async fn resolve_ref(
     }
 
     // The node is gone but the document is the same (re-render): find it again by role+name.
-    let bid = find_by_role_name(cdp, &session, frame, frame_sessions, entry, r).await?;
-    let object_id = live_object(cdp, &session, bid)
+    let bid = find_by_role_name(cdp, session.as_deref(), frame, frame_sessions, entry, r).await?;
+    let object_id = live_object(cdp, session.as_deref(), bid)
         .await
         .ok_or_else(|| stale(r))?;
     Ok(ResolvedNode {
@@ -84,10 +84,10 @@ pub async fn resolve_ref(
 }
 
 /// Object id of a node that is still connected to its document.
-async fn live_object(cdp: &dyn CdpTransport, session: &str, bid: i64) -> Option<String> {
+async fn live_object(cdp: &dyn CdpTransport, session: Option<&str>, bid: i64) -> Option<String> {
     let r = cdp
         .send(
-            Some(session),
+            session,
             "DOM.resolveNode",
             json!({"backendNodeId": bid, "objectGroup": OBJECT_GROUP}),
         )
@@ -96,7 +96,7 @@ async fn live_object(cdp: &dyn CdpTransport, session: &str, bid: i64) -> Option<
     let id = r["object"]["objectId"].as_str()?.to_string();
     let c = cdp
         .send(
-            Some(session),
+            session,
             "Runtime.callFunctionOn",
             json!({"objectId": id, "functionDeclaration": "function() { return this.isConnected; }",
                    "returnByValue": true}),
@@ -104,11 +104,7 @@ async fn live_object(cdp: &dyn CdpTransport, session: &str, bid: i64) -> Option<
         .await;
     if matches!(&c, Ok(v) if v["result"]["value"] == Value::Bool(false)) {
         let _ = cdp
-            .send(
-                Some(session),
-                "Runtime.releaseObject",
-                json!({"objectId": id}),
-            )
+            .send(session, "Runtime.releaseObject", json!({"objectId": id}))
             .await;
         return None;
     }
@@ -117,7 +113,7 @@ async fn live_object(cdp: &dyn CdpTransport, session: &str, bid: i64) -> Option<
 
 async fn find_by_role_name(
     cdp: &dyn CdpTransport,
-    session: &str,
+    session: Option<&str>,
     frame: Option<&str>,
     frame_sessions: &HashMap<String, String>,
     entry: &RefEntry,
@@ -131,13 +127,13 @@ async fn find_by_role_name(
     }
     // Same-process frames are read through their host session with a frameId.
     let params = match frame {
-        Some(f) if frame_sessions.get(f).map(String::as_str) != Some(session) => {
+        Some(f) if frame_sessions.get(f).map(String::as_str) != session => {
             json!({ "frameId": f })
         }
         _ => json!({}),
     };
     let nodes = parse_full_tree(
-        cdp.send(Some(session), "Accessibility.getFullAXTree", params)
+        cdp.send(session, "Accessibility.getFullAXTree", params)
             .await?,
     )?;
     select_unique(&nodes, &entry.role, &entry.name, r)
@@ -222,8 +218,8 @@ mod tests {
 
     fn map_with(role: &str, name: &str, bid: i64, nth: Option<usize>) -> (RefMap, Ref) {
         let mut m = RefMap::new();
-        let known = m.observe_document("S", None, "S", Some("L1"));
-        let r = m.allocate("S", None, Some(bid), known);
+        let known = m.observe_document(Some("S"), None, Some("S"), Some("L1"));
+        let r = m.allocate(Some("S"), None, Some(bid), known);
         let e = RefEntry {
             backend_node_id: Some(bid),
             role: role.into(),
@@ -232,7 +228,7 @@ mod tests {
             frame_id: None,
             document: None,
         };
-        m.insert(r, e, "S", None);
+        m.insert(r, e, Some("S"), None);
         (m, r)
     }
 
@@ -244,7 +240,7 @@ mod tests {
     }
 
     async fn go(page: FakePage, m: &RefMap, r: Ref) -> Result<ResolvedNode> {
-        resolve_ref(&page, "S", &HashMap::new(), m, r).await
+        resolve_ref(&page, Some("S"), &HashMap::new(), m, r).await
     }
 
     #[tokio::test]

@@ -2,7 +2,8 @@
 //! `act`, and out-of-process iframes registered from `Target` auto-attach events.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,13 +37,17 @@ struct State {
     synced: HashSet<String>,
     contexts: ContextCache,
     overlay: Option<Overlay>,
+    /// Directories uploads may read from; empty rejects every upload.
+    upload_dirs: Vec<PathBuf>,
 }
 
 /// A `Browser` for one page target. Holds the page behind a lock so actions and snapshots run
 /// one at a time, as a user would.
 pub struct CdpBrowser {
     cdp: Arc<dyn CdpTransport>,
-    top: String,
+    /// `None` when the page is the root of the transport (a `chrome.debugger` tab via the
+    /// extension relay), which takes commands and emits events without a session id.
+    top: Option<String>,
     oopifs: Arc<Mutex<Frames>>,
     state: tokio::sync::Mutex<State>,
     watcher: JoinHandle<()>,
@@ -58,7 +63,26 @@ fn auto_attach_params() -> serde_json::Value {
     json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true})
 }
 
-/// Registers iframe targets attached under a known session and drops detached ones.
+fn lock(frames: &Mutex<Frames>) -> MutexGuard<'_, Frames> {
+    frames.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Turns on auto-attach for nested OOPIFs and the domains actions need in a new iframe session.
+async fn enable_oopif(cdp: &dyn CdpTransport, session: &str) {
+    let s = Some(session);
+    // Nested OOPIFs attach under this session; enabling may fail if it detaches.
+    let _ = cdp.send(s, AUTO_ATTACH, auto_attach_params()).await;
+    for m in [
+        "Page.enable",
+        "DOM.enable",
+        "Runtime.runIfWaitingForDebugger",
+    ] {
+        let _ = cdp.send(s, m, json!({})).await;
+    }
+}
+
+/// Registers iframe targets attached under a known session and drops detached ones. Missed
+/// events (a lagged receiver) trigger a resync from `Target.getTargets`.
 async fn watch(
     cdp: Arc<dyn CdpTransport>,
     mut events: broadcast::Receiver<Event>,
@@ -67,7 +91,13 @@ async fn watch(
     loop {
         let e = match events.recv().await {
             Ok(e) => e,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let Some(frames) = frames.upgrade() else {
+                    return;
+                };
+                resync(cdp.as_ref(), &frames).await;
+                continue;
+            }
             Err(broadcast::error::RecvError::Closed) => return,
         };
         let Some(frames) = frames.upgrade() else {
@@ -75,16 +105,19 @@ async fn watch(
         };
         match e.method.as_str() {
             "Target.attachedToTarget" if e.params["targetInfo"]["type"] == "iframe" => {
-                let (Some(parent), Some(session), Some(frame_id)) = (
-                    e.session_id.clone(),
+                let parent = e.session_id.clone();
+                let (Some(session), Some(frame_id)) = (
                     e.params["sessionId"].as_str(),
                     e.params["targetInfo"]["targetId"].as_str(),
                 ) else {
                     continue;
                 };
                 {
-                    let mut f = frames.lock().unwrap();
-                    if parent != f.top && !f.oopifs.contains_key(&parent) {
+                    let mut f = lock(&frames);
+                    let known = parent == f.top
+                        || parent.as_deref().is_some_and(|p| f.oopifs.contains_key(p));
+                    // A resync may have registered it already, with its real parent.
+                    if !known || f.oopifs.contains_key(session) {
                         continue;
                     }
                     f.oopifs.insert(
@@ -95,20 +128,11 @@ async fn watch(
                         },
                     );
                 }
-                let s = Some(session);
-                // Nested OOPIFs attach under this session; enabling may fail if it detaches.
-                let _ = cdp.send(s, AUTO_ATTACH, auto_attach_params()).await;
-                for m in [
-                    "Page.enable",
-                    "DOM.enable",
-                    "Runtime.runIfWaitingForDebugger",
-                ] {
-                    let _ = cdp.send(s, m, json!({})).await;
-                }
+                enable_oopif(cdp.as_ref(), session).await;
             }
             "Target.detachedFromTarget" => {
                 if let Some(s) = e.params["sessionId"].as_str() {
-                    frames.lock().unwrap().oopifs.remove(s);
+                    lock(&frames).oopifs.remove(s);
                 }
             }
             _ => {}
@@ -116,15 +140,80 @@ async fn watch(
     }
 }
 
+/// Rebuilds the OOPIF sessions after missed `Target` events: drops sessions whose iframe target
+/// is gone and attaches iframe targets owned by one of the page's sessions but not registered.
+async fn resync(cdp: &dyn CdpTransport, frames: &Mutex<Frames>) {
+    let snapshot = lock(frames).clone();
+    let Ok(r) = cdp
+        .send(snapshot.top.as_deref(), "Target.getTargets", json!({}))
+        .await
+    else {
+        return;
+    };
+    let live: HashSet<&str> = r["targetInfos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["type"] == "iframe")
+        .filter_map(|t| t["targetId"].as_str())
+        .collect();
+    lock(frames)
+        .oopifs
+        .retain(|_, o| live.contains(o.frame_id.as_str()));
+    for frame_id in live {
+        let f = lock(frames).clone();
+        if f.session_of(frame_id).is_some() {
+            continue;
+        }
+        // The parent is the session that owns the <iframe>; other tabs' frames have none here.
+        let mut parent = None;
+        let mut hosts = vec![f.top.as_deref()];
+        hosts.extend(f.oopifs.keys().map(|s| Some(s.as_str())));
+        for h in hosts {
+            if cdp
+                .send(h, "DOM.getFrameOwner", json!({ "frameId": frame_id }))
+                .await
+                .is_ok()
+            {
+                parent = Some(h);
+                break;
+            }
+        }
+        let Some(parent) = parent else { continue };
+        let Ok(a) = cdp
+            .send(
+                parent,
+                "Target.attachToTarget",
+                json!({"targetId": frame_id, "flatten": true}),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(session) = a["sessionId"].as_str() else {
+            continue;
+        };
+        lock(frames).oopifs.insert(
+            session.to_string(),
+            Oopif {
+                parent: parent.map(str::to_string),
+                frame_id: frame_id.to_string(),
+            },
+        );
+        enable_oopif(cdp, session).await;
+    }
+}
+
 impl CdpBrowser {
-    /// Attaches to the page target whose flat session is `session`: enables the domains actions
-    /// need and auto-attaches out-of-process iframes. Must run inside a tokio runtime.
-    pub async fn attach(cdp: Arc<dyn CdpTransport>, session: impl Into<String>) -> Result<Self> {
-        let top = session.into();
-        let oopifs = Arc::new(Mutex::new(Frames::new(top.clone())));
+    /// Attaches to the page target whose flat session is `session` (`None` when the transport's
+    /// root is the page): enables the domains actions need and auto-attaches out-of-process
+    /// iframes. Must run inside a tokio runtime.
+    pub async fn attach(cdp: Arc<dyn CdpTransport>, session: Option<&str>) -> Result<Self> {
+        let top = session.map(str::to_string);
+        let oopifs = Arc::new(Mutex::new(Frames::new(session)));
         // Subscribe before auto-attach so existing iframes' attach events are seen.
         let watcher = tokio::spawn(watch(cdp.clone(), cdp.events(), Arc::downgrade(&oopifs)));
-        let s = Some(top.as_str());
+        let s = session;
         for m in ["Page.enable", "DOM.enable", "Runtime.enable"] {
             cdp.send(s, m, json!({})).await?;
         }
@@ -135,6 +224,7 @@ impl CdpBrowser {
                 synced: HashSet::new(),
                 contexts: ContextCache::new(),
                 overlay: None,
+                upload_dirs: Vec::new(),
             }),
             cdp,
             top,
@@ -143,16 +233,24 @@ impl CdpBrowser {
         })
     }
 
-    pub fn session(&self) -> &str {
-        &self.top
+    pub fn session(&self) -> Option<&str> {
+        self.top.as_deref()
+    }
+
+    /// Sets the directories `Upload` may read files from. Files are checked after resolving
+    /// symlinks, so a link inside an allowed directory can't point outside it.
+    pub async fn set_upload_dirs(&self, dirs: Vec<PathBuf>) {
+        self.state.lock().await.upload_dirs = dirs;
     }
 
     /// Shows or hides the activity overlay on this page and every document it loads next.
     pub async fn set_overlay(&self, on: bool) -> Result<()> {
         let mut st = self.state.lock().await;
         match (on, st.overlay.take()) {
-            (true, None) => st.overlay = Some(Overlay::enable(self.cdp.as_ref(), &self.top).await?),
-            (false, Some(o)) => o.disable(self.cdp.as_ref(), &self.top).await?,
+            (true, None) => {
+                st.overlay = Some(Overlay::enable(self.cdp.as_ref(), self.top.as_deref()).await?)
+            }
+            (false, Some(o)) => o.disable(self.cdp.as_ref(), self.top.as_deref()).await?,
             (_, o) => st.overlay = o,
         }
         Ok(())
@@ -160,7 +258,7 @@ impl CdpBrowser {
 
     /// Current frames; also registers new and drops detached OOPIF sessions on the page.
     fn frames(&self, st: &mut State) -> Frames {
-        let frames = self.oopifs.lock().unwrap().clone();
+        let frames = lock(&self.oopifs).clone();
         let now: HashSet<String> = frames.oopifs.values().map(|o| o.frame_id.clone()).collect();
         for gone in st.synced.difference(&now) {
             st.page.set_frame_session(gone, None);
@@ -185,7 +283,7 @@ impl CdpBrowser {
         let r = self
             .cdp
             .send(
-                Some(&self.top),
+                self.top.as_deref(),
                 "Runtime.evaluate",
                 json!({"expression": "location.href", "returnByValue": true}),
             )
@@ -202,28 +300,32 @@ impl CdpBrowser {
             Some(t) => Some(self.resolve(st, frames, t).await?),
             None => None,
         };
-        let node = || target.as_ref().expect("action has a target");
+        let node = || {
+            target
+                .as_ref()
+                .ok_or_else(|| Error::Other("this action needs a target".into()))
+        };
         if let Some(o) = &st.overlay {
             let name = overlay::target_name(st.page.refs(), action.target());
             let caption = overlay::caption(action, name.as_deref());
-            o.before(cdp, &self.top, target.as_ref(), &caption).await;
+            o.before(cdp, frames, target.as_ref(), &caption).await;
         }
         let r = match action {
-            Action::Navigate { url } => act::navigate(cdp, &self.top, url).await,
-            Action::Click { .. } => act::click(cdp, frames, node()).await,
-            Action::Fill { value, .. } => act::fill(cdp, frames, node(), value).await,
-            Action::Type { text, .. } => act::type_into(cdp, frames, node(), text).await,
-            Action::Select { values, .. } => act::select(cdp, node(), values).await,
-            Action::Check { checked, .. } => act::check(cdp, frames, node(), *checked).await,
-            Action::Upload { paths, .. } => act::upload(cdp, node(), paths).await,
-            Action::Press { key } => act::press(cdp, &self.top, key).await,
+            Action::Navigate { url } => act::navigate(cdp, self.top.as_deref(), url).await,
+            Action::Click { .. } => act::click(cdp, frames, node()?).await,
+            Action::Fill { value, .. } => act::fill(cdp, frames, node()?, value).await,
+            Action::Type { text, .. } => act::type_into(cdp, frames, node()?, text).await,
+            Action::Select { values, .. } => act::select(cdp, node()?, values).await,
+            Action::Check { checked, .. } => act::check(cdp, frames, node()?, *checked).await,
+            Action::Upload { paths, .. } => act::upload(cdp, node()?, paths, &st.upload_dirs).await,
+            Action::Press { key } => act::press(cdp, self.top.as_deref(), key).await,
             Action::Scroll { dx, dy, .. } => {
                 act::scroll(cdp, frames, target.as_ref(), *dx, *dy).await
             }
             Action::Wait { cond } => self.wait(st, frames, cond).await,
         };
         if let (Some(o), Action::Click { .. }, Ok(())) = (&st.overlay, action, &r) {
-            o.clicked(cdp, &self.top).await;
+            o.clicked(cdp, self.top.as_deref()).await;
         }
         r
     }
@@ -234,8 +336,12 @@ impl CdpBrowser {
                 sleep(Duration::from_millis(*ms)).await;
                 Ok(())
             }
-            WaitCond::Load => act::wait_load(self.cdp.as_ref(), &self.top, act::NAV_TIMEOUT).await,
-            WaitCond::Idle => act::wait_idle(self.cdp.as_ref(), &self.top, WAIT_TIMEOUT).await,
+            WaitCond::Load => {
+                act::wait_load(self.cdp.as_ref(), self.top.as_deref(), act::NAV_TIMEOUT).await
+            }
+            WaitCond::Idle => {
+                act::wait_idle(self.cdp.as_ref(), self.top.as_deref(), WAIT_TIMEOUT).await
+            }
             WaitCond::Until(p) => {
                 let deadline = Instant::now() + WAIT_TIMEOUT;
                 loop {
@@ -326,7 +432,7 @@ impl CdpBrowser {
         let r = self
             .cdp
             .send(
-                Some(&n.session),
+                n.session.as_deref(),
                 "Runtime.callFunctionOn",
                 json!({"objectId": n.object_id, "functionDeclaration": func, "returnByValue": true}),
             )
@@ -342,8 +448,8 @@ impl CdpBrowser {
     }
 
     async fn release(&self, frames: &Frames) {
-        let mut sessions = vec![frames.top.as_str()];
-        sessions.extend(frames.oopifs.keys().map(|s| s.as_str()));
+        let mut sessions = vec![frames.top.as_deref()];
+        sessions.extend(frames.oopifs.keys().map(|s| Some(s.as_str())));
         act::release(self.cdp.as_ref(), &sessions).await;
     }
 }
@@ -360,15 +466,15 @@ impl Browser for CdpBrowser {
         let mut st = self.state.lock().await;
         let frames = self.frames(&mut st);
         let cdp = self.cdp.as_ref();
-        let (frame_id, before) = act::top_frame(cdp, &self.top).await?;
+        let (frame_id, before) = act::top_frame(cdp, self.top.as_deref()).await?;
         let mut events = cdp.events();
         let r = self.run(&mut st, &frames, action).await;
         if r.is_ok() && !matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
-            act::settle(&mut events, &self.top, &frame_id).await?;
+            act::settle(cdp, &mut events, self.top.as_deref(), &frame_id).await?;
         }
         self.release(&frames).await;
         r?;
-        let (_, after) = act::top_frame(cdp, &self.top).await?;
+        let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
         Ok(ActOutcome {
             url: self.url_now().await?,
             navigated: after != before,
@@ -424,7 +530,7 @@ mod tests {
     #[tokio::test]
     async fn attach_enables_auto_attach_on_the_page_session() {
         let f = fake_page();
-        let _b = CdpBrowser::attach(f.clone(), "T").await.unwrap();
+        let _b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
         let a = f.calls(AUTO_ATTACH);
         assert_eq!(a[0].0.as_deref(), Some("T"));
         assert_eq!(a[0].1["flatten"], true);
@@ -433,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn oopif_attach_and_detach_are_tracked() {
         let f = fake_page();
-        let b = CdpBrowser::attach(f.clone(), "T").await.unwrap();
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
         let attach = |parent: &str, s: &str, t: &str, kind: &str| Event {
             session_id: Some(parent.into()),
             method: "Target.attachedToTarget".into(),
@@ -455,11 +561,11 @@ mod tests {
         assert_eq!(
             fr.oopifs["S1"],
             Oopif {
-                parent: "T".into(),
+                parent: Some("T".into()),
                 frame_id: "F1".into()
             }
         );
-        assert_eq!(fr.oopifs["S2"].parent, "S1");
+        assert_eq!(fr.oopifs["S2"].parent.as_deref(), Some("S1"));
         assert_eq!(fr.oopifs.len(), 2);
         assert!(
             f.calls(AUTO_ATTACH)
@@ -486,7 +592,7 @@ mod tests {
     #[tokio::test]
     async fn act_reports_url_and_no_navigation() {
         let f = fake_page();
-        let b = CdpBrowser::attach(f.clone(), "T").await.unwrap();
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
         let out = b.act(&Action::Press { key: "Tab".into() }).await.unwrap();
         assert_eq!(
             out,
@@ -501,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_ref_fails_before_any_input() {
         let f = fake_page();
-        let b = CdpBrowser::attach(f.clone(), "T").await.unwrap();
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
         let e = b
             .act(&Action::Click {
                 target: Ref(3).into(),
@@ -515,7 +621,7 @@ mod tests {
     #[tokio::test]
     async fn url_postconditions_compose() {
         let f = fake_page();
-        let b = CdpBrowser::attach(f, "T").await.unwrap();
+        let b = CdpBrowser::attach(f, Some("T")).await.unwrap();
         let yes = Postcondition::UrlMatches("*/x".into());
         let no = Postcondition::UrlMatches("*/y".into());
         assert!(b.check(&yes).await.unwrap());
@@ -526,5 +632,147 @@ mod tests {
                 .unwrap()
         );
         assert!(!b.check(&Postcondition::All(vec![yes, no])).await.unwrap());
+    }
+
+    /// The extension relay: the tab root takes commands without a session id and rejects any
+    /// other; one button (backend id 5) at quad (10..30, 10..20).
+    fn relay_page() -> Arc<Fake> {
+        Arc::new(Fake::new(|s, m, p| {
+            if s.is_some() {
+                return Err(Error::Transport(format!("no such session for {m}")));
+            }
+            match m {
+                "Page.getFrameTree" => Ok(
+                    json!({"frameTree": {"frame": {"id": "TOP", "url": "https://a.test/", "loaderId": "L"}}}),
+                ),
+                "Runtime.evaluate" if p["expression"] == "location.href" => {
+                    Ok(json!({"result": {"value": "https://a.test/"}}))
+                }
+                "Runtime.evaluate" if p["returnByValue"] == true => {
+                    Ok(json!({"result": {"value": {"url": "https://a.test/", "title": "A"}}}))
+                }
+                "Accessibility.getFullAXTree" => Ok(json!({"nodes": [
+                    {"nodeId": "1", "role": {"value": "RootWebArea"}, "name": {"value": "A"},
+                     "backendDOMNodeId": 1, "childIds": ["2"]},
+                    {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "Go"},
+                     "backendDOMNodeId": 5, "childIds": []}
+                ]})),
+                "DOM.resolveNode" => Ok(json!({"object": {"objectId": "btn"}})),
+                "Runtime.callFunctionOn" => Ok(json!({"result": {"value": true}})),
+                "DOM.getContentQuads" => Ok(json!({"quads": [[10, 10, 30, 10, 30, 20, 10, 20]]})),
+                "DOM.getNodeForLocation" => Ok(json!({"backendNodeId": 5})),
+                _ => Ok(json!({})),
+            }
+        }))
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_click_work_on_a_sessionless_root() {
+        let f = relay_page();
+        let b = CdpBrowser::attach(f.clone(), None).await.unwrap();
+        let snap = b.snapshot(&SnapshotOpts::default()).await.unwrap();
+        assert!(
+            snap.text.contains(r#"button "Go" [ref=e1]"#),
+            "{}",
+            snap.text
+        );
+        b.act(&Action::Click {
+            target: Ref(1).into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.calls("Input.dispatchMouseEvent").len(), 3);
+        assert!(f.log.lock().unwrap().iter().all(|(s, _, _)| s.is_none()));
+    }
+
+    #[tokio::test]
+    async fn oopifs_attached_under_a_sessionless_root_are_tracked() {
+        let f = relay_page();
+        let b = CdpBrowser::attach(f.clone(), None).await.unwrap();
+        f.events
+            .send(Event {
+                session_id: None,
+                method: "Target.attachedToTarget".into(),
+                params: json!({"sessionId": "S1", "targetInfo": {"targetId": "F1", "type": "iframe"}}),
+            })
+            .unwrap();
+        for _ in 0..100 {
+            if !lock(&b.oopifs).oopifs.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(lock(&b.oopifs).oopifs["S1"].parent, None);
+    }
+
+    #[tokio::test]
+    async fn lagged_watcher_resyncs_oopifs_from_targets() {
+        let f = Arc::new(Fake::new(|s, m, p| match (s, m) {
+            (_, "Target.getTargets") => Ok(json!({"targetInfos": [
+                {"targetId": "TOP", "type": "page"},
+                {"targetId": "F1", "type": "iframe"},
+                {"targetId": "OTHER_TAB_FRAME", "type": "iframe"}
+            ]})),
+            (Some("T"), "DOM.getFrameOwner") if p["frameId"] == "F1" => {
+                Ok(json!({"backendNodeId": 9}))
+            }
+            (_, "DOM.getFrameOwner") => Err(Error::NotFound("frame not found".into())),
+            (Some("T"), "Target.attachToTarget") => Ok(json!({"sessionId": "S1"})),
+            _ => Ok(json!({})),
+        }));
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
+        // A stale session whose target is gone, and an attach event lost in a burst.
+        lock(&b.oopifs).oopifs.insert(
+            "OLD".into(),
+            Oopif {
+                parent: Some("T".into()),
+                frame_id: "F0".into(),
+            },
+        );
+        f.events
+            .send(Event {
+                session_id: Some("T".into()),
+                method: "Target.attachedToTarget".into(),
+                params: json!({"sessionId": "S1", "targetInfo": {"targetId": "F1", "type": "iframe"}}),
+            })
+            .unwrap();
+        for _ in 0..100 {
+            f.events
+                .send(Event {
+                    session_id: Some("T".into()),
+                    method: "Network.dataReceived".into(),
+                    params: json!({}),
+                })
+                .unwrap();
+        }
+        for _ in 0..200 {
+            if lock(&b.oopifs).oopifs.contains_key("S1") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let fr = lock(&b.oopifs).clone();
+        assert_eq!(
+            fr.oopifs.get("S1"),
+            Some(&Oopif {
+                parent: Some("T".into()),
+                frame_id: "F1".into()
+            })
+        );
+        assert_eq!(fr.oopifs.len(), 1, "{fr:?}");
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_frame_lock_does_not_panic() {
+        let f = fake_page();
+        let b = Arc::new(CdpBrowser::attach(f, Some("T")).await.unwrap());
+        let b2 = b.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = b2.oopifs.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(b.oopifs.is_poisoned());
+        b.act(&Action::Press { key: "Tab".into() }).await.unwrap();
     }
 }

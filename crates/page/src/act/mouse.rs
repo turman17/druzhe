@@ -57,29 +57,29 @@ fn largest_quad_center(quads: &Value) -> Option<(i64, i64)> {
 
 /// Offset of `session`'s viewport inside the top-level viewport: the content-box corner of each
 /// out-of-process `<iframe>` up the chain. Same-process frames report top-level quads already.
-async fn frame_offset(
+pub(crate) async fn frame_offset(
     cdp: &dyn CdpTransport,
     frames: &Frames,
-    session: &str,
+    session: Option<&str>,
 ) -> Result<(i64, i64)> {
     let (mut ox, mut oy) = (0.0, 0.0);
     let mut s = session;
-    while s != frames.top {
-        let o = frames.oopifs.get(s).ok_or_else(|| {
+    while s != frames.top.as_deref() {
+        let o = s.and_then(|s| frames.oopifs.get(s)).ok_or_else(|| {
             Error::NotFound(
                 "element is in a frame that is no longer attached; take a new snapshot".into(),
             )
         })?;
         let owner = cdp
             .send(
-                Some(&o.parent),
+                o.parent.as_deref(),
                 "DOM.getFrameOwner",
                 json!({ "frameId": o.frame_id }),
             )
             .await?;
         let model = cdp
             .send(
-                Some(&o.parent),
+                o.parent.as_deref(),
                 "DOM.getBoxModel",
                 json!({ "backendNodeId": owner["backendNodeId"] }),
             )
@@ -87,7 +87,7 @@ async fn frame_offset(
         let c = &model["model"]["content"];
         ox += c[0].as_f64().unwrap_or(0.0);
         oy += c[1].as_f64().unwrap_or(0.0);
-        s = &o.parent;
+        s = o.parent.as_deref();
     }
     Ok((ox.round() as i64, oy.round() as i64))
 }
@@ -99,7 +99,7 @@ pub async fn clickable_point(
     frames: &Frames,
     node: &ResolvedNode,
 ) -> Result<(i64, i64)> {
-    let s = Some(node.session.as_str());
+    let s = node.session.as_deref();
     let bid = node.backend_node_id;
     // Unrendered nodes fail here; getContentQuads below reports that more clearly.
     let _ = cdp
@@ -161,14 +161,14 @@ pub async fn clickable_point(
             )));
         }
     }
-    let (ox, oy) = frame_offset(cdp, frames, &node.session).await?;
+    let (ox, oy) = frame_offset(cdp, frames, node.session.as_deref()).await?;
     Ok((x + ox, y + oy))
 }
 
 /// Left-clicks the element at its center like a mouse: move, press, release.
 pub async fn click(cdp: &dyn CdpTransport, frames: &Frames, node: &ResolvedNode) -> Result<()> {
     let (x, y) = clickable_point(cdp, frames, node).await?;
-    let s = Some(frames.top.as_str());
+    let s = frames.top.as_deref();
     cdp.send(
         s,
         "Input.dispatchMouseEvent",
@@ -216,13 +216,13 @@ pub async fn scroll(
         }
         None => {
             let m = cdp
-                .send(Some(&frames.top), "Page.getLayoutMetrics", json!({}))
+                .send(frames.top.as_deref(), "Page.getLayoutMetrics", json!({}))
                 .await?;
             let vp = &m["cssLayoutViewport"];
             let x = vp["clientWidth"].as_f64().unwrap_or(0.0) / 2.0;
             let y = vp["clientHeight"].as_f64().unwrap_or(0.0) / 2.0;
             cdp.send(
-                Some(&frames.top),
+                frames.top.as_deref(),
                 "Input.dispatchMouseEvent",
                 json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}),
             )
@@ -240,7 +240,7 @@ mod tests {
 
     fn node(session: &str, bid: i64) -> ResolvedNode {
         ResolvedNode {
-            session: session.into(),
+            session: Some(session.into()),
             backend_node_id: bid,
             object_id: format!("obj{bid}"),
         }
@@ -271,7 +271,9 @@ mod tests {
     #[tokio::test]
     async fn clicks_center_when_hit_is_the_element() {
         let f = page(5, Value::Null);
-        click(&f, &Frames::new("T"), &node("T", 5)).await.unwrap();
+        click(&f, &Frames::new(Some("T")), &node("T", 5))
+            .await
+            .unwrap();
         let ev = f.calls("Input.dispatchMouseEvent");
         let kinds: Vec<_> = ev
             .iter()
@@ -293,7 +295,9 @@ mod tests {
             "DOM.getNodeForLocation" => Ok(json!({"backendNodeId": 5})),
             _ => Ok(json!({})),
         });
-        click(&f, &Frames::new("T"), &node("T", 5)).await.unwrap();
+        click(&f, &Frames::new(Some("T")), &node("T", 5))
+            .await
+            .unwrap();
         assert_eq!(f.calls("DOM.getNodeForLocation")[0].1["y"], 315);
         assert_eq!(f.calls("Input.dispatchMouseEvent")[1].1["y"], 15);
     }
@@ -301,14 +305,16 @@ mod tests {
     #[tokio::test]
     async fn descendant_hit_is_accepted() {
         let f = page(6, Value::Null);
-        click(&f, &Frames::new("T"), &node("T", 5)).await.unwrap();
+        click(&f, &Frames::new(Some("T")), &node("T", 5))
+            .await
+            .unwrap();
         assert_eq!(f.calls("Input.dispatchMouseEvent").len(), 3);
     }
 
     #[tokio::test]
     async fn covered_element_is_refused_without_input() {
         let f = page(9, json!("<div#overlay> \"Cookies\""));
-        let e = click(&f, &Frames::new("T"), &node("T", 5))
+        let e = click(&f, &Frames::new(Some("T")), &node("T", 5))
             .await
             .unwrap_err()
             .to_string();
@@ -322,7 +328,7 @@ mod tests {
             "DOM.getContentQuads" => Ok(json!({"quads": []})),
             _ => Ok(json!({})),
         });
-        let e = click(&f, &Frames::new("T"), &node("T", 5))
+        let e = click(&f, &Frames::new(Some("T")), &node("T", 5))
             .await
             .unwrap_err()
             .to_string();
@@ -343,11 +349,11 @@ mod tests {
             }
             _ => Ok(json!({})),
         });
-        let mut frames = Frames::new("T");
+        let mut frames = Frames::new(Some("T"));
         frames.oopifs.insert(
             "S1".into(),
             Oopif {
-                parent: "T".into(),
+                parent: Some("T".into()),
                 frame_id: "F1".into(),
             },
         );
@@ -372,7 +378,9 @@ mod tests {
             }
             _ => Ok(json!({})),
         });
-        scroll(&f, &Frames::new("T"), None, 0, 300).await.unwrap();
+        scroll(&f, &Frames::new(Some("T")), None, 0, 300)
+            .await
+            .unwrap();
         let ev = &f.calls("Input.dispatchMouseEvent")[0].1;
         assert_eq!(
             (ev["x"].as_f64(), ev["y"].as_f64(), ev["deltaY"].as_i64()),

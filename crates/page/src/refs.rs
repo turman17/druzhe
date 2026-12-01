@@ -17,18 +17,18 @@ pub struct RefEntry {
     pub nth: Option<usize>,
     pub frame_id: Option<String>,
     /// Session and loader of the document the ref was issued in, when known.
-    pub document: Option<(String, String)>,
+    pub document: Option<(Option<String>, String)>,
 }
 
 #[derive(Debug, Clone)]
 struct DocumentRefs {
-    session: String,
+    session: Option<String>,
     loader: String,
     refs: HashMap<i64, Ref>,
 }
 
 /// Keyed by (page session, frame id); `None` is the top document.
-type DocKey = (String, Option<String>);
+type DocKey = (Option<String>, Option<String>);
 
 /// Refs are durable while their document lives: the same DOM node keeps its ref across
 /// snapshots, and ids are monotonic, never recycled, so an old ref can never silently point
@@ -50,8 +50,8 @@ impl Default for RefMap {
     }
 }
 
-fn key(page_session: &str, frame: Option<&str>) -> DocKey {
-    (page_session.to_string(), frame.map(str::to_string))
+fn key(page_session: Option<&str>, frame: Option<&str>) -> DocKey {
+    (page_session.map(str::to_string), frame.map(str::to_string))
 }
 
 impl RefMap {
@@ -92,9 +92,9 @@ impl RefMap {
     /// refs are never reused; a changed session or loader starts a fresh bucket.
     pub fn observe_document(
         &mut self,
-        page_session: &str,
+        page_session: Option<&str>,
         frame: Option<&str>,
-        session: &str,
+        session: Option<&str>,
         loader: Option<&str>,
     ) -> bool {
         let Some(loader) = loader.filter(|l| !l.is_empty()) else {
@@ -105,16 +105,17 @@ impl RefMap {
         let changed = self
             .documents
             .get(&k)
-            .is_none_or(|d| d.session != session || d.loader != loader);
+            .is_none_or(|d| d.session.as_deref() != session || d.loader != loader);
         if changed {
             if frame.is_none() {
                 // A new top document replaces every frame below it.
-                self.documents.retain(|(p, _), _| p != page_session);
+                self.documents
+                    .retain(|(p, _), _| p.as_deref() != page_session);
             }
             self.documents.insert(
                 k,
                 DocumentRefs {
-                    session: session.to_string(),
+                    session: session.map(str::to_string),
                     loader: loader.to_string(),
                     refs: HashMap::new(),
                 },
@@ -123,9 +124,10 @@ impl RefMap {
         true
     }
 
-    fn invalidate_frame(&mut self, page_session: &str, frame: Option<&str>) {
+    fn invalidate_frame(&mut self, page_session: Option<&str>, frame: Option<&str>) {
         if frame.is_none() {
-            self.documents.retain(|(p, _), _| p != page_session);
+            self.documents
+                .retain(|(p, _), _| p.as_deref() != page_session);
         } else {
             self.documents.remove(&key(page_session, frame));
         }
@@ -135,7 +137,7 @@ impl RefMap {
     /// fresh ref that is not remembered.
     pub fn allocate(
         &mut self,
-        page_session: &str,
+        page_session: Option<&str>,
         frame: Option<&str>,
         backend_node_id: Option<i64>,
         document_known: bool,
@@ -158,7 +160,13 @@ impl RefMap {
     }
 
     /// Adds a live entry, bound to the recorded document of its page/frame when there is one.
-    pub fn insert(&mut self, r: Ref, mut entry: RefEntry, page_session: &str, frame: Option<&str>) {
+    pub fn insert(
+        &mut self,
+        r: Ref,
+        mut entry: RefEntry,
+        page_session: Option<&str>,
+        frame: Option<&str>,
+    ) {
         entry.document = self
             .documents
             .get(&key(page_session, frame))
@@ -167,8 +175,9 @@ impl RefMap {
     }
 
     /// Forgets all documents of a page (tab closed or detached). The counter is kept.
-    pub fn invalidate_page(&mut self, page_session: &str) {
-        self.documents.retain(|(p, _), _| p != page_session);
+    pub fn invalidate_page(&mut self, page_session: Option<&str>) {
+        self.documents
+            .retain(|(p, _), _| p.as_deref() != page_session);
         self.map.clear();
     }
 }
@@ -177,24 +186,24 @@ impl RefMap {
 mod tests {
     use super::*;
 
-    fn snap(m: &mut RefMap, loader: Option<&str>, session: &str, bid: i64) -> Ref {
-        let known = m.observe_document("page", None, session, loader);
-        m.allocate("page", None, Some(bid), known)
+    fn snap(m: &mut RefMap, loader: Option<&str>, session: Option<&str>, bid: i64) -> Ref {
+        let known = m.observe_document(Some("page"), None, session, loader);
+        m.allocate(Some("page"), None, Some(bid), known)
     }
 
     #[test]
     fn same_document_keeps_ref() {
         let mut m = RefMap::new();
-        let a = snap(&mut m, Some("L1"), "page", 42);
-        let b = snap(&mut m, Some("L1"), "page", 42);
+        let a = snap(&mut m, Some("L1"), Some("page"), 42);
+        let b = snap(&mut m, Some("L1"), Some("page"), 42);
         assert_eq!(a, b);
     }
 
     #[test]
     fn new_loader_never_reuses_ref() {
         let mut m = RefMap::new();
-        let a = snap(&mut m, Some("L1"), "page", 42);
-        let b = snap(&mut m, Some("L2"), "page", 42);
+        let a = snap(&mut m, Some("L1"), Some("page"), 42);
+        let b = snap(&mut m, Some("L2"), Some("page"), 42);
         assert_ne!(a, b);
         assert!(b.0 > a.0, "ids are monotonic");
     }
@@ -202,8 +211,8 @@ mod tests {
     #[test]
     fn new_session_never_reuses_ref() {
         let mut m = RefMap::new();
-        let a = snap(&mut m, Some("L1"), "s1", 42);
-        let b = snap(&mut m, Some("L1"), "s2", 42);
+        let a = snap(&mut m, Some("L1"), Some("s1"), 42);
+        let b = snap(&mut m, Some("L1"), Some("s2"), 42);
         assert_ne!(a, b);
     }
 
@@ -212,7 +221,7 @@ mod tests {
         let mut m = RefMap::new();
         let refs: Vec<Ref> = [None, None, Some("L1"), None, Some("L1")]
             .into_iter()
-            .map(|l| snap(&mut m, l, "page", 42))
+            .map(|l| snap(&mut m, l, Some("page"), 42))
             .collect();
         let unique: std::collections::HashSet<_> = refs.iter().collect();
         assert_eq!(unique.len(), refs.len(), "{refs:?}");
@@ -221,18 +230,18 @@ mod tests {
     #[test]
     fn top_navigation_drops_frame_documents() {
         let mut m = RefMap::new();
-        m.observe_document("page", None, "page", Some("L1"));
-        let k = m.observe_document("page", Some("F"), "page", Some("FL"));
-        let a = m.allocate("page", Some("F"), Some(5), k);
-        m.observe_document("page", None, "page", Some("L2"));
-        let k = m.observe_document("page", Some("F"), "page", Some("FL"));
-        assert_ne!(m.allocate("page", Some("F"), Some(5), k), a);
+        m.observe_document(Some("page"), None, Some("page"), Some("L1"));
+        let k = m.observe_document(Some("page"), Some("F"), Some("page"), Some("FL"));
+        let a = m.allocate(Some("page"), Some("F"), Some(5), k);
+        m.observe_document(Some("page"), None, Some("page"), Some("L2"));
+        let k = m.observe_document(Some("page"), Some("F"), Some("page"), Some("FL"));
+        assert_ne!(m.allocate(Some("page"), Some("F"), Some(5), k), a);
     }
 
     #[test]
     fn staged_map_keeps_identity_but_not_live_refs() {
         let mut m = RefMap::new();
-        let r = snap(&mut m, Some("L1"), "page", 42);
+        let r = snap(&mut m, Some("L1"), Some("page"), 42);
         m.insert(
             r,
             RefEntry {
@@ -243,16 +252,16 @@ mod tests {
                 frame_id: None,
                 document: None,
             },
-            "page",
+            Some("page"),
             None,
         );
         assert_eq!(
             m.get(r).unwrap().document,
-            Some(("page".into(), "L1".into()))
+            Some((Some("page".into()), "L1".into()))
         );
         let mut s = m.staged();
         assert!(s.is_empty());
-        assert_eq!(snap(&mut s, Some("L1"), "page", 42), r);
+        assert_eq!(snap(&mut s, Some("L1"), Some("page"), 42), r);
         assert_eq!(m.len(), 1, "live map untouched by staging");
     }
 }

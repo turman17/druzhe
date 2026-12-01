@@ -60,7 +60,7 @@ pub(crate) const MAX_IFRAME_DEPTH: usize = 4;
 pub struct Capture {
     pub url: String,
     pub title: String,
-    pub page_session: String,
+    pub page_session: Option<String>,
     pub frame: FrameCapture,
 }
 
@@ -70,7 +70,7 @@ pub struct FrameCapture {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_id: Option<String>,
     /// CDP session the frame was read through (its own for out-of-process iframes).
-    pub session: String,
+    pub session: Option<String>,
     /// Loader before and after reading the tree; differing means it navigated mid-snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loader: Option<String>,
@@ -397,7 +397,7 @@ fn assign_refs(
     tree: &mut [TreeNode],
     order: &[usize],
     refs: &mut RefMap,
-    page_session: &str,
+    page_session: Option<&str>,
     fc: &FrameCapture,
     known: bool,
 ) {
@@ -540,14 +540,14 @@ fn compact_tree(tree: &str, interactive: bool) -> String {
 
 fn render_frame(
     fc: &FrameCapture,
-    page_session: &str,
+    page_session: Option<&str>,
     opts: &SnapshotOpts,
     refs: &mut RefMap,
 ) -> Result<String> {
     let known = refs.observe_document(
         page_session,
         fc.frame_id.as_deref(),
-        &fc.session,
+        fc.session.as_deref(),
         fc.loader.as_deref(),
     );
     if known && fc.loader_after.is_some() && fc.loader_after != fc.loader {
@@ -648,9 +648,14 @@ fn scoped_roots(tree: &[TreeNode], ids: &BTreeMap<i64, usize>) -> Result<Vec<usi
 /// The caller commits the staged map only on success, so a failed snapshot keeps old refs.
 pub fn render(capture: &Capture, opts: &SnapshotOpts, live: &RefMap) -> Result<(Snapshot, RefMap)> {
     let mut staged = live.staged();
-    let mut text = render_frame(&capture.frame, &capture.page_session, opts, &mut staged)?
-        .trim()
-        .to_string();
+    let mut text = render_frame(
+        &capture.frame,
+        capture.page_session.as_deref(),
+        opts,
+        &mut staged,
+    )?
+    .trim()
+    .to_string();
     if text.is_empty() {
         text = if opts.interactive {
             "(no interactive elements)"
@@ -697,9 +702,9 @@ mod tests {
         Capture {
             url: "https://x.test/".into(),
             title: "X".into(),
-            page_session: "S".into(),
+            page_session: Some("S".into()),
             frame: FrameCapture {
-                session: "S".into(),
+                session: Some("S".into()),
                 loader: Some(loader.into()),
                 nodes,
                 ..Default::default()

@@ -12,17 +12,17 @@ use crate::{capture, read, snapshot};
 
 pub struct Page {
     cdp: Arc<dyn CdpTransport>,
-    session: String,
+    session: Option<String>,
     frame_sessions: HashMap<String, String>,
     refs: RefMap,
 }
 
 impl Page {
     /// `session` is the flat session id of the attached page target.
-    pub fn new(cdp: Arc<dyn CdpTransport>, session: impl Into<String>) -> Self {
+    pub fn new(cdp: Arc<dyn CdpTransport>, session: Option<String>) -> Self {
         Self {
             cdp,
-            session: session.into(),
+            session,
             frame_sessions: HashMap::new(),
             refs: RefMap::new(),
         }
@@ -32,8 +32,8 @@ impl Page {
         &self.cdp
     }
 
-    pub fn session(&self) -> &str {
-        &self.session
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
     }
 
     pub fn refs(&self) -> &RefMap {
@@ -51,7 +51,7 @@ impl Page {
     pub async fn snapshot(&mut self, opts: &SnapshotOpts) -> Result<Snapshot> {
         let cap = capture::capture(
             self.cdp.as_ref(),
-            &self.session,
+            self.session.as_deref(),
             &self.frame_sessions,
             opts.scope.as_deref(),
         )
@@ -64,7 +64,7 @@ impl Page {
     pub async fn resolve(&self, r: Ref) -> Result<ResolvedNode> {
         resolve_ref(
             self.cdp.as_ref(),
-            &self.session,
+            self.session.as_deref(),
             &self.frame_sessions,
             &self.refs,
             r,
@@ -73,6 +73,12 @@ impl Page {
     }
 
     pub async fn read_text(&self, selector: Option<&str>, max_chars: usize) -> Result<String> {
-        read::read_text(self.cdp.as_ref(), &self.session, selector, max_chars).await
+        read::read_text(
+            self.cdp.as_ref(),
+            self.session.as_deref(),
+            selector,
+            max_chars,
+        )
+        .await
     }
 }
