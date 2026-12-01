@@ -9,3 +9,4 @@ pub mod connect;
 pub mod daemon;
 pub mod guarded;
 pub mod service;
+pub mod ui;

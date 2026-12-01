@@ -1,0 +1,666 @@
+//! Dashboard API tests through the router: guard, endpoint shapes against webui/mock, the
+//! confirmation round trip and the event stream.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request as HttpRequest, StatusCode, header};
+use bagent_core::{Action, Flow, Locator, Step};
+use bagent_flow::FlowStore;
+use bagent_guard::{AuditLog, ChannelConfirm, Vault};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::*;
+use crate::guarded::tests::{FakeBrowser, temp_dir};
+use crate::service::Parts;
+
+const PORT: u16 = 4741;
+const TOKEN: &str = "t0k3n";
+
+struct Env {
+    ui: Arc<Ui>,
+    app: Router,
+    fake: Arc<FakeBrowser>,
+    paths: Paths,
+}
+
+async fn env(name: &str) -> Env {
+    let dir = temp_dir(name);
+    let paths = Paths {
+        config_dir: dir.join("c"),
+        data_dir: dir.join("d"),
+        runtime_dir: dir.join("r"),
+    };
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    let store = FlowStore::in_memory().await.unwrap();
+    let (channel, rx) = ChannelConfirm::new(Duration::from_secs(30));
+    let svc = Service::from_parts(Parts {
+        paths: paths.clone(),
+        config: Config::default(),
+        store: store.clone(),
+        audit: AuditLog::open(&paths.audit_log()).unwrap(),
+        vault: Vault::from_toml("").unwrap(),
+        confirm: Arc::new(channel),
+    });
+    let fake = Arc::new(FakeBrowser::new("https://shop.test/form"));
+    svc.set_browser(fake.clone()).await;
+    let ui = Ui::new(Arc::new(svc), store, TOKEN.into(), PORT);
+    ui.spawn_workers(Some(rx));
+    let app = ui.router();
+    Env {
+        ui,
+        app,
+        fake,
+        paths,
+    }
+}
+
+fn req(method: &str, path: &str) -> axum::http::request::Builder {
+    HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::ORIGIN, format!("http://127.0.0.1:{PORT}"))
+}
+
+async fn send_raw(
+    app: &Router,
+    r: HttpRequest<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let resp = app.clone().oneshot(r).await.unwrap();
+    let (parts, body) = resp.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes().to_vec();
+    (parts.status, parts.headers, bytes)
+}
+
+async fn call(app: &Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let b = match &body {
+        Some(v) => Body::from(v.to_string()),
+        None => Body::empty(),
+    };
+    let r = req(method, path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(b)
+        .unwrap();
+    let (status, _, bytes) = send_raw(app, r).await;
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+async fn get_ok(app: &Router, path: &str) -> Value {
+    let (s, v) = call(app, "GET", path, None).await;
+    assert_eq!(s, StatusCode::OK, "{path}: {v}");
+    v
+}
+
+fn flow(name: &str, submit: bool) -> Flow {
+    let step = |action| Step {
+        action,
+        locators: vec![],
+        postcondition: None,
+        irreversible: false,
+        note: None,
+    };
+    let mut steps = vec![step(Action::Fill {
+        target: Locator::role("button", "Next").into(),
+        value: "%q%".into(),
+    })];
+    if submit {
+        steps.push(step(Action::Click {
+            target: Locator::role("button", "Submit").into(),
+        }));
+    }
+    Flow {
+        id: format!("id-{name}"),
+        name: name.into(),
+        version: 1,
+        url_patterns: vec!["https://shop.test/*".into()],
+        vars: vec!["q".into()],
+        steps,
+        created_at: 1,
+        updated_at: 1,
+    }
+}
+
+fn mock(name: &str) -> Value {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../webui/mock/");
+    serde_json::from_str(&std::fs::read_to_string(format!("{path}{name}.json")).unwrap()).unwrap()
+}
+
+/// Same object keys as the mock, recursively (first element of arrays). Optional keys and
+/// opaque values (core `action`/`flow`, the `var_defaults` map) are skipped; nulls match anything.
+fn same_shape(actual: &Value, mock: &Value, at: &str) {
+    const OPTIONAL: [&str; 1] = ["error"];
+    const OPAQUE: [&str; 3] = ["action", "flow", "var_defaults"];
+    match (actual, mock) {
+        (Value::Object(a), Value::Object(m)) => {
+            let keys = |o: &serde_json::Map<String, Value>| {
+                let mut k: Vec<String> = o
+                    .keys()
+                    .filter(|k| !OPTIONAL.contains(&k.as_str()))
+                    .cloned()
+                    .collect();
+                k.sort();
+                k
+            };
+            assert_eq!(keys(a), keys(m), "keys differ at {at}");
+            for (k, mv) in m {
+                if let Some(av) = a.get(k)
+                    && !OPAQUE.contains(&k.as_str())
+                {
+                    same_shape(av, mv, &format!("{at}.{k}"));
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(m)) => {
+            if let (Some(a0), Some(m0)) = (a.first(), m.first()) {
+                same_shape(a0, m0, &format!("{at}[0]"));
+            }
+        }
+        (Value::Null, _) | (_, Value::Null) => {}
+        (a, m) => assert_eq!(
+            std::mem::discriminant(a),
+            std::mem::discriminant(m),
+            "type differs at {at}: {a} vs {m}"
+        ),
+    }
+}
+
+async fn wait_for<F: Fn(&Value) -> bool>(app: &Router, path: &str, ok: F) -> Value {
+    for _ in 0..200 {
+        let v = get_ok(app, path).await;
+        if ok(&v) {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting on {path}");
+}
+
+#[tokio::test]
+async fn api_needs_token_host_and_origin_on_writes() {
+    let e = env("ui-guard").await;
+    let base = |m: &str, p: &str| {
+        HttpRequest::builder()
+            .method(m)
+            .uri(p)
+            .header(header::HOST, format!("127.0.0.1:{PORT}"))
+    };
+    let no_token = base("GET", "/api/status").body(Body::empty()).unwrap();
+    assert_eq!(send_raw(&e.app, no_token).await.0, StatusCode::UNAUTHORIZED);
+    let wrong = base("GET", "/api/status")
+        .header(header::AUTHORIZATION, "Bearer nope!")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send_raw(&e.app, wrong).await.0, StatusCode::UNAUTHORIZED);
+    // Token in the query string is not accepted.
+    let query = base("GET", &format!("/api/status?token={TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send_raw(&e.app, query).await.0, StatusCode::UNAUTHORIZED);
+
+    for host in [
+        "evil.test",
+        "127.0.0.1:1",
+        "localhost",
+        "127.0.0.1.evil.test:4741",
+    ] {
+        let r = req("GET", "/api/status")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        let mut r = r;
+        r.headers_mut().insert(header::HOST, host.parse().unwrap());
+        assert_eq!(send_raw(&e.app, r).await.0, StatusCode::FORBIDDEN, "{host}");
+    }
+    let mut local = req("GET", "/api/status").body(Body::empty()).unwrap();
+    local
+        .headers_mut()
+        .insert(header::HOST, format!("localhost:{PORT}").parse().unwrap());
+    assert_eq!(send_raw(&e.app, local).await.0, StatusCode::OK);
+
+    for origin in [None, Some("http://evil.test"), Some("http://127.0.0.1:1")] {
+        let mut r = req("POST", "/api/confirmations/c-1")
+            .body(Body::from(r#"{"decision":"approve"}"#))
+            .unwrap();
+        r.headers_mut().remove(header::ORIGIN);
+        if let Some(o) = origin {
+            r.headers_mut().insert(header::ORIGIN, o.parse().unwrap());
+        }
+        let (s, _, body) = send_raw(&e.app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{origin:?}");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "bad origin");
+    }
+    // GET needs no Origin.
+    let mut r = req("GET", "/api/runs").body(Body::empty()).unwrap();
+    r.headers_mut().remove(header::ORIGIN);
+    assert_eq!(send_raw(&e.app, r).await.0, StatusCode::OK);
+    let (s, v) = call(&e.app, "GET", "/api/nope", None).await;
+    assert_eq!((s, v["error"].is_string()), (StatusCode::NOT_FOUND, true));
+}
+
+#[tokio::test]
+async fn serves_the_embedded_app_with_csp() {
+    let e = env("ui-static").await;
+    let r = HttpRequest::builder()
+        .uri("/")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, body) = send_raw(&e.app, r).await;
+    assert_eq!(s, StatusCode::OK);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("<div id=\"root\">"));
+    let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(
+        html.contains(&format!("content=\"{csp}\"")),
+        "CSP header must match the meta tag"
+    );
+    assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+    let r = HttpRequest::builder()
+        .uri("/app.js")
+        .header(header::HOST, "evil.test")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send_raw(&e.app, r).await.0, StatusCode::FORBIDDEN);
+    let r = HttpRequest::builder()
+        .uri("/app.js")
+        .header(header::HOST, format!("localhost:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, _) = send_raw(&e.app, r).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/javascript")
+    );
+}
+
+/// Imports a flow with a submit step, runs it from the API, approves the confirmation, and
+/// checks the run, the audit and the event stream along the way.
+#[tokio::test]
+async fn approving_in_the_ui_unblocks_the_submit() {
+    let e = env("ui-approve").await;
+    let events = send_raw_stream(&e.app).await;
+
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/api/flows/import",
+        Some(json!(flow("apply", true))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    same_shape(&v, &summary_mock(), "FlowSummary");
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        "/api/flows/import",
+        Some(json!(flow("apply", true))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let (s, _) = call(
+        &e.app,
+        "PUT",
+        "/api/flows/id-apply/vars",
+        Some(json!({"defaults": {"zz": "1"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, d) = call(
+        &e.app,
+        "PUT",
+        "/api/flows/id-apply/vars",
+        Some(json!({"defaults": {"q": "hi"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(d["var_defaults"]["q"], "hi");
+
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/api/flows/id-apply/run",
+        Some(json!({"vars": {}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let run_id = v["run_id"].as_str().unwrap().to_string();
+
+    let pending = wait_for(&e.app, "/api/confirmations", |v| {
+        v.as_array().is_some_and(|a| !a.is_empty())
+    })
+    .await;
+    same_shape(&pending, &mock("confirmations"), "Confirmation[]");
+    let c = &pending[0];
+    assert_eq!(c["run_id"], run_id.as_str());
+    assert_eq!(
+        e.fake.acts.lock().unwrap().len(),
+        1,
+        "submit ran before approval"
+    );
+    let run = get_ok(&e.app, &format!("/api/runs/{run_id}")).await;
+    assert_eq!(run["status"], "waiting_confirm");
+    let status = get_ok(&e.app, "/api/status").await;
+    assert_eq!(status["pending_confirmations"], 1);
+    assert_eq!(status["run"]["id"], run_id.as_str());
+
+    let path = format!("/api/confirmations/{}", c["id"].as_str().unwrap());
+    let (s, v) = call(&e.app, "POST", &path, Some(json!({"decision": "maybe"}))).await;
+    assert_eq!((s, v["error"].is_string()), (StatusCode::BAD_REQUEST, true));
+    let (s, v) = call(&e.app, "POST", &path, Some(json!({"decision": "approve"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({"id": c["id"], "decision": "approve"}));
+    let (s, _) = call(&e.app, "POST", &path, Some(json!({"decision": "approve"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "answered twice");
+
+    let run = wait_for(&e.app, &format!("/api/runs/{run_id}"), |v| {
+        v["status"] == "done"
+    })
+    .await;
+    assert_eq!(e.fake.acts.lock().unwrap().len(), 2);
+    assert!(matches!(&e.fake.acts.lock().unwrap()[0], Action::Fill { value, .. } if value == "hi"));
+    same_shape(&run, &mock("run"), "Run");
+    assert_eq!(run["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(run["steps"][1]["status"], "ok");
+    let list = get_ok(&e.app, "/api/runs?limit=5").await;
+    same_shape(&list, &mock("runs"), "RunSummary[]");
+    assert_eq!(list[0]["id"], run_id.as_str());
+    assert_eq!(
+        get_ok(&e.app, "/api/runs/current").await,
+        json!({"run": null})
+    );
+
+    let audit = get_ok(
+        &e.app,
+        &format!("/api/audit?run_id={run_id}&outcome=approved"),
+    )
+    .await;
+    assert_eq!(audit["total"], 1);
+    same_shape(&audit["entries"], &mock("audit"), "AuditEntry[]");
+
+    let names = events
+        .collect_until(&[
+            "confirmation",
+            "confirmation_resolved",
+            "run_step",
+            "run_status",
+        ])
+        .await;
+    assert!(names.contains(&"run_status".to_string()));
+}
+
+/// Reads `/api/events` in the background and records event names.
+struct EventLog(Arc<std::sync::Mutex<String>>);
+
+impl EventLog {
+    async fn collect_until(&self, want: &[&str]) -> Vec<String> {
+        for _ in 0..200 {
+            let text = self.0.lock().unwrap().clone();
+            let names: Vec<String> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("event: "))
+                .map(String::from)
+                .collect();
+            if want.iter().all(|w| names.iter().any(|n| n == w)) {
+                // Every frame is `event:` plus one JSON `data:` line.
+                for l in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
+                    serde_json::from_str::<Value>(l).expect("data is one JSON line");
+                }
+                return names;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("events missing; got:\n{}", self.0.lock().unwrap());
+    }
+}
+
+async fn send_raw_stream(app: &Router) -> EventLog {
+    let r = req("GET", "/api/events").body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = log.clone();
+    let mut body = resp.into_body();
+    tokio::spawn(async move {
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Some(d) = frame.data_ref() {
+                sink.lock().unwrap().push_str(&String::from_utf8_lossy(d));
+            }
+        }
+    });
+    EventLog(log)
+}
+
+fn summary_mock() -> Value {
+    // flows.json holds FlowDetail; the summary shape is the documented one.
+    json!({"id": "", "name": "", "version": 1, "url_patterns": [""], "vars": [""], "step_count": 1,
+           "runs": 0, "last_run_at": null, "updated_at": 1})
+}
+
+#[tokio::test]
+async fn denying_stops_the_run_before_submit() {
+    let e = env("ui-deny").await;
+    call(
+        &e.app,
+        "POST",
+        "/api/flows/import",
+        Some(json!(flow("apply", true))),
+    )
+    .await;
+    let (_, v) = call(
+        &e.app,
+        "POST",
+        "/api/flows/id-apply/run",
+        Some(json!({"vars": {"q": "x"}})),
+    )
+    .await;
+    let run_id = v["run_id"].as_str().unwrap().to_string();
+    let pending = wait_for(&e.app, "/api/confirmations", |v| {
+        v.as_array().is_some_and(|a| !a.is_empty())
+    })
+    .await;
+    let path = format!("/api/confirmations/{}", pending[0]["id"].as_str().unwrap());
+    call(&e.app, "POST", &path, Some(json!({"decision": "deny"}))).await;
+    let run = wait_for(&e.app, &format!("/api/runs/{run_id}"), |v| {
+        v["status"] == "stopped"
+    })
+    .await;
+    assert_eq!(e.fake.acts.lock().unwrap().len(), 1);
+    assert_eq!(
+        run["steps"].as_array().unwrap().last().unwrap()["status"],
+        "denied"
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_run_denies_its_confirmation() {
+    let e = env("ui-stop").await;
+    call(
+        &e.app,
+        "POST",
+        "/api/flows/import",
+        Some(json!(flow("apply", true))),
+    )
+    .await;
+    let (_, v) = call(
+        &e.app,
+        "POST",
+        "/api/flows/id-apply/run",
+        Some(json!({"vars": {"q": "x"}})),
+    )
+    .await;
+    let run_id = v["run_id"].as_str().unwrap().to_string();
+    wait_for(&e.app, "/api/confirmations", |v| {
+        v.as_array().is_some_and(|a| !a.is_empty())
+    })
+    .await;
+    let (s, run) = call(
+        &e.app,
+        "POST",
+        &format!("/api/runs/{run_id}/stop"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(run["status"], "stopped");
+    assert_eq!(get_ok(&e.app, "/api/confirmations").await, json!([]));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        e.fake.acts.lock().unwrap().len(),
+        1,
+        "submit ran after stop"
+    );
+    let (s, _) = call(&e.app, "POST", "/api/runs/nope/stop", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn flows_detail_export_delete_and_usage() {
+    let e = env("ui-flows").await;
+    call(
+        &e.app,
+        "POST",
+        "/api/flows/import",
+        Some(json!(flow("fill", false))),
+    )
+    .await;
+    let list = get_ok(&e.app, "/api/flows").await;
+    assert_eq!(list[0]["step_count"], 1);
+    same_shape(&list[0], &summary_mock(), "FlowSummary");
+    let detail = get_ok(&e.app, "/api/flows/id-fill").await;
+    same_shape(&detail, &mock("flows")[0], "FlowDetail");
+    let exported = get_ok(&e.app, "/api/flows/id-fill/export").await;
+    let f: Flow = serde_json::from_value(exported).unwrap();
+    assert_eq!(f, flow("fill", false));
+
+    let (_, v) = call(
+        &e.app,
+        "POST",
+        "/api/flows/id-fill/run",
+        Some(json!({"vars": {"q": "a"}})),
+    )
+    .await;
+    let run_id = v["run_id"].as_str().unwrap().to_string();
+    wait_for(&e.app, &format!("/api/runs/{run_id}"), |v| {
+        v["status"] == "done"
+    })
+    .await;
+    let usage = get_ok(&e.app, "/api/usage?days=7").await;
+    same_shape(&usage, &mock("usage"), "Usage");
+    assert_eq!(usage["by_day"].as_array().unwrap().len(), 7);
+    assert_eq!(usage["by_task"][0]["runs"], 1);
+    assert_eq!(usage["by_task"][0]["replay_steps"], 1);
+    assert_eq!(get_ok(&e.app, "/api/flows").await[0]["runs"], 1);
+
+    let (s, v) = call(&e.app, "DELETE", "/api/flows/id-fill", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"id": "id-fill"})));
+    let (s, _) = call(&e.app, "GET", "/api/flows/id-fill", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        "/api/flows/import",
+        Some(json!({"bogus": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn settings_round_trip_rejects_literal_keys() {
+    let e = env("ui-settings").await;
+    let s = get_ok(&e.app, "/api/settings").await;
+    assert_eq!(s["providers"], json!([]));
+    let mut body = mock("settings");
+    body["providers"][0]["api_key"] = json!("sk-literal-key");
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body.clone())).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(!e.paths.config_file().exists());
+    body["providers"][0]["api_key"] = json!("env:ANTHROPIC_API_KEY");
+    // The guard's pattern syntax: a scheme-less `*.` wildcard, not `https://*.x`.
+    body["allowlist"]["default_origins"][3] = json!("*.substack.com");
+    // The guard has no ask-on-new-origin mode; the flag reads back false.
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    same_shape(&v, &mock("settings"), "Settings");
+    let written = Config::load(&e.paths.config_file()).unwrap();
+    assert_eq!(
+        written.tiers.top.as_deref(),
+        Some("anthropic/claude-sonnet-5-5")
+    );
+    assert_eq!(get_ok(&e.app, "/api/settings").await, v);
+}
+
+#[tokio::test]
+async fn connection_status_and_mode() {
+    let e = env("ui-conn").await;
+    let c = get_ok(&e.app, "/api/connection").await;
+    same_shape(&c, &mock("connection"), "Connection");
+    assert_eq!(c["status"], "connected");
+    let (s, c) = call(
+        &e.app,
+        "PUT",
+        "/api/connection",
+        Some(json!({"mode": "extension"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(c["mode"], "extension");
+    let (s, _) = call(
+        &e.app,
+        "PUT",
+        "/api/connection",
+        Some(json!({"mode": "telepathy"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // No relay in tests: a code cannot match anything.
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/api/connection/pair",
+        Some(json!({"code": "ABCD-1234"})),
+    )
+    .await;
+    assert_eq!((s, v["error"].is_string()), (StatusCode::BAD_REQUEST, true));
+    let (s, _) = call(&e.app, "GET", "/api/runs/x/screenshot", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn host_actions_from_other_clients_show_as_runs() {
+    let e = env("ui-host").await;
+    let r =
+        e.ui.svc
+            .handle(
+                serde_json::from_value(json!({"id": "77-1", "action": "act",
+            "step": {"action": "press", "key": "Tab"}}))
+                .unwrap(),
+            )
+            .await;
+    assert!(r.success, "{r:?}");
+    let list = wait_for(&e.app, "/api/runs", |v| {
+        v.as_array().is_some_and(|a| !a.is_empty())
+    })
+    .await;
+    assert_eq!(list[0]["mode"], "host");
+    assert_eq!(list[0]["status"], "running");
+    let cur = get_ok(&e.app, "/api/runs/current").await;
+    assert_eq!(cur["run"]["steps"][0]["action"]["key"], "Tab");
+}
