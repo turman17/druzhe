@@ -25,6 +25,7 @@ use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::{ConfirmChain, PairingSlot};
 use crate::connect::{self, Tab};
 use crate::guarded::Guarded;
+use crate::record::{self, Live};
 
 /// Where a command streams progress events (`bagent run` steps) to the client.
 pub type Events = mpsc::UnboundedSender<Value>;
@@ -55,6 +56,19 @@ struct Conn {
     chrome_version: Option<String>,
 }
 
+/// The screencast runs on the attached tab: its transport and flat session (`None`: the
+/// transport is rooted at the tab). Never connects.
+struct ConnSource(Arc<tokio::sync::Mutex<Option<Conn>>>);
+
+#[async_trait::async_trait]
+impl record::Source for ConnSource {
+    async fn target(&self) -> Option<record::PageTarget> {
+        let conn = self.0.lock().await;
+        let c = conn.as_ref()?;
+        Some((c.cdp.clone()?, c.session.clone()))
+    }
+}
+
 /// Everything the service needs that tests swap out.
 pub struct Parts {
     pub paths: Paths,
@@ -83,19 +97,29 @@ pub struct Service {
     confirm: Arc<dyn Confirm>,
     relay: Option<Arc<ExtRelay>>,
     pairing: Arc<PairingSlot>,
-    conn: tokio::sync::Mutex<Option<Conn>>,
+    /// Shared with the screencast source, which reads the attached tab from it.
+    conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
     last: Arc<Mutex<Option<Snapshot>>>,
     confirm_queue: Mutex<Option<mpsc::Receiver<PendingConfirm>>>,
     listening: Arc<AtomicBool>,
     active: Mutex<Instant>,
     shutdown: Notify,
+    /// The one screencast of this process, shared by the dashboard and recordings.
+    live: Arc<Live>,
     /// Cancel flags of the replays in flight, by run id.
     runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     next_run: AtomicU64,
+    /// Overlay on the attached tab outside `bagent run`: set while an MCP host drives.
+    host_overlay: AtomicBool,
 }
 
 impl Service {
     pub fn from_parts(p: Parts) -> Self {
+        let conn = Arc::new(tokio::sync::Mutex::new(None));
+        let live = Live::new(
+            Arc::new(ConnSource(conn.clone())),
+            record::recordings_dir(&p.paths),
+        );
         Self {
             paths: p.paths,
             config: p.config,
@@ -105,14 +129,16 @@ impl Service {
             confirm: p.confirm,
             relay: None,
             pairing: Arc::new(PairingSlot::new(PAIR_WAIT)),
-            conn: tokio::sync::Mutex::new(None),
+            conn: conn.clone(),
             last: Arc::default(),
             confirm_queue: Mutex::new(None),
             listening: Arc::default(),
             active: Mutex::new(Instant::now()),
             shutdown: Notify::new(),
+            live,
             runs: Mutex::default(),
             next_run: AtomicU64::new(1),
+            host_overlay: AtomicBool::new(false),
         }
     }
 
@@ -430,6 +456,11 @@ impl Service {
         };
         page.set_upload_dirs(self.config.guard.upload_dirs.clone())
             .await;
+        if self.host_overlay()
+            && let Err(e) = page.set_overlay(true).await
+        {
+            tracing::warn!("overlay: {e}");
+        }
         let chrome_version = match (&source, known_version) {
             (Source::Direct(_), None) => chrome_version(cdp.as_ref()).await,
             (_, v) => v,
@@ -492,6 +523,26 @@ impl Service {
         conn.as_ref()
             .map(|c| c.browser.clone())
             .ok_or_else(|| anyhow!("not connected"))
+    }
+
+    /// The screencast of the attached tab (created on first use).
+    pub fn host_overlay(&self) -> bool {
+        self.host_overlay.load(Ordering::SeqCst)
+    }
+
+    /// Turns the activity overlay on or off for host-driven actions, on the attached tab now
+    /// and on every tab attached later.
+    pub async fn set_host_overlay(&self, on: bool) {
+        self.host_overlay.store(on, Ordering::SeqCst);
+        if let Some(p) = self.page().await
+            && let Err(e) = p.set_overlay(on).await
+        {
+            tracing::warn!("overlay: {e}");
+        }
+    }
+
+    pub fn live(&self) -> Arc<Live> {
+        self.live.clone()
     }
 
     /// The attached tab as a Chrome page, when it is one (not a test fake).

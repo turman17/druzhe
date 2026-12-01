@@ -358,9 +358,9 @@
       return URL.createObjectURL(blob);
     }
 
-    // Live events over fetch (EventSource can't send the Bearer header). Reconnects after a drop;
-    // stops for good on 401/403 and reports it through onError.
-    function events(onEvent, onError) {
+    // An SSE stream over fetch (EventSource can't send the Bearer header). Reconnects after a
+    // drop; stops for good on 401/403 and reports it through onError.
+    function stream(path, onEvent, onError) {
       let closed = false;
       let ctrl = null;
       let timer = null;
@@ -368,7 +368,7 @@
         while (!closed) {
           ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
           try {
-            const r = await doFetch(base + '/api/events', {
+            const r = await doFetch(base + path, {
               method: 'GET',
               headers: headers({ accept: 'text/event-stream' }),
               signal: ctrl && ctrl.signal,
@@ -405,15 +405,23 @@
       };
     }
 
+    const events = (onEvent, onError) => stream('/api/events', onEvent, onError);
+    // Live JPEG frames ({ jpeg: base64, width, height, at }) of the attached tab. The server
+    // runs the screencast only while a stream is open, so close() it when the view goes away.
+    const screencast = (onFrame, onError) =>
+      stream('/api/runs/current/screencast', (type, data) => { if (type === 'frame') onFrame(data); }, onError);
+
     return {
       request,
       events,
+      screencast,
       status: () => request('GET', '/api/status'),
       runs: (limit) => request('GET', '/api/runs' + query({ limit })),
       currentRun: () => request('GET', '/api/runs/current').then((r) => r.run),
       run: (id) => request('GET', `/api/runs/${seg(id)}`),
       stopRun: (id) => request('POST', `/api/runs/${seg(id)}/stop`, {}),
       screenshotUrl: (id) => blobUrl(`/api/runs/${seg(id)}/screenshot`),
+      recordingUrl: (id) => blobUrl(`/api/runs/${seg(id)}/recording`),
       confirmations: () => request('GET', '/api/confirmations'),
       decide: (id, decision) => request('POST', `/api/confirmations/${seg(id)}`, { decision }),
       flows: () => request('GET', '/api/flows'),
@@ -1136,7 +1144,8 @@ window.BA.ui = {
 
 /* ---- pages/LiveRun.jsx ---- */
 (function () {
-/* Live run: the current task, its steps (tier/model/tokens/$), latest snapshot text, screenshot, stop. */
+/* Live run: the current task, its steps (tier/model/tokens/$), latest snapshot text, the live
+   screencast (screenshot or recording once it ends), stop. */
 (function () {
   const {
     Button,
@@ -1236,7 +1245,7 @@ window.BA.ui = {
       };
     }, [api, run.id, run.has_screenshot, lastStep]);
     return /*#__PURE__*/React.createElement(Card, {
-      title: "Screenshot",
+      title: "Last frame",
       meta: run.has_screenshot ? `after step ${lastStep}` : null,
       pad: false
     }, err ? /*#__PURE__*/React.createElement(ErrorLine, {
@@ -1249,7 +1258,86 @@ window.BA.ui = {
         width: '100%',
         borderRadius: '0 0 var(--r-md) var(--r-md)'
       }
-    }) : /*#__PURE__*/React.createElement(Empty, null, "no screenshot \u2014 taken only when the vision tier runs"));
+    }) : /*#__PURE__*/React.createElement(Empty, null, "no screenshot \u2014 kept only while the live view was open"));
+  }
+
+  // The tab as the agent sees it, overlay cursor included. The stream is open only while this is
+  // mounted for an active run: the server screencasts only while someone watches.
+  function LiveView({
+    api,
+    run
+  }) {
+    const img = React.useRef(null);
+    const [size, setSize] = React.useState(null);
+    const [err, setErr] = React.useState(null);
+    React.useEffect(() => {
+      let shown = null;
+      const s = api.screencast(f => {
+        if (img.current) img.current.src = 'data:image/jpeg;base64,' + f.jpeg;
+        const next = `${f.width}×${f.height}`;
+        if (next !== shown) {
+          shown = next;
+          setSize(next);
+        }
+      }, setErr);
+      return () => s.close();
+    }, [api, run.id]);
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Live view",
+      meta: size ? /*#__PURE__*/React.createElement("span", {
+        className: "mono"
+      }, size) : null,
+      pad: false,
+      style: {
+        gridColumn: '1 / -1'
+      }
+    }, err && !size && /*#__PURE__*/React.createElement(ErrorLine, {
+      error: err
+    }), /*#__PURE__*/React.createElement("img", {
+      ref: img,
+      alt: "Live view of the attached tab",
+      style: {
+        display: size ? 'block' : 'none',
+        width: '100%',
+        borderRadius: '0 0 var(--r-md) var(--r-md)'
+      }
+    }), !size && !err && /*#__PURE__*/React.createElement(Empty, null, "waiting for the first frame \u2014 needs an attached Chrome tab"));
+  }
+
+  // A finished run: its recording when one was made, else the last frame seen during it.
+  function AfterRun({
+    api,
+    run
+  }) {
+    const [gif, setGif] = React.useState(null);
+    React.useEffect(() => {
+      let alive = true;
+      let made = null;
+      api.recordingUrl(run.id).then(u => {
+        made = u;
+        if (alive) setGif(u);
+      }, () => {});
+      return () => {
+        alive = false;
+        if (made && made.startsWith('blob:')) URL.revokeObjectURL(made);
+      };
+    }, [api, run.id]);
+    if (!gif) return /*#__PURE__*/React.createElement(Screenshot, {
+      api: api,
+      run: run
+    });
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Recording",
+      pad: false
+    }, /*#__PURE__*/React.createElement("img", {
+      src: gif,
+      alt: "Recording of the run",
+      style: {
+        display: 'block',
+        width: '100%',
+        borderRadius: '0 0 var(--r-md) var(--r-md)'
+      }
+    }));
   }
   function RecentRuns({
     api,
@@ -1416,7 +1504,10 @@ window.BA.ui = {
         gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))',
         alignItems: 'start'
       }
-    }, /*#__PURE__*/React.createElement(Card, {
+    }, active && /*#__PURE__*/React.createElement(LiveView, {
+      api: api,
+      run: run
+    }), /*#__PURE__*/React.createElement(Card, {
       title: "Steps",
       meta: /*#__PURE__*/React.createElement(Totals, {
         totals: run.totals
@@ -1458,7 +1549,7 @@ window.BA.ui = {
       style: {
         maxHeight: 420
       }
-    }, run.snapshot.text)) : /*#__PURE__*/React.createElement(Empty, null, "no snapshot yet")), /*#__PURE__*/React.createElement(Screenshot, {
+    }, run.snapshot.text)) : /*#__PURE__*/React.createElement(Empty, null, "no snapshot yet")), !active && /*#__PURE__*/React.createElement(AfterRun, {
       api: api,
       run: run
     })));

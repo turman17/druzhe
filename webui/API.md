@@ -23,7 +23,9 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/runs/current` | | `{ "run": Run \| null }` |
 | GET | `/api/runs/{id}` | | `Run` |
 | POST | `/api/runs/{id}/stop` | `{}` | `Run` |
-| GET | `/api/runs/{id}/screenshot` | | `image/png` or `image/jpeg`; 404 if none |
+| GET | `/api/runs/current/screencast` | | `text/event-stream` of `frame` events (below) |
+| GET | `/api/runs/{id}/screenshot` | | `image/jpeg`: the newest live-view frame seen during the run (up to 5s after it ended); 404 if none |
+| GET | `/api/runs/{id}/recording` | | `image/gif` from `data_dir/recordings/<id>.gif`; 404 if none, 400 for an id outside `[A-Za-z0-9_.-]` |
 | GET | `/api/confirmations` | | `Confirmation[]` (pending only, oldest first) |
 | POST | `/api/confirmations/{id}` | `{ "decision": "approve" \| "deny" }` | `{ "id", "decision" }` |
 | GET | `/api/flows` | | `FlowSummary[]` |
@@ -86,3 +88,17 @@ Standard SSE (`event:` + one JSON `data:` line). Sent with the Bearer header, so
 | `confirmation` | `Confirmation` (new pending item) |
 | `confirmation_resolved` | `{ id, decision: "approve"\|"deny"\|"expired" }` |
 | `connection` | `Connection` |
+
+## Live view (`GET /api/runs/current/screencast`)
+Same transport and auth as `/api/events` (Bearer header, `fetch` + stream parser). The server runs
+`Page.startScreencast` on the attached tab only while at least one of these streams (or a recording)
+is open, and follows tab switches. A new stream first gets the newest frame, if any. Slow clients
+skip frames rather than queue them.
+
+| event | data |
+|---|---|
+| `frame` | `{ jpeg, width, height, at }`: `jpeg` is base64 JPEG (quality 60, at most 1280 px), `at` unix ms when sent |
+
+## Recordings
+`bagent run --record`, the MCP tools `record_start { name? }` / `record_stop`, write a GIF (6 fps,
+at most 960 px wide, at most 90 s) to `data_dir/recordings/<run>.gif`; `record_stop` returns its path.

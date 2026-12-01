@@ -132,7 +132,7 @@ pub struct RunOpts {
     /// Hide the activity overlay in the page.
     #[arg(long)]
     pub no_overlay: bool,
-    /// Record the run (arrives with V2).
+    /// Record the run as a GIF under the data dir's `recordings/`.
     #[arg(long)]
     pub record: bool,
 }
@@ -147,6 +147,7 @@ impl RunOpts {
             tier_top: self.tier_top.clone(),
             tier_cheap: self.tier_cheap.clone(),
             no_overlay: self.no_overlay,
+            record: self.record,
         }
     }
 }
@@ -419,7 +420,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
         Cmd::Pair => return pair(&paths, cli.json).await,
-        Cmd::Run(o) => return crate::run::cli(&paths, o.args(), o.record, cli.json).await,
+        Cmd::Run(o) => return crate::run::cli(&paths, o.args(), cli.json).await,
         Cmd::Bench { file, out } => return crate::bench::cli(&paths, file, out, cli.json).await,
         _ => {}
     }
