@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bagent_cdp::{CdpTransport, Event};
 use bagent_core::{
-    ActOutcome, Action, Browser, Error, Locator, Postcondition, Result, Snapshot, SnapshotOpts,
-    Target, WaitCond,
+    ActOutcome, Action, Browser, Element, Error, Locator, Postcondition, Result, Snapshot,
+    SnapshotOpts, Target, WaitCond,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -479,6 +479,26 @@ impl Browser for CdpBrowser {
             url: self.url_now().await?,
             navigated: after != before,
         })
+    }
+
+    /// Resolves the target the way `act` will, then reads the live node.
+    async fn describe(&self, target: Option<&Target>) -> Result<Option<Element>> {
+        let mut st = self.state.lock().await;
+        let frames = self.frames(&mut st);
+        let cdp = self.cdp.as_ref();
+        let node = match target {
+            Some(t) => self.resolve(&mut st, &frames, t).await.map(Some),
+            None => act::focused(cdp, self.top.as_deref()).await,
+        };
+        let r = match node {
+            Ok(Some(n)) => act::describe_node(cdp, self.top.as_deref(), &n)
+                .await
+                .map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        self.release(&frames).await;
+        r
     }
 
     async fn read_text(&self, scope: Option<&Target>) -> Result<String> {

@@ -7,16 +7,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bagent_core::{
-    Action, Browser, Decision, Error, Flow, Locator, Postcondition, Snapshot, SnapshotOpts, Step,
-    Target, Tier,
+    Action, Browser, Error, Flow, Locator, Postcondition, Snapshot, SnapshotOpts, Step, Target,
+    Tier,
 };
 use bagent_flow::{
     FlowStore, HealHook, HealRequest, Healed, Outcome, ReplayError, Replayer, StoreError,
 };
-use bagent_guard::{AuditDecision, irreversible_reason};
+use bagent_guard::{Guard, Guarded, irreversible_reason};
 use bagent_llm::{ChatRequest, ChatResponse, Message, Part, Role, ToolSpec};
 
-use crate::guard::{Guard, Guarded, origin};
 use crate::prompt::{self, Choice};
 use crate::record::{
     derive_postcondition, fill_params, locators_for, template, url_pattern, vars_used, with_target,
@@ -194,9 +193,17 @@ impl Agent {
         }
     }
 
-    pub async fn run(&self, browser: &dyn Browser, task: &Task) -> Result<RunReport, AgentError> {
+    pub async fn run(
+        &self,
+        browser: Arc<dyn Browser>,
+        task: &Task,
+    ) -> Result<RunReport, AgentError> {
         let task_id = new_id(&task.name);
-        let g = Guarded::new(browser, &self.guard, &task_id);
+        let g = self
+            .guard
+            .clone()
+            .stop_on_captcha(true)
+            .wrap(browser, task_id);
         let mut steps = Vec::new();
         let mut metrics = Metrics::default();
         let report = |status, steps, metrics| RunReport {
@@ -264,7 +271,7 @@ impl Agent {
         })
     }
 
-    async fn snapshot(&self, g: &Guarded<'_>) -> bagent_core::Result<Snapshot> {
+    async fn snapshot(&self, g: &Guarded) -> bagent_core::Result<Snapshot> {
         g.snapshot(&interactive()).await
     }
 
@@ -278,12 +285,7 @@ impl Agent {
         Ok(found.into_iter().find(|f| f.name == task.name))
     }
 
-    async fn replay(
-        &self,
-        g: &Guarded<'_>,
-        task: &Task,
-        flow: Flow,
-    ) -> Result<RunReport, AgentError> {
+    async fn replay(&self, g: &Guarded, task: &Task, flow: Flow) -> Result<RunReport, AgentError> {
         let heal = AgentHeal {
             brain: self.brain.clone(),
             task: task.clone(),
@@ -298,13 +300,12 @@ impl Agent {
         let status = match result {
             Ok(rep) => match rep.outcome {
                 Outcome::Done => RunStatus::Done,
-                Outcome::Denied { step_index } => {
-                    if let Some(s) = flow.steps.get(step_index) {
-                        let o = origin(&g.url().await?);
-                        g.audit(&o, &s.action, AuditDecision::Denied, None)?;
-                    }
-                    RunStatus::Denied { step: step_index }
-                }
+                // The guard audited the deny.
+                Outcome::Denied { step_index } => RunStatus::Denied { step: step_index },
+                // A step the live guard asked about, and the user denied, fails to act.
+                Outcome::NeedsHeal(req) if g.user_denied() => RunStatus::Denied {
+                    step: req.step_index,
+                },
                 Outcome::NeedsHeal(req) => RunStatus::Failed {
                     reason: format!(
                         "step {} could not be healed: {}",
@@ -460,7 +461,7 @@ impl Brain {
     /// One plan step: choose, guard, act, verify; on failure retry, then escalate a tier.
     async fn step(
         &self,
-        g: &Guarded<'_>,
+        g: &Guarded,
         task: &Task,
         (i, n, goal): (usize, usize, &String),
         last: &mut Option<Step>,
@@ -510,21 +511,21 @@ impl Brain {
                     irreversible: false,
                     note: None,
                 };
-                let gate = irreversible_reason(&probe, last.as_ref(), Some(&before));
-                if let Some(reason) = &gate {
-                    let summary = summary(&action, info.as_ref().map(|i| i.name.as_str()));
-                    if g.confirm_action(&stored, summary, reason.clone()).await? == Decision::Deny {
+                // The guard judges the live element and asks; the recorded flag also keeps
+                // what the snapshot names say, so replay asks at least as often.
+                let gated = match g.act_judged(&fill_params(&action, &task.params)).await {
+                    Ok((_, gated)) => gated,
+                    Err(_) if g.user_denied() => {
                         return Ok(StepOut::Stop(RunStatus::Denied { step: i }));
                     }
-                }
-
-                if let Err(e) = g.act(&fill_params(&action, &task.params)).await {
-                    if matches!(e, Error::Denied(_)) {
-                        return Err(e);
+                    Err(e @ Error::Denied(_)) => return Err(e),
+                    Err(e) => {
+                        feedback = Some(format!("the action failed: {e}"));
+                        continue;
                     }
-                    feedback = Some(format!("the action failed: {e}"));
-                    continue;
-                }
+                };
+                let irreversible = gated.is_some()
+                    || irreversible_reason(&probe, last.as_ref(), Some(&before)).is_some();
                 // What has focus for a later Enter/Space, with its role even when unnamed.
                 let mut focus = probe;
                 focus.locators.extend(info.as_ref().map(|i| Locator {
@@ -541,6 +542,16 @@ impl Brain {
                     Some(pc) => g.check(&fill_params(pc, &task.params)).await?,
                     None => self.verify(task, &label, &after, metrics).await,
                 };
+                if !ok && gated.is_some() {
+                    // It already ran with the user's approval; trying again could submit or
+                    // pay twice. Replay stops the same way.
+                    return Ok(StepOut::Stop(RunStatus::Failed {
+                        reason: format!(
+                            "step {label}: the approved action ran but its effect did not show; \
+                             not retried"
+                        ),
+                    }));
+                }
                 if !ok {
                     feedback = Some("the action ran but the step's effect did not show".into());
                     continue;
@@ -549,7 +560,7 @@ impl Brain {
                     action: stored,
                     locators,
                     postcondition: post,
-                    irreversible: gate.is_some(),
+                    irreversible,
                     note: Some(goal.clone()),
                 }))));
             }
@@ -678,7 +689,7 @@ impl HealHook for AgentHeal {
 }
 
 /// Maps a guard refusal to a run status: captcha -> handover, allowlist/vault -> blocked.
-fn stop_for(g: &Guarded<'_>, e: Error) -> Result<RunStatus, AgentError> {
+fn stop_for(g: &Guarded, e: Error) -> Result<RunStatus, AgentError> {
     if let Some(kind) = g.captcha() {
         return Ok(RunStatus::Handover {
             reason: format!("{kind:?} on the page; please take over"),
@@ -694,19 +705,6 @@ fn interactive() -> SnapshotOpts {
     SnapshotOpts {
         interactive: true,
         ..SnapshotOpts::default()
-    }
-}
-
-/// e.g. `click "Submit application"`, for the confirmation prompt.
-fn summary(action: &Action, name: Option<&str>) -> String {
-    let kind = serde_json::to_value(action)
-        .ok()
-        .and_then(|v| v["action"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    match (action, name) {
-        (Action::Press { key }, _) => format!("press {key:?}"),
-        (_, Some(n)) if !n.is_empty() => format!("{kind} {n:?}"),
-        _ => kind,
     }
 }
 

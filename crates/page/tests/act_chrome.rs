@@ -563,3 +563,104 @@ async fn same_process_and_out_of_process_iframes() {
         .await;
     }
 }
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn describe_reads_the_live_element() {
+    let e = open().await;
+    e.go("guard.html").await;
+    let d = |sel: &'static str| {
+        let b = &e.b;
+        async move { b.describe(Some(&css(sel))).await.unwrap().unwrap() }
+    };
+    let go = d("#go").await;
+    assert_eq!(
+        (go.role.as_str(), go.name.as_str()),
+        ("button", "Place order")
+    );
+    assert!(go.submits && go.in_form && go.tag == "button");
+    // Top-document nodes leave the origin to the guard (the page URL).
+    assert_eq!(go.origin, None);
+    // A filled value never shows up in a description.
+    e.act(Action::Fill {
+        target: css("#email"),
+        value: "secret@x.test".into(),
+    })
+    .await
+    .unwrap();
+    let email = d("#email").await;
+    assert!(!format!("{email:?}").contains("secret"), "{email:?}");
+    // aria-label wins the name; the visible text is kept for the guard.
+    let later = d("#later").await;
+    assert_eq!(later.name, "Next");
+    assert_eq!(later.text, "Pay $20");
+    assert!(!later.submits);
+    // A clickable div has no role; its text names it.
+    let pay = d("#pay").await;
+    assert_eq!((pay.role.as_str(), pay.name.as_str()), ("", "Pay now"));
+    let q = d("#q").await;
+    assert!(q.search && !q.in_form);
+    // Renamed after any snapshot: describe sees the new name.
+    e.eval("document.querySelector('#rename').textContent = 'Delete account'")
+        .await;
+    assert_eq!(d("#rename").await.name, "Delete account");
+    // A target that does not resolve is an error, not a guess.
+    assert!(e.b.describe(Some(&css("#nope"))).await.is_err());
+
+    // Focus: nothing focused is the body; then the clicked field.
+    e.eval("document.activeElement.blur()").await;
+    let f = e.b.describe(None).await.unwrap().unwrap();
+    assert_eq!(f.tag, "body");
+    e.act(Action::Click {
+        target: css("#email"),
+    })
+    .await
+    .unwrap();
+    let f = e.b.describe(None).await.unwrap().unwrap();
+    assert_eq!((f.role.as_str(), f.name.as_str()), ("textbox", "Email"));
+    assert!(f.in_form);
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn describe_follows_focus_into_frames() {
+    let e = open().await;
+    e.go("frames.html").await;
+    let in_frame = |who: &str| Locator {
+        css: Some("#btn".into()),
+        frame_url_pattern: Some(format!("*who={who}")),
+        ..Locator::default()
+    };
+    e.until(Postcondition::ElementPresent(in_frame("oop")))
+        .await;
+    // Same-process frame: focus is followed into it.
+    e.act(Action::Click {
+        target: in_frame("same").into(),
+    })
+    .await
+    .unwrap();
+    let f = e.b.describe(None).await.unwrap().unwrap();
+    assert_eq!(
+        (f.tag.as_str(), f.name.as_str()),
+        ("button", "Inner button")
+    );
+    // Out-of-process frame: the page only sees the <iframe>; the guard falls back.
+    e.act(Action::Click {
+        target: in_frame("oop").into(),
+    })
+    .await
+    .unwrap();
+    let f = e.b.describe(None).await.unwrap().unwrap();
+    assert_eq!(f.tag, "iframe");
+    // A target inside the out-of-process frame is described in its own session.
+    let t =
+        e.b.describe(Some(&in_frame("oop").into()))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(t.name, "Inner button");
+    let other = t
+        .origin
+        .expect("an out-of-process frame reports its own origin");
+    assert_ne!(other, e.base);
+}

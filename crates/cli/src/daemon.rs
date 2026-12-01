@@ -258,8 +258,8 @@ fn spawn_daemon() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guarded::tests::{FakeBrowser, Fixed, temp_dir};
     use crate::service::Parts;
+    use crate::testkit::{FakeBrowser, Fixed, temp_dir};
     use bagent_core::Decision;
     use bagent_flow::FlowStore;
     use bagent_guard::{AuditLog, Vault};

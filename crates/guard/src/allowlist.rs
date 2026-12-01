@@ -1,8 +1,9 @@
 use bagent_core::{Action, Error, Result};
 use url::Url;
 
-/// Per-task origin allowlist. Empty means no restriction; once any pattern is set, every
-/// origin not matching one is denied, as are non-http(s) URLs.
+/// Per-task origin allowlist. Non-http(s) URLs (`file:`, `chrome:`, `view-source:`, ...) are
+/// always denied, except `about:blank` while unrestricted. Empty means any http(s) origin;
+/// once any pattern is set, every origin not matching one is denied.
 ///
 /// Patterns: `example.com` (that host, http or https, default port), `*.example.com` (any
 /// subdomain, not the apex), or a full origin like `https://example.com:8443` (exact).
@@ -40,14 +41,14 @@ impl OriginAllowlist {
     }
 
     pub fn allows(&self, url: &str) -> bool {
-        if !self.is_restricted() {
-            return true;
-        }
         let Ok(u) = Url::parse(url) else {
             return false;
         };
         if !matches!(u.scheme(), "http" | "https") {
-            return false;
+            return !self.is_restricted() && u.as_str() == "about:blank";
+        }
+        if !self.is_restricted() {
+            return true;
         }
         let Some(host) = u.host_str().map(normalize_host) else {
             return false;
@@ -138,10 +139,30 @@ mod tests {
     }
 
     #[test]
-    fn empty_allows_everything() {
+    fn empty_allows_every_http_origin() {
         let l = OriginAllowlist::default();
         assert!(!l.is_restricted());
         assert!(l.allows("https://anything.test/x"));
+        assert!(l.allows("http://127.0.0.1:8080/"));
+        assert!(l.allows("about:blank"));
+    }
+
+    #[test]
+    fn non_http_schemes_are_denied_even_when_unrestricted() {
+        let l = OriginAllowlist::default();
+        for url in [
+            "file:///Users/me/.ssh/id_rsa",
+            "chrome://settings/passwords",
+            "view-source:https://x.test/",
+            "javascript:alert(1)",
+            "data:text/html,<b>x</b>",
+            "about:config",
+            "not a url",
+        ] {
+            assert!(!l.allows(url), "{url}");
+            let go = Action::Navigate { url: url.into() };
+            assert!(l.check_action("https://x.test/", &go).is_err(), "{url}");
+        }
     }
 
     #[test]

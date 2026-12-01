@@ -151,8 +151,12 @@ async fn snapshot_act_and_save_against_chrome() {
 
     let r = call(&c, "attach", json!({"ws_url": chrome.ws_url()})).await;
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
-    let page = "data:text/html,<title>t</title><form onsubmit='document.title=\"sent\";return false'>\
-                <label>Name <input name=n></label><button>Submit</button></form>";
+    // Over http: the guard refuses `data:` and other non-http(s) URLs.
+    let page = serve_html(
+        "<title>t</title><form onsubmit='document.title=\"sent\";return false'>\
+         <label>Name <input name=n></label><button>Submit</button></form>",
+    )
+    .await;
     let r = call(&c, "navigate", json!({"url": page})).await;
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
 
@@ -188,6 +192,27 @@ async fn snapshot_act_and_save_against_chrome() {
     let r = call(&c, "flow_list", json!({})).await;
     assert!(text(&r).contains("\"name\":\"form\""), "{}", text(&r));
     c.cancel().await.unwrap();
+}
+
+/// Serves `body` as HTML on 127.0.0.1 for the rest of the test; returns its URL.
+async fn serve_html(body: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut buf = vec![0; 4096];
+            let _ = s.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(body.as_bytes()).await;
+        }
+    });
+    url
 }
 
 /// The `eN` ref on the first snapshot line containing `needle`.

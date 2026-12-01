@@ -65,7 +65,8 @@ export type PopupRequest =
   | { kind: "attach_tab"; tabId: number }
   | { kind: "detach_tab" }
   | { kind: "set_port"; port: number }
-  | { kind: "forget_pairing" };
+  | { kind: "forget_pairing" }
+  | { kind: "confirm_code"; code: string };
 
 export interface PopupState {
   status: ConnStatus;
@@ -96,6 +97,9 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
     case "set_port":
       await chrome.storage.local.set({ port: req.port });
       conn.connect(relayUrl(req.port));
+      break;
+    case "confirm_code":
+      await router.confirmPairCode(req.code);
       break;
     case "forget_pairing":
       await router.forgetPairing();

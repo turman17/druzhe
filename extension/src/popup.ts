@@ -22,6 +22,11 @@ async function render(s: PopupState): Promise<void> {
   $("status").dataset.state = s.status;
   $("pair").hidden = s.pairCode === undefined;
   $("code").textContent = s.pairCode ?? "";
+  const code = s.pairCode;
+  $("matches").onclick = () => {
+    $("error").textContent = "";
+    if (code !== undefined) request({ kind: "confirm_code", code });
+  };
   const port = $<HTMLInputElement>("port");
   if (document.activeElement !== port) port.value = String(s.port);
 

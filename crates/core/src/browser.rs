@@ -29,10 +29,40 @@ pub struct ActOutcome {
     pub navigated: bool,
 }
 
+/// The live element an action would act on, read from the page at act time. The guard judges
+/// this, never names a caller wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Element {
+    /// Accessibility role, e.g. `button`, `textbox`; empty when the node has none.
+    pub role: String,
+    /// Accessible name, else the visible text; empty when it has neither.
+    pub name: String,
+    /// Visible text (or an input's value), trimmed and capped.
+    #[serde(default)]
+    pub text: String,
+    /// Lowercase tag name, e.g. `button`, `input`, `body`.
+    pub tag: String,
+    /// Activating it submits a form (a submit button or input).
+    pub submits: bool,
+    /// It belongs to a `<form>`.
+    pub in_form: bool,
+    /// A search field: `type=search`, or inside a `role=search` landmark.
+    pub search: bool,
+    /// Origin of the document the element is in (an iframe's own), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
 #[async_trait]
 pub trait Browser: Send + Sync {
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot>;
     async fn act(&self, action: &Action) -> Result<ActOutcome>;
+    /// The element `target` resolves to right now, or the focused element when `None`.
+    /// `Ok(None)` means it cannot be told (callers fail closed); an error means the target
+    /// does not resolve, so acting on it would fail too.
+    async fn describe(&self, _target: Option<&Target>) -> Result<Option<Element>> {
+        Ok(None)
+    }
     /// Visible text of the page, or of `scope` when given.
     async fn read_text(&self, scope: Option<&Target>) -> Result<String>;
     async fn url(&self) -> Result<String>;

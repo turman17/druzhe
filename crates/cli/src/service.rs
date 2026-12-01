@@ -9,11 +9,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_cdp::{CdpTransport, WsTransport};
-use bagent_core::{Browser, Confirm, Flow, Snapshot, SnapshotOpts, Step, Target};
+use bagent_core::{Browser, Confirm, Flow, Snapshot, SnapshotOpts, Target};
 use bagent_flow::{FlowStore, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
-    AuditDecision, AuditEntry, AuditLog, ChannelConfirm, NativeDialogConfirm, OriginAllowlist,
-    PendingConfirm, TtyConfirm, Vault, detect_captcha, irreversible_reason, wrap_untrusted,
+    AuditLog, ChannelConfirm, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, PendingConfirm,
+    TtyConfirm, Vault, VaultGrants, detect_captcha, irreversible_reason, wrap_untrusted,
 };
 use bagent_page::CdpBrowser;
 use bagent_relay::{ExtRelay, RelayConfig};
@@ -24,7 +24,6 @@ use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::{ConfirmChain, PairingSlot};
 use crate::connect::{self, Tab};
-use crate::guarded::Guarded;
 
 /// Where a command streams progress events (`bagent run` steps) to the client.
 pub type Events = mpsc::UnboundedSender<Value>;
@@ -85,6 +84,10 @@ pub struct Service {
     pairing: Arc<PairingSlot>,
     conn: tokio::sync::Mutex<Option<Conn>>,
     last: Arc<Mutex<Option<Snapshot>>>,
+    /// Approvals of profile keys on sites they are not bound to.
+    grants: Arc<VaultGrants>,
+    /// The dashboard's port, when this process serves one; off limits to the agent.
+    ui_port: Mutex<Option<u16>>,
     confirm_queue: Mutex<Option<mpsc::Receiver<PendingConfirm>>>,
     listening: Arc<AtomicBool>,
     active: Mutex<Instant>,
@@ -107,6 +110,8 @@ impl Service {
             pairing: Arc::new(PairingSlot::new(PAIR_WAIT)),
             conn: tokio::sync::Mutex::new(None),
             last: Arc::default(),
+            grants: Arc::new(VaultGrants::in_memory()),
+            ui_port: Mutex::new(None),
             confirm_queue: Mutex::new(None),
             listening: Arc::default(),
             active: Mutex::new(Instant::now()),
@@ -149,6 +154,9 @@ impl Service {
             confirm,
         });
         svc.listening = listening;
+        svc.grants = Arc::new(VaultGrants::load(
+            &svc.paths.data_dir.join("vault-grants.json"),
+        )?);
         *lock(&svc.confirm_queue) = Some(rx);
         if svc.config.chrome.mode != ChromeMode::Direct {
             let mut rc = RelayConfig::new(svc.paths.relay_token());
@@ -260,7 +268,7 @@ impl Service {
             }
             Command::Snapshot { opts } => self.snapshot(&opts).await,
             Command::Act { step, allow } => {
-                let g = self.guarded(task_id(id, "act"), &allow, true).await?;
+                let g = self.guarded(task_id(id, "act"), &allow).await?;
                 let out = g.act(&step).await?;
                 if out.navigated {
                     *lock(&self.last) = None;
@@ -410,6 +418,9 @@ impl Service {
             (None, Source::Extension) => self.relay()?.clone(),
         };
         let tabs = self.list_tabs(&source, cdp.as_ref()).await?;
+        // Our own dashboard and relay pages are never attached (the model could approve
+        // its own confirmations there).
+        let tabs = self.visible(tabs);
         let tab = connect::pick_tab(&tabs, a.tab.as_deref())?.clone();
         let (page, session) = match &source {
             Source::Direct(_) => {
@@ -459,7 +470,7 @@ impl Service {
         let (Some(source), Some(cdp)) = (&c.source, &c.cdp) else {
             bail!("tab listing needs a Chrome connection; run `bagent attach`");
         };
-        let mut tabs = self.list_tabs(source, cdp.as_ref()).await?;
+        let mut tabs = self.visible(self.list_tabs(source, cdp.as_ref()).await?);
         let current = c.tab.as_ref().map(|t| t.id.clone());
         for t in &mut tabs {
             t.active = Some(&t.id) == current.as_ref();
@@ -503,29 +514,62 @@ impl Service {
         self.confirm.clone()
     }
 
-    /// A guarded browser for one task. `allow` overrides the config allowlist when non-empty.
-    pub async fn guarded(&self, task: String, allow: &[String], classify: bool) -> Result<Guarded> {
+    /// Tells the guard which port the dashboard serves on, so the agent never reaches it.
+    pub fn set_ui_port(&self, port: u16) {
+        *lock(&self.ui_port) = Some(port);
+    }
+
+    /// Loopback ports of our own services: the dashboard (this process's, or the one
+    /// `bagent ui` announced) and the extension relay.
+    fn off_limits(&self) -> Vec<u16> {
+        let relay = self.relay.as_ref().map(|r| r.local_addr().port());
+        let announced = std::fs::read_to_string(self.paths.ui_port_file())
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok());
+        let mine = *lock(&self.ui_port);
+        mine.into_iter().chain(announced).chain(relay).collect()
+    }
+
+    /// `tabs` without our own dashboard and relay pages.
+    fn visible(&self, tabs: Vec<Tab>) -> Vec<Tab> {
+        let ports = self.off_limits();
+        tabs.into_iter()
+            .filter(|t| !bagent_guard::is_local_service(&t.url, &ports))
+            .collect()
+    }
+
+    /// The guard rules every client shares. `allow` overrides the config allowlist when
+    /// non-empty.
+    pub fn guard(&self, allow: &[String]) -> Result<Guard> {
         let patterns = if allow.is_empty() {
             &self.config.guard.allowlist
         } else {
             allow
         };
-        Ok(Guarded::new(
-            self.browser().await?,
-            self.vault.clone(),
-            OriginAllowlist::new(patterns)?,
-            self.audit.clone(),
-            self.confirm.clone(),
-            task,
-            classify,
-            self.last.clone(),
-        ))
+        Ok(Guard::new(self.confirm.clone())
+            .allowlist(OriginAllowlist::new(patterns)?)
+            .vault(self.vault.clone())
+            .grants(self.grants.clone())
+            .audit(self.audit.clone())
+            .off_limits(self.off_limits()))
     }
 
-    /// A snapshot of the attached tab, kept for naming refs in later confirmations. A dropped
-    /// connection is reset so the next call reconnects.
+    /// A guarded browser for one task.
+    pub async fn guarded(&self, task: String, allow: &[String]) -> Result<Guarded> {
+        Ok(self.guard(allow)?.wrap(self.browser().await?, task))
+    }
+
+    /// A snapshot of the attached tab, kept for diffs and recording. A dropped connection is
+    /// reset so the next call reconnects.
     pub async fn take_snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
-        let res = async { Ok(self.browser().await?.snapshot(opts).await?) }.await;
+        let res = async {
+            Ok(self
+                .guarded("snapshot".into(), &[])
+                .await?
+                .snapshot(opts)
+                .await?)
+        }
+        .await;
         let s = self.reset_on_disconnect(res).await?;
         *lock(&self.last) = Some(s.clone());
         Ok(s)
@@ -534,7 +578,7 @@ impl Service {
     /// The page URL and its visible text (or of `target`), not yet fenced.
     pub async fn read_raw(&self, target: Option<&Target>) -> Result<(String, String)> {
         let res = async {
-            let b = self.browser().await?;
+            let b = self.guarded("read".into(), &[]).await?;
             Ok((b.url().await?, b.read_text(target).await?))
         }
         .await;
@@ -628,9 +672,7 @@ impl Service {
         // Replayer classifies each step against the live snapshot, so imported or hand-edited
         // flows that lack the irreversible flag still confirm before a submit.
         let flow = self.flow(name).await?;
-        let g = self
-            .guarded(format!("flow:{}", flow.name), allow, false)
-            .await?;
+        let g = self.guarded(format!("flow:{}", flow.name), allow).await?;
         let (run_id, cancel) = self.start_run(request_id);
         let g = Arc::new(g.for_run(run_id.clone(), cancel));
         let res = replay(g.clone(), self.store.clone(), flow.clone(), vars).await;
@@ -655,10 +697,10 @@ impl Service {
         });
         match report.outcome {
             Outcome::Done => v["outcome"] = json!("done"),
+            // The guard audited the deny.
             Outcome::Denied { step_index } => {
                 v["outcome"] = json!("denied");
                 v["step_index"] = json!(step_index);
-                self.audit_denied(&g, &flow.steps[step_index]).await;
             }
             Outcome::NeedsHeal(req) => {
                 v["outcome"] = json!("needs_heal");
@@ -673,15 +715,6 @@ impl Service {
             v["outcome"] = json!("cancelled");
         }
         Ok(v)
-    }
-
-    async fn audit_denied(&self, g: &Guarded, step: &Step) {
-        let url = g.url().await.unwrap_or_default();
-        let e = AuditEntry::now(&g.task_id, &url, &step.action, AuditDecision::Denied)
-            .with_reason("user denied during replay");
-        if let Err(err) = self.audit.record(&e) {
-            tracing::error!("audit log: {err}");
-        }
     }
 }
 
@@ -732,8 +765,8 @@ fn is_disconnect(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guarded::tests::{FakeBrowser, Fixed, audit_lines, temp_dir};
-    use bagent_core::{Action, Decision, Locator, Ref};
+    use crate::testkit::{FakeBrowser, Fixed, audit_lines, temp_dir};
+    use bagent_core::{Action, Decision, Locator, Ref, Step};
     use std::sync::atomic::AtomicUsize;
 
     async fn svc(name: &str, decision: Decision) -> (Service, Arc<FakeBrowser>, Paths) {
@@ -793,6 +826,41 @@ mod tests {
             updated_at: 1,
         };
         serde_json::to_string(&f).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_tab_is_hidden_and_unreachable() {
+        // H5: the model attached to the dashboard tab and approved its own confirmation.
+        let (s, fake, _) = svc("fence", Decision::Approve).await;
+        s.set_ui_port(48123);
+        // Another process's dashboard, announced in the runtime dir.
+        std::fs::create_dir_all(&s.paths.runtime_dir).unwrap();
+        std::fs::write(s.paths.ui_port_file(), "48124\n").unwrap();
+        let tab = |id: &str, url: &str| Tab {
+            id: id.into(),
+            url: url.into(),
+            title: String::new(),
+            active: false,
+        };
+        let shown = s.visible(vec![
+            tab("1", "http://127.0.0.1:48123/#token=t"),
+            tab("2", "http://localhost:48123/runs"),
+            tab("3", "https://shop.test/"),
+            tab("4", "http://127.0.0.1:48124/"),
+        ]);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, "3");
+
+        let go = json!({"id": "1", "action": "act",
+                        "step": {"action": "navigate", "url": "http://127.0.0.1:48123/"}});
+        assert!(!call(&s, go).await.success);
+        *fake.url.lock().unwrap() = "http://127.0.0.1:48123/#token=t".into();
+        let click = json!({"id": "2", "action": "act",
+                           "step": {"action": "click", "target": {"ref": "e1"}}});
+        assert!(!call(&s, click).await.success);
+        assert!(s.take_snapshot(&SnapshotOpts::default()).await.is_err());
+        assert!(s.read_raw(None).await.is_err());
+        assert!(fake.acts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

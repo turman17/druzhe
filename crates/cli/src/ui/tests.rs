@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
-use crate::guarded::tests::{FakeBrowser, temp_dir};
 use crate::service::Parts;
+use crate::testkit::{FakeBrowser, temp_dir};
 
 const PORT: u16 = 4741;
 const TOKEN: &str = "t0k3n";

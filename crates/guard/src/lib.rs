@@ -8,13 +8,17 @@ mod audit;
 mod captcha;
 mod classify;
 mod confirm;
+mod guarded;
 mod untrusted;
 mod vault;
 
 pub use allowlist::OriginAllowlist;
 pub use audit::{AuditDecision, AuditEntry, AuditLog};
 pub use captcha::{CaptchaKind, detect_captcha};
-pub use classify::{irreversible_reason, is_irreversible_text};
-pub use confirm::{ChannelConfirm, NativeDialogConfirm, PendingConfirm, TtyConfirm};
+pub use classify::{element_label, irreversible_reason, is_irreversible_text, live_reason};
+pub use confirm::{
+    ChannelConfirm, NativeDialogConfirm, PendingConfirm, TtyConfirm, clean, message,
+};
+pub use guarded::{Guard, Guarded, is_local_service, origin, summary};
 pub use untrusted::wrap_untrusted;
-pub use vault::{Resolved, Vault};
+pub use vault::{Resolved, Vault, VaultGrants, action_placeholders, placeholders};

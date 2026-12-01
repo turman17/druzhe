@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 const TITLE: &str = "browser-agent";
 
 /// Page-derived text can carry terminal escapes or bidi overrides that disguise the prompt.
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     s.chars()
         .map(|c| {
             let invisible = matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
@@ -19,7 +19,8 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
-fn message(req: &ConfirmRequest) -> String {
+/// The confirmation text every channel shows, cleaned of page-controlled escapes.
+pub fn message(req: &ConfirmRequest) -> String {
     format!(
         "{TITLE} needs your confirmation\n\nAction: {}\nSite: {}\nReason: {}",
         clean(&req.summary),

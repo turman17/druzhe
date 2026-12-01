@@ -11,8 +11,8 @@ use bagent_agent::{
     Agent, AgentOpts, Caps, Guard, Model, Router, RunReport, RunStatus, Screenshot, Task,
 };
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Flow, Locator, Postcondition,
-    Ref, RefInfo, Snapshot, SnapshotOpts, Step, Target, Tier,
+    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Flow, Locator,
+    Postcondition, Ref, RefInfo, Snapshot, SnapshotOpts, Step, Target, Tier,
 };
 use bagent_flow::{FlowStore, HealHook, HealRequest};
 use bagent_guard::{AuditLog, OriginAllowlist, Vault};
@@ -168,6 +168,7 @@ struct FakeBrowser {
     deaf: bool,
     values: Mutex<HashMap<String, String>>,
     acts: Mutex<Vec<Action>>,
+    focus: Mutex<Option<Element>>,
 }
 
 impl FakeBrowser {
@@ -180,7 +181,35 @@ impl FakeBrowser {
             deaf: false,
             values: Mutex::default(),
             acts: Mutex::default(),
+            focus: Mutex::default(),
         }
+    }
+    /// The live element: the ref's snapshot entry, or the ref a locator matches.
+    fn element(&self, t: &Target) -> Option<Element> {
+        let s = self.current();
+        let info = match t {
+            Target::Ref(r) => s.get(*r).cloned(),
+            Target::Locator(l) => s
+                .refs
+                .iter()
+                .find(|i| {
+                    l.role.as_ref().is_none_or(|r| *r == i.role)
+                        && l.name.as_ref().or(l.label.as_ref()) == Some(&i.name)
+                })
+                .cloned(),
+        }?;
+        Some(Element {
+            tag: if info.role == "button" {
+                "button"
+            } else {
+                "input"
+            }
+            .into(),
+            role: info.role,
+            name: info.name,
+            in_form: true,
+            ..Element::default()
+        })
     }
     fn click(mut self, name: &str, to: &str) -> Self {
         self.clicks.insert(name.into(), to.into());
@@ -218,6 +247,9 @@ impl Browser for FakeBrowser {
     }
     async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
         self.acts.lock().unwrap().push(action.clone());
+        if let Some(t) = action.target() {
+            *self.focus.lock().unwrap() = self.element(t);
+        }
         let before = self.url.lock().unwrap().clone();
         match action {
             Action::Navigate { url } => *self.url.lock().unwrap() = url.clone(),
@@ -249,6 +281,12 @@ impl Browser for FakeBrowser {
         Ok(ActOutcome {
             navigated: url != before,
             url,
+        })
+    }
+    async fn describe(&self, t: Option<&Target>) -> bagent_core::Result<Option<Element>> {
+        Ok(match t {
+            Some(t) => self.element(t),
+            None => self.focus.lock().unwrap().clone(),
         })
     }
     async fn read_text(&self, _: Option<&Target>) -> bagent_core::Result<String> {
@@ -316,7 +354,8 @@ impl Screenshot for Shot {
     }
 }
 
-const PROFILE: &str = r#"name = "Ada Secretname""#;
+/// Bound to the test site, so filling it there needs no approval.
+const PROFILE: &str = r#"name = { value = "Ada Secretname", origins = ["jobs.test"] }"#;
 
 fn opts() -> AgentOpts {
     AgentOpts {
@@ -365,7 +404,8 @@ async fn plans_executes_verifies_and_records_a_flow() {
     let (agent, store) = agent(&llm, confirm.clone()).await;
     let b = apply_browser();
 
-    let r = agent.run(&b, &apply_task()).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &apply_task()).await.unwrap();
 
     assert_eq!(r.status, RunStatus::Done);
     assert!(!r.replayed);
@@ -417,7 +457,8 @@ async fn vault_values_reach_the_browser_but_never_the_model() {
     let llm = ScriptedLlm::new(&apply_script());
     let (agent, store) = agent(&llm, Answer::new(Decision::Approve)).await;
     let b = apply_browser();
-    agent.run(&b, &apply_task()).await.unwrap();
+    let b = Arc::new(b);
+    agent.run(b.clone(), &apply_task()).await.unwrap();
 
     assert!(
         b.acts()
@@ -433,7 +474,10 @@ async fn vault_values_reach_the_browser_but_never_the_model() {
 async fn page_text_is_fenced_and_prompts_are_cache_friendly() {
     let llm = ScriptedLlm::new(&apply_script());
     let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;
-    agent.run(&apply_browser(), &apply_task()).await.unwrap();
+    agent
+        .run(Arc::new(apply_browser()), &apply_task())
+        .await
+        .unwrap();
 
     let reqs = llm.requests();
     let exec: Vec<_> = reqs.iter().filter(|r| r.model == CHEAP).collect();
@@ -453,12 +497,16 @@ async fn a_saved_flow_replays_with_zero_llm_calls() {
     let llm = ScriptedLlm::new(&apply_script());
     let confirm = Answer::new(Decision::Approve);
     let (agent, _) = agent(&llm, confirm.clone()).await;
-    agent.run(&apply_browser(), &apply_task()).await.unwrap();
+    agent
+        .run(Arc::new(apply_browser()), &apply_task())
+        .await
+        .unwrap();
     let calls = llm.requests().len();
 
     let b = apply_browser();
+    let b = Arc::new(b);
     let r = agent
-        .run(&b, &apply_task().param("email", "bob@x.test"))
+        .run(b.clone(), &apply_task().param("email", "bob@x.test"))
         .await
         .unwrap();
 
@@ -506,8 +554,9 @@ async fn flow_can_be_picked_by_name() {
         .await
         .unwrap();
     let b = FakeBrowser::new(FORM, vec![form()]);
+    let b = Arc::new(b);
     let r = agent
-        .run(&b, &Task::new("x", "show tips").flow("tips"))
+        .run(b.clone(), &Task::new("x", "show tips").flow("tips"))
         .await
         .unwrap();
     assert_eq!(r.status, RunStatus::Done);
@@ -540,8 +589,12 @@ async fn failed_step_escalates_cheap_then_top_then_vision() {
         })
         .screenshot(Arc::new(Shot));
     let b = FakeBrowser::new(FORM, vec![form()]);
+    let b = Arc::new(b);
     let r = agent
-        .run(&b, &Task::new("t", "fill").param("email", "a@x.test"))
+        .run(
+            b.clone(),
+            &Task::new("t", "fill").param("email", "a@x.test"),
+        )
         .await
         .unwrap();
 
@@ -571,7 +624,8 @@ async fn gives_up_after_the_last_tier() {
     ]);
     let (agent, store) = agent(&llm, Answer::new(Decision::Approve)).await;
     let b = FakeBrowser::new(FORM, vec![form()]);
-    let r = agent.run(&b, &Task::new("t", "fill")).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &Task::new("t", "fill")).await.unwrap();
     // Two tiers (no vision model), max_retries 1 => two attempts each.
     assert!(
         matches!(r.status, RunStatus::Failed { .. }),
@@ -598,7 +652,8 @@ async fn a_failed_structural_check_retries_then_escalates() {
     let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;
     let mut b = FakeBrowser::new(FORM, vec![form()]);
     b.deaf = true;
-    let r = agent.run(&b, &Task::new("t", "fill")).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &Task::new("t", "fill")).await.unwrap();
     assert_eq!(llm.models(), vec![TOP, CHEAP, CHEAP, TOP, TOP]);
     let RunStatus::Failed { reason } = r.status else {
         panic!("{:?}", r.status)
@@ -607,11 +662,44 @@ async fn a_failed_structural_check_retries_then_escalates() {
 }
 
 #[tokio::test]
+async fn approved_submit_without_a_visible_effect_is_never_retried() {
+    // L17: the step used to retry, and the model could submit again.
+    let mut script = apply_script();
+    script.extend([
+        (
+            "verdict",
+            json!({"ok": false, "reason": "still on the form"}),
+        ),
+        ("click", json!({"ref": "e3"})),
+        ("verdict", json!({"ok": true, "reason": "done"})),
+    ]);
+    let llm = ScriptedLlm::new(&script);
+    let confirm = Answer::new(Decision::Approve);
+    let (agent, store) = agent(&llm, confirm.clone()).await;
+    // The submit click goes nowhere.
+    let b = Arc::new(FakeBrowser::new("about:blank", vec![form(), thanks()]));
+    let r = agent.run(b.clone(), &apply_task()).await.unwrap();
+    let RunStatus::Failed { reason } = r.status else {
+        panic!("{:?}", r.status)
+    };
+    assert!(reason.contains("not retried"), "{reason}");
+    let clicks = b
+        .acts()
+        .iter()
+        .filter(|a| matches!(a, Action::Click { .. }))
+        .count();
+    assert_eq!(clicks, 1);
+    assert_eq!(confirm.asked(), 1);
+    assert!(store.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn denied_submit_stops_before_acting() {
     let llm = ScriptedLlm::new(&apply_script());
     let (agent, store) = agent(&llm, Answer::new(Decision::Deny)).await;
     let b = apply_browser();
-    let r = agent.run(&b, &apply_task()).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &apply_task()).await.unwrap();
     assert_eq!(r.status, RunStatus::Denied { step: 2 });
     assert!(!b.acts().iter().any(|a| matches!(a, Action::Click { .. })));
     assert!(store.list().await.unwrap().is_empty());
@@ -628,7 +716,11 @@ async fn enter_after_typing_in_a_form_is_gated_as_submit() {
     let (agent, _) = agent(&llm, confirm.clone()).await;
     let mut b = FakeBrowser::new(FORM, vec![form(), thanks()]);
     b.enter = Some(THANKS.into());
-    let r = agent.run(&b, &Task::new("t", "apply")).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent
+        .run(b.clone(), &Task::new("t", "apply"))
+        .await
+        .unwrap();
     assert_eq!(confirm.asked(), 1);
     assert_eq!(r.status, RunStatus::Denied { step: 1 });
     assert!(!b.acts().iter().any(|a| matches!(a, Action::Press { .. })));
@@ -640,7 +732,11 @@ async fn captcha_hands_over_without_calling_a_model() {
     let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;
     let page = snap(FORM, vec![], "- text \"Verify you are human\"\n");
     let b = FakeBrowser::new(FORM, vec![page]);
-    let r = agent.run(&b, &Task::new("t", "apply")).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent
+        .run(b.clone(), &Task::new("t", "apply"))
+        .await
+        .unwrap();
     assert!(
         matches!(r.status, RunStatus::Handover { .. }),
         "{:?}",
@@ -660,7 +756,8 @@ async fn allowlist_blocks_other_origins() {
         .allowlist(OriginAllowlist::new(["jobs.test"]).unwrap());
     let agent = Agent::new(router(&llm), guard, store).opts(opts());
     let b = FakeBrowser::new(FORM, vec![form()]);
-    let r = agent.run(&b, &Task::new("t", "go")).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &Task::new("t", "go")).await.unwrap();
     assert!(
         matches!(r.status, RunStatus::Blocked { .. }),
         "{:?}",
@@ -678,7 +775,8 @@ async fn model_verifies_only_when_there_is_no_structural_postcondition() {
     ]);
     let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;
     let b = FakeBrowser::new(FORM, vec![form()]);
-    let r = agent.run(&b, &Task::new("t", "tips")).await.unwrap();
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &Task::new("t", "tips")).await.unwrap();
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(llm.models(), vec![TOP, CHEAP, CHEAP]);
     assert_eq!(r.steps[0].postcondition, None);
@@ -688,7 +786,10 @@ async fn model_verifies_only_when_there_is_no_structural_postcondition() {
 async fn metrics_count_calls_tokens_and_cost() {
     let llm = ScriptedLlm::new(&apply_script());
     let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;
-    let r: RunReport = agent.run(&apply_browser(), &apply_task()).await.unwrap();
+    let r: RunReport = agent
+        .run(Arc::new(apply_browser()), &apply_task())
+        .await
+        .unwrap();
     assert_eq!(r.metrics.llm_calls, 4);
     assert_eq!(r.metrics.usage.cache_read_tokens, 4000);
     assert_eq!(r.metrics.tokens(), 4 * 1110);
@@ -721,7 +822,10 @@ async fn every_action_is_audited_with_placeholders() {
         .vault(Vault::from_toml(PROFILE).unwrap())
         .audit(AuditLog::open(&path).unwrap());
     let agent = Agent::new(router(&llm), guard, store).opts(opts());
-    agent.run(&apply_browser(), &apply_task()).await.unwrap();
+    agent
+        .run(Arc::new(apply_browser()), &apply_task())
+        .await
+        .unwrap();
 
     let log = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -729,10 +833,16 @@ async fn every_action_is_audited_with_placeholders() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 4, "{log}");
+    // An attempt line before each action, its outcome after.
+    assert_eq!(lines.len(), 8, "{log}");
+    for pair in lines.chunks(2) {
+        assert_eq!(pair[0]["attempt"], true, "{log}");
+        assert!(pair[1].get("attempt").is_none(), "{log}");
+        assert_eq!(pair[0]["action"], pair[1]["action"]);
+    }
     assert!(!log.contains("Secretname"));
     assert!(log.contains("{{profile.name}}"));
-    assert_eq!(lines[3]["decision"], "approved");
+    assert_eq!(lines[7]["decision"], "approved");
 }
 
 #[tokio::test]
@@ -761,10 +871,10 @@ async fn heal_hook_retargets_one_step_and_replay_patches_the_flow() {
         })
         .await
         .unwrap();
-    let b = FakeBrowser::new(FORM, vec![form()]);
+    let b = Arc::new(FakeBrowser::new(FORM, vec![form()]));
     let r = agent
         .run(
-            &b,
+            b.clone(),
             &Task::new("jobs apply", "apply").param("email", "a@x.test"),
         )
         .await

@@ -9,8 +9,10 @@ pub mod confirm;
 pub mod connect;
 pub mod daemon;
 pub mod fetchira;
-pub mod guarded;
 pub mod mcp;
 pub mod run;
 pub mod service;
 pub mod ui;
+
+#[cfg(test)]
+mod testkit;

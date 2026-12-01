@@ -74,6 +74,11 @@ impl Paths {
     pub fn pid_file(&self) -> PathBuf {
         self.runtime_dir.join("bagent.pid")
     }
+
+    /// The running dashboard's port, so every process's guard keeps the agent off it.
+    pub fn ui_port_file(&self) -> PathBuf {
+        self.runtime_dir.join("ui.port")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
