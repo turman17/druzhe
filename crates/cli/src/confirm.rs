@@ -124,6 +124,11 @@ mod tests {
             summary: "click \"Submit\"".into(),
             origin: "https://x.test".into(),
             reason: "submit".into(),
+            action: bagent_core::Action::Click {
+                target: bagent_core::Ref(2).into(),
+            },
+            run_id: None,
+            task_id: "act".into(),
         }
     }
 

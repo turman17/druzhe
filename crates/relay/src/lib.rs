@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -98,6 +98,17 @@ struct Inner {
     conn: Mutex<ConnState>,
     events: broadcast::Sender<Event>,
     notices: broadcast::Sender<Notice>,
+    /// The last authenticated extension, kept after it disconnects.
+    ext: Mutex<Option<ExtensionInfo>>,
+}
+
+/// What the last authenticated extension reported, for status displays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionInfo {
+    /// `ext_version` from its hello.
+    pub version: String,
+    /// When it last sent anything (pongs included).
+    pub last_seen: SystemTime,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -128,6 +139,7 @@ impl ExtRelay {
             conn: Mutex::default(),
             events: broadcast::channel(EVENT_CAPACITY).0,
             notices: broadcast::channel(EVENT_CAPACITY).0,
+            ext: Mutex::default(),
         });
         let app = Router::new()
             .route("/extension", get(upgrade))
@@ -151,6 +163,11 @@ impl ExtRelay {
 
     pub fn is_connected(&self) -> bool {
         lock(&self.inner.conn).active.is_some()
+    }
+
+    /// The last authenticated extension's version and when it was last heard from.
+    pub fn extension_info(&self) -> Option<ExtensionInfo> {
+        lock(&self.inner.ext).clone()
     }
 
     /// User-initiated reset: forgets the token (file and memory) and drops the connection,
@@ -310,6 +327,9 @@ impl Inner {
         if !self.is_current(generation) {
             return;
         }
+        if let Some(e) = lock(&self.ext).as_mut() {
+            e.last_seen = SystemTime::now();
+        }
         match msg {
             RelayMsg::CdpResult { id, result, error } => {
                 let Some(reply) = lock(&self.conn).replies.remove(&id) else {
@@ -429,15 +449,25 @@ async fn handle(mut socket: WebSocket, inner: Arc<Inner>, ext_id: String) -> Res
     let hello = tokio::time::timeout(inner.config.command_timeout, recv(&mut socket))
         .await
         .map_err(|_| Error::Timeout("hello".into()))?;
-    let res = match hello {
-        Some(RelayMsg::Hello { nonce: Some(n), .. }) => authenticate(&mut socket, &inner, &n).await,
-        Some(RelayMsg::Hello { nonce: None, .. }) => pair(&mut socket, &inner, ext_id).await,
-        _ => Err(Error::Denied("expected hello".into())),
+    let (res, version) = match hello {
+        Some(RelayMsg::Hello {
+            nonce: Some(n),
+            ext_version,
+        }) => (authenticate(&mut socket, &inner, &n).await, ext_version),
+        Some(RelayMsg::Hello {
+            nonce: None,
+            ext_version,
+        }) => (pair(&mut socket, &inner, ext_id).await, ext_version),
+        _ => (Err(Error::Denied("expected hello".into())), String::new()),
     };
     if let Err(e) = res {
         let _ = socket.close().await;
         return Err(e);
     }
+    *lock(&inner.ext) = Some(ExtensionInfo {
+        version,
+        last_seen: SystemTime::now(),
+    });
     run(socket, inner).await;
     Ok(())
 }

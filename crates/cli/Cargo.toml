@@ -19,6 +19,7 @@ bagent-cdp = { path = "../cdp" }
 bagent-core.workspace = true
 bagent-flow = { path = "../flow" }
 bagent-guard = { path = "../guard" }
+bagent-llm = { path = "../llm" }
 bagent-page = { path = "../page" }
 bagent-relay = { path = "../relay" }
 clap.workspace = true

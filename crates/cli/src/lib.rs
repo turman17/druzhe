@@ -2,6 +2,7 @@
 //! socket server (and the MCP server and dashboard) call.
 
 pub mod api;
+pub mod bench;
 pub mod commands;
 pub mod config;
 pub mod confirm;
@@ -11,5 +12,6 @@ pub mod fetchira;
 pub mod guarded;
 pub mod mcp;
 pub mod record;
+pub mod run;
 pub mod service;
 pub mod ui;

@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,7 +19,6 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::Paths;
-use crate::service::Service;
 
 /// How often `Live` checks whether the attached tab changed (or a failed start can be retried).
 const FOLLOW: Duration = Duration::from_secs(1);
@@ -47,14 +46,6 @@ pub type PageTarget = (Arc<dyn CdpTransport>, Option<String>);
 #[async_trait]
 pub trait Source: Send + Sync {
     async fn target(&self) -> Option<PageTarget>;
-}
-
-/// Weak, because the `Service` owns its `Live`.
-#[async_trait]
-impl Source for Weak<Service> {
-    async fn target(&self) -> Option<PageTarget> {
-        self.upgrade()?.page_target().await
-    }
 }
 
 pub fn recordings_dir(paths: &Paths) -> PathBuf {
