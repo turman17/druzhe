@@ -437,9 +437,10 @@ impl Mcp {
             irreversible: false,
             note: None,
         };
+        let prev = lock(&self.session).steps.last().cloned();
         let step = Step {
             postcondition: derive_postcondition(&stored, locators.first(), before, after),
-            irreversible: irreversible_reason(&probe, Some(before)).is_some(),
+            irreversible: irreversible_reason(&probe, prev.as_ref(), Some(before)).is_some(),
             action: stored,
             locators,
             note: None,
@@ -535,9 +536,18 @@ impl Mcp {
                 .pop()
                 .ok_or_else(|| anyhow!("no act recorded in this session to heal with"))?,
         };
-        // A heal never drops the confirmation an irreversible step had.
-        step.irreversible |= old.irreversible || irreversible_reason(&step, None).is_some();
-        let healed = apply_heals(&self.store, &flow.id, vec![(a.index, step)]).await?;
+        // A heal never drops the confirmation an irreversible step had; apply_heals also
+        // re-classifies and checks the version atomically.
+        step.irreversible |= old.irreversible;
+        let heals = vec![(a.index, step)];
+        let healed = apply_heals(
+            &self.store,
+            &flow.id,
+            a.version,
+            heals,
+            &irreversible_reason,
+        )
+        .await?;
         Ok(format!(
             "healed step {} of {:?}; now version {}",
             a.index, healed.name, healed.version
