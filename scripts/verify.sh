@@ -28,6 +28,9 @@ fi
 
 [ -f go.mod ] && { run go vet ./...; run go test ./...; }
 [ -f Cargo.toml ] && { run cargo fmt --check; run cargo clippy -q --all-targets -- -D warnings; run cargo test -q; }
+for d in extension webui; do
+  [ -f "$d/package.json" ] && run npm --prefix "$d" test --silent
+done
 [ -f Package.swift ] && run swift test
 [ -f pubspec.yaml ] && { run dart analyze; [ -d test ] && run flutter test; }
 

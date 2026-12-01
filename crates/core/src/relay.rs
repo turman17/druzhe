@@ -16,11 +16,30 @@ pub enum RelayMsg {
     Pair {
         code: String,
     },
+    /// Daemon -> extension: pairing confirmed; the extension stores `token` and sends it in
+    /// every later `Hello`.
+    Paired {
+        token: String,
+    },
     /// Daemon -> extension: attach `chrome.debugger` to a tab.
     Attach {
         tab_id: i64,
     },
     Detach,
+    /// Extension -> daemon: a tab is now attached, from a daemon `Attach` or the popup.
+    Attached {
+        tab_id: i64,
+    },
+    /// Extension -> daemon: the debugger detached (user closed the infobar, tab closed, or a
+    /// failed `Attach`). `reason` is Chrome's detach reason or `attach_failed: ...`.
+    Detached {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<i64>,
+        reason: String,
+    },
+    /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
+    Ping,
+    Pong,
     /// Daemon -> extension: ask for the tab list.
     ListTabs,
     /// Extension -> daemon: reply to `ListTabs`.
@@ -106,6 +125,23 @@ mod tests {
             json!({"type": "attach", "tab_id": 7}),
         );
         rt(RelayMsg::Detach, json!({"type": "detach"}));
+        rt(
+            RelayMsg::Paired { token: "t".into() },
+            json!({"type": "paired", "token": "t"}),
+        );
+        rt(
+            RelayMsg::Attached { tab_id: 7 },
+            json!({"type": "attached", "tab_id": 7}),
+        );
+        rt(
+            RelayMsg::Detached {
+                tab_id: Some(7),
+                reason: "canceled_by_user".into(),
+            },
+            json!({"type": "detached", "tab_id": 7, "reason": "canceled_by_user"}),
+        );
+        rt(RelayMsg::Ping, json!({"type": "ping"}));
+        rt(RelayMsg::Pong, json!({"type": "pong"}));
         rt(RelayMsg::ListTabs, json!({"type": "list_tabs"}));
         rt(
             RelayMsg::Tabs {
