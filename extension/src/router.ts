@@ -1,6 +1,11 @@
 // Routes relay messages to the browser and browser events back to the daemon.
 // chrome.* lives behind `Browser` and `Store` so this is unit-tested with fakes.
+//
+// Nothing is served, and nothing is sent but the handshake, until the server on the port
+// has proven it holds the paired token (or has just paired with us on this socket): a port
+// squatter must not get debugger control, tab lists or page events.
 
+import { ctEq, newNonce, proof } from "./auth";
 import type { CdpError, RelayMsg, TabInfo } from "./protocol";
 
 export interface Debuggee {
@@ -18,38 +23,74 @@ export interface Browser {
 export interface Store {
   getToken(): Promise<string | undefined>;
   setToken(token: string): Promise<void>;
+  clearToken(): Promise<void>;
 }
 
 export interface RouterState {
   pairCode?: string;
   tabId?: number;
+  /** The server on this socket is our daemon. */
+  authed?: boolean;
+}
+
+/** Per-socket handshake state; a new `hello` starts a new one. */
+interface Session {
+  /** Our nonce and the token we hold, when we said hello as a paired extension. */
+  nonce?: string;
+  token?: string;
+  /** The daemon sent `pair` on this socket, so a `paired` may follow. */
+  pairing: boolean;
 }
 
 export class Router {
   state: RouterState = {};
+  private session: Session = { pairing: false };
 
   constructor(
     private browser: Browser,
     private store: Store,
-    private send: (msg: RelayMsg) => void,
+    private rawSend: (msg: RelayMsg) => void,
     private extVersion: string,
     private onChange: () => void = () => {},
   ) {}
 
+  /** The first frame on a new socket; resets the handshake. */
   async hello(): Promise<RelayMsg> {
     const token = await this.store.getToken();
-    return { type: "hello", ...(token !== undefined && { token }), ext_version: this.extVersion };
+    const nonce = token === undefined ? undefined : newNonce();
+    this.session = { nonce, token, pairing: false };
+    this.update({ authed: false, pairCode: undefined });
+    return { type: "hello", ...(nonce !== undefined && { nonce }), ext_version: this.extVersion };
+  }
+
+  /** User-initiated reset (the daemon was unpaired): the next hello asks to pair again. */
+  async forgetPairing(): Promise<void> {
+    await this.store.clearToken();
+    this.session = { pairing: false };
+    this.update({ authed: false });
   }
 
   async handle(msg: RelayMsg): Promise<void> {
+    const s = this.session;
     switch (msg.type) {
       case "pair":
+        // Only an unpaired hello invites a pairing.
+        if (s.nonce !== undefined || this.state.authed) return;
+        s.pairing = true;
         this.update({ pairCode: msg.code });
         return;
       case "paired":
+        if (!s.pairing) return;
+        s.pairing = false;
         await this.store.setToken(msg.token);
-        this.update({ pairCode: undefined });
+        if (this.session !== s) return;
+        this.update({ pairCode: undefined, authed: true });
         return;
+      case "challenge":
+        return this.answer(s, msg.nonce, msg.proof);
+    }
+    if (!this.state.authed) return;
+    switch (msg.type) {
       case "ping":
         this.send({ type: "pong" });
         return;
@@ -122,6 +163,30 @@ export class Router {
     if (source.tabId === undefined || source.tabId !== this.state.tabId) return;
     this.update({ tabId: undefined });
     this.send({ type: "detached", tab_id: source.tabId, reason });
+  }
+
+  /** Checks the daemon's proof over our nonce; only then proves ourselves and goes live. */
+  private async answer(s: Session, theirs: string, got: string): Promise<void> {
+    if (s.nonce === undefined || s.token === undefined || this.state.authed) return;
+    const { nonce, token } = s;
+    const want = await proof(token, "daemon", nonce, theirs);
+    if (this.session !== s) return;
+    if (!ctEq(want, got)) {
+      // Not our daemon: never answer this socket.
+      s.nonce = undefined;
+      s.token = undefined;
+      console.warn("relay: server failed the challenge; not serving it");
+      return;
+    }
+    const mine = await proof(token, "extension", theirs, nonce);
+    if (this.session !== s) return;
+    this.update({ authed: true });
+    this.rawSend({ type: "auth", proof: mine });
+  }
+
+  /** Everything but the handshake goes only to a verified daemon. */
+  private send(msg: RelayMsg): void {
+    if (this.state.authed) this.rawSend(msg);
   }
 
   private update(patch: Partial<RouterState>): void {

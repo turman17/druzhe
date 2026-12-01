@@ -1,6 +1,8 @@
 [
-  {"type": "hello", "token": "t", "ext_version": "0.1.0"},
+  {"type": "hello", "nonce": "n1", "ext_version": "0.1.0"},
   {"type": "hello", "ext_version": "0.1.0"},
+  {"type": "challenge", "nonce": "n2", "proof": "p1"},
+  {"type": "auth", "proof": "p2"},
   {"type": "pair", "code": "4821"},
   {"type": "paired", "token": "t"},
   {"type": "attach", "tab_id": 7},

@@ -11,9 +11,15 @@ use bagent_core::{
     Postcondition, Ref, RefInfo, Snapshot, SnapshotOpts, Step, Target, WaitCond,
 };
 use bagent_flow::{
-    FlowStore, HealHook, HealRequest, Healed, NoHeal, Outcome, ReplayError, Replayer, apply_heals,
-    resolve, substitute,
+    FlowStore, HealHook, HealRequest, Healed, NoHeal, Outcome, ReplayError, Replayer, StoreError,
+    apply_heals, resolve, substitute,
 };
+use bagent_guard::irreversible_reason;
+
+/// A classifier that never flags anything, so only the stored flag gates.
+fn never(_: &Step, _: Option<&Step>, _: Option<&Snapshot>) -> Option<String> {
+    None
+}
 
 const PAGE: &str = "\
 - heading \"Apply\" [ref=e1]
@@ -364,10 +370,16 @@ async fn missing_var_fails_before_any_action() {
         fill(label("Email"), "%email%"),
     ]);
     let store = stored(&f).await;
-    let r = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &NoHeal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await;
+    let r = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await;
     assert!(matches!(r, Err(ReplayError::MissingVars(_))), "{r:?}");
     assert!(b.acts().is_empty());
     assert!(store.runs("f1").await.unwrap().is_empty());
@@ -406,11 +418,17 @@ async fn replay_runs_every_step_with_zero_llm_calls_and_records_the_run() {
     ]);
     let store = stored(&f).await;
     let heal = FakeHeal::new(None);
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &heal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[("email", "me@x.test")]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[("email", "me@x.test")]))
+    .await
+    .unwrap();
 
     assert_eq!(report.outcome, Outcome::Done);
     assert_eq!(heal.calls.load(Ordering::SeqCst), 0);
@@ -443,11 +461,17 @@ async fn failed_postcondition_stops_and_returns_a_heal_request() {
     let f = flow(vec![fill(label("Phone"), "1"), s1, click(label("Phone"))]);
     let store = stored(&f).await;
     let heal = FakeHeal::new(None);
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &heal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
 
     let Outcome::NeedsHeal(req) = &report.outcome else {
         panic!("{:?}", report.outcome);
@@ -470,11 +494,17 @@ async fn unlocatable_step_asks_for_heal_without_acting() {
     let b = FakeBrowser::new();
     let f = flow(vec![click(Locator::role("button", "Gone"))]);
     let store = stored(&f).await;
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &NoHeal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     let Outcome::NeedsHeal(req) = &report.outcome else {
         panic!("{:?}", report.outcome);
     };
@@ -492,15 +522,23 @@ async fn browser_error_on_act_asks_for_heal() {
     };
     let f = flow(vec![click(label("Phone"))]);
     let store = stored(&f).await;
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &NoHeal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     let Outcome::NeedsHeal(req) = &report.outcome else {
         panic!("{:?}", report.outcome);
     };
-    assert!(req.reason.contains("element detached"), "{}", req.reason);
+    // The error text can carry resolved values (e.g. a vault path); only its kind is kept.
+    assert!(req.reason.starts_with("action failed"), "{}", req.reason);
+    assert!(!req.reason.contains("element detached"), "{}", req.reason);
 }
 
 #[tokio::test]
@@ -513,11 +551,17 @@ async fn healed_step_runs_patches_a_new_version_and_records_cost() {
     let store = stored(&f).await;
     let fixed = click(Locator::role("button", "Submit application"));
     let heal = FakeHeal::new(Some(fixed.clone()));
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &heal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
 
     assert_eq!(report.outcome, Outcome::Done);
     assert_eq!(
@@ -549,11 +593,17 @@ async fn healed_step_that_still_fails_is_not_saved() {
     let f = flow(vec![click(Locator::role("button", "Old label"))]);
     let store = stored(&f).await;
     let heal = FakeHeal::new(Some(click(Locator::role("button", "Also gone"))));
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &heal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     assert!(matches!(report.outcome, Outcome::NeedsHeal(_)));
     assert_eq!(heal.calls.load(Ordering::SeqCst), 1);
     assert_eq!(store.get("f1").await.unwrap().unwrap().version, 1);
@@ -566,16 +616,66 @@ async fn apply_heals_patches_from_host_mode() {
     let f = flow(vec![click(label("Phone")), click(label("Email"))]);
     let store = stored(&f).await;
     let fixed = click(Locator::css("#phone"));
-    let patched = apply_heals(&store, "f1", vec![(0, fixed.clone())])
+    let patched = apply_heals(&store, "f1", 1, vec![(0, fixed.clone())], &never)
         .await
         .unwrap();
     assert_eq!(patched.version, 2);
     assert_eq!(patched.steps, vec![fixed, f.steps[1].clone()]);
     assert!(
-        apply_heals(&store, "f1", vec![(5, f.steps[0].clone())])
+        apply_heals(&store, "f1", 2, vec![(5, f.steps[0].clone())], &never)
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn host_heal_cannot_drop_the_irreversible_flag() {
+    let f = flow(vec![click(label("Phone")), submit()]);
+    let store = stored(&f).await;
+    // The host sends the step back without the flag.
+    let fixed = click(Locator::css("#send"));
+    let patched = apply_heals(&store, "f1", 1, vec![(1, fixed)], &never)
+        .await
+        .unwrap();
+    assert!(patched.steps[1].irreversible);
+}
+
+#[tokio::test]
+async fn host_heal_is_reclassified() {
+    let f = flow(vec![click(label("Phone")), click(label("Email"))]);
+    let store = stored(&f).await;
+    let fixed = click(Locator::role("button", "Submit application"));
+    let patched = apply_heals(&store, "f1", 1, vec![(1, fixed)], &irreversible_reason)
+        .await
+        .unwrap();
+    assert!(patched.steps[1].irreversible);
+}
+
+#[tokio::test]
+async fn host_heal_against_a_stale_version_is_rejected() {
+    let f = flow(vec![click(label("Phone")), click(label("Email"))]);
+    let store = stored(&f).await;
+    // An edit lands while the run that produced the heal was going.
+    store
+        .patch("f1", vec![click(label("Email")), click(label("Phone"))])
+        .await
+        .unwrap();
+    let r = apply_heals(
+        &store,
+        "f1",
+        1,
+        vec![(0, click(Locator::css("#p")))],
+        &never,
+    )
+    .await;
+    assert!(
+        matches!(
+            r,
+            Err(ReplayError::Store(StoreError::VersionConflict { .. }))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(store.get("f1").await.unwrap().unwrap().version, 2);
 }
 
 // ---- irreversible steps ---------------------------------------------------------------
@@ -594,7 +694,7 @@ async fn irreversible_step_asks_confirm_before_acting() {
     let f = flow(vec![submit()]);
     let store = stored(&f).await;
     let confirm = FakeConfirm::new(Decision::Approve);
-    let report = Replayer::new(&b, &confirm, &NoHeal, &store)
+    let report = Replayer::new(&b, &confirm, &NoHeal, &store, &never)
         .timing(TIMEOUT, TICK)
         .run(&f, &vars(&[]))
         .await
@@ -617,11 +717,17 @@ async fn deny_aborts_without_acting() {
     let b = FakeBrowser::new();
     let f = flow(vec![click(label("Phone")), submit(), click(label("Email"))]);
     let store = stored(&f).await;
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Deny), &NoHeal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Deny),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     assert_eq!(report.outcome, Outcome::Denied { step_index: 1 });
     assert_eq!(b.acts().len(), 1);
     let run = &store.runs("f1").await.unwrap()[0];
@@ -638,7 +744,7 @@ async fn healed_step_keeps_the_irreversible_flag() {
     // The hook "forgets" the flag; replay must still confirm and must keep it in the patch.
     let heal = FakeHeal::new(Some(click(Locator::role("button", "Submit application"))));
     let confirm = FakeConfirm::new(Decision::Deny);
-    let report = Replayer::new(&b, &confirm, &heal, &store)
+    let report = Replayer::new(&b, &confirm, &heal, &store, &never)
         .timing(TIMEOUT, TICK)
         .run(&f, &vars(&[]))
         .await
@@ -646,6 +752,150 @@ async fn healed_step_keeps_the_irreversible_flag() {
     assert_eq!(report.outcome, Outcome::Denied { step_index: 0 });
     assert!(b.acts().is_empty());
     assert_eq!(confirm.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn approved_heal_is_saved_with_the_irreversible_flag() {
+    let b = FakeBrowser::new();
+    let mut broken = submit();
+    broken.locators = vec![Locator::role("button", "Old")];
+    let f = flow(vec![broken]);
+    let store = stored(&f).await;
+    let heal = FakeHeal::new(Some(click(Locator::role("button", "Submit application"))));
+    let confirm = FakeConfirm::new(Decision::Approve);
+    let report = Replayer::new(&b, &confirm, &heal, &store, &never)
+        .timing(TIMEOUT, TICK)
+        .run(&f, &vars(&[]))
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::Done);
+    let v2 = store.get_version("f1", 2).await.unwrap().unwrap();
+    assert!(v2.steps[0].irreversible);
+}
+
+#[tokio::test]
+async fn classifier_gates_a_step_stored_without_the_flag() {
+    let b = FakeBrowser::new();
+    // e.g. an imported flow: a submit button with `irreversible: false`.
+    let f = flow(vec![click(Locator::role("button", "Submit application"))]);
+    let store = stored(&f).await;
+    let confirm = FakeConfirm::new(Decision::Deny);
+    let report = Replayer::new(&b, &confirm, &NoHeal, &store, &irreversible_reason)
+        .timing(TIMEOUT, TICK)
+        .run(&f, &vars(&[]))
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::Denied { step_index: 0 });
+    assert!(b.acts().is_empty());
+    let asked = confirm.asked.lock().unwrap().clone();
+    assert!(
+        asked[0].reason.contains("Submit application"),
+        "{}",
+        asked[0].reason
+    );
+}
+
+#[tokio::test]
+async fn classifier_sees_the_previous_step_for_enter() {
+    let b = FakeBrowser::new();
+    let enter = Step {
+        action: Action::Press {
+            key: "Enter".into(),
+        },
+        locators: vec![],
+        postcondition: None,
+        irreversible: false,
+        note: None,
+    };
+    let f = flow(vec![
+        fill(Locator::role("textbox", "Email"), "a@b.test"),
+        enter,
+    ]);
+    let store = stored(&f).await;
+    let confirm = FakeConfirm::new(Decision::Deny);
+    let report = Replayer::new(&b, &confirm, &NoHeal, &store, &irreversible_reason)
+        .timing(TIMEOUT, TICK)
+        .run(&f, &vars(&[]))
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::Denied { step_index: 1 });
+    assert_eq!(b.acts().len(), 1);
+}
+
+#[tokio::test]
+async fn heal_of_a_classified_step_is_saved_irreversible() {
+    let b = FakeBrowser::new();
+    let mut s = click(Locator::role("button", "Old"));
+    s.locators = vec![Locator::role("button", "Old")];
+    let f = flow(vec![s]);
+    let store = stored(&f).await;
+    let heal = FakeHeal::new(Some(click(Locator::role("button", "Submit application"))));
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &irreversible_reason,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
+    assert_eq!(report.outcome, Outcome::Done);
+    assert!(report.flow.steps[0].irreversible);
+}
+
+#[tokio::test]
+async fn irreversible_step_that_acted_is_never_healed_and_rerun() {
+    let done = Postcondition::UrlMatches("*/thanks".into());
+    let b = FakeBrowser {
+        failing: vec![done.clone()],
+        ..FakeBrowser::new()
+    };
+    let mut s = submit();
+    s.postcondition = Some(done.clone());
+    let f = flow(vec![s]);
+    let store = stored(&f).await;
+    let heal = FakeHeal::new(Some(submit()));
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
+    let Outcome::NeedsHeal(req) = &report.outcome else {
+        panic!("{:?}", report.outcome);
+    };
+    assert_eq!(req.failed, Some(done));
+    assert_eq!(heal.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(b.acts().len(), 1, "the submit ran once");
+}
+
+#[tokio::test]
+async fn var_values_with_vault_placeholders_are_rejected() {
+    let b = FakeBrowser::new();
+    let f = flow(vec![fill(label("Email"), "%email%")]);
+    let store = stored(&f).await;
+    let r = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[("email", "{{profile.password}}")]))
+    .await;
+    assert!(
+        matches!(r, Err(ReplayError::UnsafeVars(ref v)) if v == &["email"]),
+        "{r:?}"
+    );
+    assert!(b.acts().is_empty());
 }
 
 /// Decrements `n` if it is above zero; true while the fake page is still "loading".
@@ -674,11 +924,17 @@ async fn postcondition_is_polled_until_it_holds() {
     };
     let f = flow(vec![checked(click(label("Phone")))]);
     let store = stored(&f).await;
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &NoHeal, &store)
-        .timing(Duration::from_secs(5), TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(Duration::from_secs(5), TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     assert_eq!(report.outcome, Outcome::Done);
     assert_eq!(b.checks.load(Ordering::SeqCst), 4);
     assert_eq!(b.acts().len(), 1);
@@ -694,11 +950,17 @@ async fn postcondition_that_never_holds_times_out_into_heal() {
     let f = flow(vec![checked(click(label("Phone")))]);
     let store = stored(&f).await;
     let started = Instant::now();
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &NoHeal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     assert!(started.elapsed() >= TIMEOUT);
     let Outcome::NeedsHeal(req) = &report.outcome else {
         panic!("{:?}", report.outcome);
@@ -720,11 +982,17 @@ async fn locate_retries_until_the_element_renders() {
     };
     let f = flow(vec![click(label("Phone"))]);
     let store = stored(&f).await;
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &NoHeal, &store)
-        .timing(Duration::from_secs(5), TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(Duration::from_secs(5), TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     assert_eq!(report.outcome, Outcome::Done);
     assert_eq!(b.snaps.load(Ordering::SeqCst), 3);
     assert_eq!(
@@ -741,11 +1009,17 @@ async fn locate_that_never_finds_times_out_into_heal() {
     let f = flow(vec![click(Locator::role("button", "Gone"))]);
     let store = stored(&f).await;
     let started = Instant::now();
-    let report = Replayer::new(&b, &FakeConfirm::new(Decision::Approve), &NoHeal, &store)
-        .timing(TIMEOUT, TICK)
-        .run(&f, &vars(&[]))
-        .await
-        .unwrap();
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
     assert!(started.elapsed() >= TIMEOUT);
     assert!(matches!(report.outcome, Outcome::NeedsHeal(_)));
     // Several locate attempts plus the snapshot for the heal request.

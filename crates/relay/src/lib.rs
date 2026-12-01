@@ -3,14 +3,20 @@
 //! `chrome.debugger`. `ExtRelay` exposes that connection as a `CdpTransport`.
 //!
 //! Host and Origin checks only stop browsers (DNS rebinding, web pages); any local process can forge
-//! them, so the token is the real secret.
+//! them, so the token is the real secret. After pairing it never crosses the wire again: both
+//! sides prove they hold it with HMACs over fresh nonces (see `bagent_core::relay`).
+//!
+//! Pairing is single-flight with a confirm timeout, and refused while a token exists; the user
+//! resets it with `ExtRelay::unpair`.
 
 mod auth;
+
+pub use auth::proof;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -23,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bagent_cdp::{CdpTransport, Event};
-use bagent_core::relay::{RelayMsg, TabInfo};
+use bagent_core::relay::{RelayMsg, Secret, TabInfo};
 use bagent_core::{Error, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -44,6 +50,8 @@ pub struct RelayConfig {
     pub extension_id: Option<String>,
     pub command_timeout: Duration,
     pub ping_interval: Duration,
+    /// How long the user has to confirm a pairing code.
+    pub pair_timeout: Duration,
 }
 
 impl RelayConfig {
@@ -54,6 +62,7 @@ impl RelayConfig {
             extension_id: None,
             command_timeout: Duration::from_secs(30),
             ping_interval: Duration::from_secs(20),
+            pair_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -84,6 +93,8 @@ struct Inner {
     port: u16,
     confirm: Arc<dyn ConfirmPairing>,
     pairing: Mutex<Option<Pairing>>,
+    /// A pairing is waiting for the user; only one at a time.
+    pairing_pending: AtomicBool,
     conn: Mutex<ConnState>,
     events: broadcast::Sender<Event>,
     notices: broadcast::Sender<Notice>,
@@ -113,6 +124,7 @@ impl ExtRelay {
             port: addr.port(),
             confirm,
             pairing: Mutex::new(pairing),
+            pairing_pending: AtomicBool::new(false),
             conn: Mutex::default(),
             events: broadcast::channel(EVENT_CAPACITY).0,
             notices: broadcast::channel(EVENT_CAPACITY).0,
@@ -139,6 +151,19 @@ impl ExtRelay {
 
     pub fn is_connected(&self) -> bool {
         lock(&self.inner.conn).active.is_some()
+    }
+
+    /// User-initiated reset: forgets the token (file and memory) and drops the connection,
+    /// so the next unpaired extension can pair.
+    pub fn unpair(&self) -> Result<()> {
+        match std::fs::remove_file(&self.inner.config.token_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        *lock(&self.inner.pairing) = None;
+        self.inner.deactivate(None);
+        Ok(())
     }
 
     /// Attaches `chrome.debugger` to a tab; resolves when the extension reports `Attached`.
@@ -404,39 +429,97 @@ async fn handle(mut socket: WebSocket, inner: Arc<Inner>, ext_id: String) -> Res
     let hello = tokio::time::timeout(inner.config.command_timeout, recv(&mut socket))
         .await
         .map_err(|_| Error::Timeout("hello".into()))?;
-    match hello {
-        Some(RelayMsg::Hello { token: Some(t), .. }) => {
-            let ok = lock(&inner.pairing)
-                .as_ref()
-                .is_some_and(|p| auth::ct_eq(p.token.as_bytes(), t.as_bytes()));
-            if !ok {
-                let _ = socket.close().await;
-                return Err(Error::Denied("bad token".into()));
-            }
-        }
-        Some(RelayMsg::Hello { token: None, .. }) => {
-            let code = auth::pairing_code()?;
-            send_msg(&mut socket, &RelayMsg::Pair { code: code.clone() }).await?;
-            if !inner.confirm.confirm(&code).await {
-                let _ = socket.close().await;
-                return Err(Error::Denied("pairing declined".into()));
-            }
-            let pairing = Pairing {
-                token: auth::new_token()?,
-                extension_id: ext_id,
-            };
-            auth::save(&inner.config.token_path, &pairing)?;
-            let token = pairing.token.clone();
-            *lock(&inner.pairing) = Some(pairing);
-            send_msg(&mut socket, &RelayMsg::Paired { token }).await?;
-        }
-        _ => {
-            let _ = socket.close().await;
-            return Err(Error::Denied("expected hello".into()));
-        }
+    let res = match hello {
+        Some(RelayMsg::Hello { nonce: Some(n), .. }) => authenticate(&mut socket, &inner, &n).await,
+        Some(RelayMsg::Hello { nonce: None, .. }) => pair(&mut socket, &inner, ext_id).await,
+        _ => Err(Error::Denied("expected hello".into())),
+    };
+    if let Err(e) = res {
+        let _ = socket.close().await;
+        return Err(e);
     }
     run(socket, inner).await;
     Ok(())
+}
+
+/// Challenge-response with the paired token: we prove first (so an extension never serves an
+/// impostor daemon), then the extension must.
+async fn authenticate(socket: &mut WebSocket, inner: &Inner, theirs: &str) -> Result<()> {
+    if !auth::nonce_ok(theirs) {
+        return Err(Error::Denied("bad nonce".into()));
+    }
+    let Some(token) = lock(&inner.pairing).as_ref().map(|p| p.token.clone()) else {
+        return Err(Error::Denied("not paired".into()));
+    };
+    let mine = auth::new_nonce()?;
+    let proof = auth::proof(&token, auth::DAEMON, theirs, &mine)?;
+    send_msg(
+        socket,
+        &RelayMsg::Challenge {
+            nonce: mine.clone(),
+            proof,
+        },
+    )
+    .await?;
+    let reply = tokio::time::timeout(inner.config.command_timeout, recv(socket))
+        .await
+        .map_err(|_| Error::Timeout("auth".into()))?;
+    let want = auth::proof(&token, auth::EXTENSION, &mine, theirs)?;
+    match reply {
+        Some(RelayMsg::Auth { proof }) if auth::ct_eq(want.as_bytes(), proof.as_bytes()) => Ok(()),
+        _ => Err(Error::Denied("bad proof".into())),
+    }
+}
+
+/// Clears `pairing_pending` however the pairing ends.
+struct PendingSlot<'a>(&'a AtomicBool);
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn pair(socket: &mut WebSocket, inner: &Inner, ext_id: String) -> Result<()> {
+    if lock(&inner.pairing).is_some() {
+        return Err(Error::Denied("already paired; unpair first".into()));
+    }
+    if inner
+        .pairing_pending
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(Error::Denied("another pairing is pending".into()));
+    }
+    let _slot = PendingSlot(&inner.pairing_pending);
+    let code = auth::pairing_code()?;
+    send_msg(socket, &RelayMsg::Pair { code: code.clone() }).await?;
+    let confirmed = tokio::time::timeout(inner.config.pair_timeout, inner.confirm.confirm(&code))
+        .await
+        .unwrap_or(false);
+    if !confirmed {
+        return Err(Error::Denied("pairing declined or timed out".into()));
+    }
+    let pairing = Pairing {
+        token: auth::new_token()?,
+        extension_id: ext_id,
+    };
+    {
+        // Re-check under the lock: an unpaired race must not replace a token.
+        let mut current = lock(&inner.pairing);
+        if current.is_some() {
+            return Err(Error::Denied("already paired".into()));
+        }
+        auth::save(&inner.config.token_path, &pairing)?;
+        *current = Some(pairing.clone());
+    }
+    send_msg(
+        socket,
+        &RelayMsg::Paired {
+            token: Secret(pairing.token),
+        },
+    )
+    .await
 }
 
 /// Pumps the active connection until either side closes or a newer connection replaces it.

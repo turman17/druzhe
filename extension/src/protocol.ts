@@ -14,7 +14,9 @@ export interface CdpError {
 }
 
 export type RelayMsg =
-  | { type: "hello"; token?: string; ext_version: string }
+  | { type: "hello"; nonce?: string; ext_version: string }
+  | { type: "challenge"; nonce: string; proof: string }
+  | { type: "auth"; proof: string }
   | { type: "pair"; code: string }
   | { type: "paired"; token: string }
   | { type: "attach"; tab_id: number }
@@ -61,9 +63,13 @@ export function parseMsg(text: string): RelayMsg {
   const o = obj(JSON.parse(text), "frame must be an object");
   switch (o.type) {
     case "hello": {
-      const token = optStr(o, "token");
-      return { type: "hello", ...(token !== undefined && { token }), ext_version: str(o, "ext_version") };
+      const nonce = optStr(o, "nonce");
+      return { type: "hello", ...(nonce !== undefined && { nonce }), ext_version: str(o, "ext_version") };
     }
+    case "challenge":
+      return { type: "challenge", nonce: str(o, "nonce"), proof: str(o, "proof") };
+    case "auth":
+      return { type: "auth", proof: str(o, "proof") };
     case "pair":
       return { type: "pair", code: str(o, "code") };
     case "paired":

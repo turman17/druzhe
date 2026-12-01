@@ -22,7 +22,7 @@ const FIELD_ROLES: &[&str] = &[
 /// How far above the element (in snapshot lines) a caption counts as `text_near`.
 const NEAR_LINES: usize = 3;
 
-pub(crate) fn is_field(role: &str) -> bool {
+fn is_field(role: &str) -> bool {
     FIELD_ROLES.contains(&role)
 }
 

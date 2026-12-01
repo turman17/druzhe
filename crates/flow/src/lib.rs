@@ -7,7 +7,7 @@ mod vars;
 
 pub use locate::{Located, resolve};
 pub use replay::{
-    HealHook, HealRequest, Healed, NoHeal, Outcome, ReplayError, ReplayReport, Replayer,
+    Classify, HealHook, HealRequest, Healed, NoHeal, Outcome, ReplayError, ReplayReport, Replayer,
     apply_heals,
 };
 pub use store::{FlowStore, RunRecord, StoreError};

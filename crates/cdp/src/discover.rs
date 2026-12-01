@@ -40,27 +40,52 @@ pub fn default_user_data_dirs() -> Vec<PathBuf> {
     rel.iter().map(|r| home.join(r)).collect()
 }
 
-/// Returns the browser WebSocket URL from `user_data_dir`, or from the first default dir that
-/// has a `DevToolsActivePort` file.
+/// Returns the browser WebSocket URL from `user_data_dir`, or from the default dirs.
 pub fn discover(user_data_dir: Option<&Path>) -> Result<String> {
-    let dirs = match user_data_dir {
-        Some(d) => vec![d.to_path_buf()],
-        None => default_user_data_dirs(),
-    };
-    for dir in &dirs {
-        match std::fs::read_to_string(dir.join("DevToolsActivePort")) {
-            Ok(s) => {
-                let (port, path) = parse_devtools_active_port(&s)?;
-                return Ok(format!("ws://127.0.0.1:{port}{path}"));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    match user_data_dir {
+        Some(d) => discover_in(&[d.to_path_buf()]),
+        None => discover_in(&default_user_data_dirs()),
     }
-    Err(Error::NotFound(format!(
-        "DevToolsActivePort in {dirs:?}; enable chrome://inspect/#remote-debugging"
-    )))
 }
+
+/// The first dir whose `DevToolsActivePort` parses and whose port accepts a connection.
+/// Garbled files are skipped; a file left by a Chrome that exited (nothing listening) is
+/// used only when no dir is live.
+fn discover_in(dirs: &[PathBuf]) -> Result<String> {
+    let mut stale = None;
+    let mut garbled = None;
+    for dir in dirs {
+        let s = match std::fs::read_to_string(dir.join("DevToolsActivePort")) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let (port, path) = match parse_devtools_active_port(&s) {
+            Ok(p) => p,
+            Err(e) => {
+                garbled.get_or_insert(e);
+                continue;
+            }
+        };
+        let url = format!("ws://127.0.0.1:{port}{path}");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok() {
+            return Ok(url);
+        }
+        stale.get_or_insert(url);
+    }
+    if let Some(url) = stale {
+        return Ok(url);
+    }
+    Err(garbled.unwrap_or_else(|| {
+        Error::NotFound(format!(
+            "DevToolsActivePort in {dirs:?}; enable chrome://inspect/#remote-debugging"
+        ))
+    }))
+}
+
+/// How long a liveness probe of a candidate port may take; it is a local connect.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[cfg(test)]
 mod tests {
@@ -108,6 +133,46 @@ mod tests {
         let dir = temp_dir("missing");
         assert!(matches!(discover(Some(&dir)), Err(Error::NotFound(_))));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skips_garbled_and_stale_files_for_a_live_one() {
+        let garbled = temp_dir("garbled");
+        std::fs::write(garbled.join("DevToolsActivePort"), "junk").unwrap();
+        // A port nothing listens on: Chrome exited without removing the file.
+        let stale = temp_dir("stale");
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        std::fs::write(
+            stale.join("DevToolsActivePort"),
+            format!("{dead_port}\n/devtools/browser/old"),
+        )
+        .unwrap();
+        let live = temp_dir("live");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::fs::write(
+            live.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/new"),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_in(&[garbled.clone(), stale.clone(), live.clone()]).unwrap(),
+            format!("ws://127.0.0.1:{port}/devtools/browser/new")
+        );
+        // Nothing live: the first parsable file still wins, so the connect error says why.
+        assert_eq!(
+            discover_in(&[garbled.clone(), stale.clone()]).unwrap(),
+            format!("ws://127.0.0.1:{dead_port}/devtools/browser/old")
+        );
+        assert!(matches!(
+            discover_in(std::slice::from_ref(&garbled)),
+            Err(Error::Parse(_))
+        ));
+        for d in [garbled, stale, live] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]

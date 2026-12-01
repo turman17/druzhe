@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { proof } from "../src/auth";
 import type { RelayMsg, TabInfo } from "../src/protocol";
 import { Router, type Browser, type Debuggee, type Store } from "../src/router";
 
@@ -33,6 +34,18 @@ class FakeStore implements Store {
   async setToken(t: string) {
     this.token = t;
   }
+  async clearToken() {
+    this.token = undefined;
+  }
+}
+
+/** Runs the paired handshake as an honest daemon holding `token`. */
+async function authenticate(r: Router, token = "tok"): Promise<void> {
+  store.token = token;
+  const hello = await r.hello();
+  if (hello.type !== "hello" || hello.nonce === undefined) throw new Error("no nonce");
+  await r.handle({ type: "challenge", nonce: "d1", proof: await proof(token, "daemon", hello.nonce, "d1") });
+  sent = [];
 }
 
 let browser: FakeBrowser;
@@ -40,30 +53,101 @@ let store: FakeStore;
 let sent: RelayMsg[];
 let router: Router;
 
-beforeEach(() => {
+beforeEach(async () => {
   browser = new FakeBrowser();
   store = new FakeStore();
   sent = [];
   router = new Router(browser, store, (m) => sent.push(m), "0.1.0");
+  await authenticate(router);
 });
 
-describe("Router", () => {
-  it("says hello without a token before pairing", async () => {
+describe("Router handshake", () => {
+  beforeEach(() => {
+    store.token = undefined;
+    router = new Router(browser, store, (m) => sent.push(m), "0.1.0");
+  });
+
+  it("says hello without a nonce before pairing", async () => {
     expect(await router.hello()).toEqual({ type: "hello", ext_version: "0.1.0" });
   });
 
-  it("says hello with the stored token", async () => {
+  it("says hello with a fresh nonce, never the token, when paired", async () => {
     store.token = "tok";
-    expect(await router.hello()).toEqual({ type: "hello", token: "tok", ext_version: "0.1.0" });
+    const a = await router.hello();
+    const b = await router.hello();
+    expect(a).toEqual({ type: "hello", nonce: expect.stringMatching(/^[0-9a-f]{64}$/), ext_version: "0.1.0" });
+    expect(JSON.stringify(a)).not.toContain("tok");
+    expect(a).not.toEqual(b);
   });
 
   it("shows the pairing code, then stores the issued token", async () => {
+    await router.hello();
     await router.handle({ type: "pair", code: "4821" });
     expect(router.state.pairCode).toBe("4821");
     await router.handle({ type: "paired", token: "tok" });
     expect(store.token).toBe("tok");
     expect(router.state.pairCode).toBeUndefined();
+    await router.handle({ type: "ping" });
+    expect(sent).toEqual([{ type: "pong" }]);
   });
+
+  it("ignores an unsolicited paired", async () => {
+    store.token = "old";
+    await router.hello();
+    await router.handle({ type: "paired", token: "evil" });
+    expect(store.token).toBe("old");
+    store.token = undefined;
+    await router.hello();
+    await router.handle({ type: "paired", token: "evil" });
+    expect(store.token).toBeUndefined();
+  });
+
+  it("does not take a pair after a new hello on another socket", async () => {
+    await router.hello();
+    await router.handle({ type: "pair", code: "1" });
+    await router.hello();
+    await router.handle({ type: "paired", token: "evil" });
+    expect(store.token).toBeUndefined();
+  });
+
+  it("answers an honest challenge with its own proof and then serves commands", async () => {
+    store.token = "tok";
+    const hello = await router.hello();
+    const nonce = hello.type === "hello" ? hello.nonce! : "";
+    await router.handle({ type: "challenge", nonce: "d1", proof: await proof("tok", "daemon", nonce, "d1") });
+    expect(sent).toEqual([{ type: "auth", proof: await proof("tok", "extension", "d1", nonce) }]);
+    sent = [];
+    await router.handle({ type: "list_tabs" });
+    expect(sent).toEqual([{ type: "tabs", tabs: browser.tabs }]);
+  });
+
+  it("serves nothing to a server that cannot prove the token", async () => {
+    store.token = "tok";
+    await router.hello();
+    await router.handle({ type: "challenge", nonce: "d1", proof: "00".repeat(32) });
+    await router.handle({ type: "list_tabs" });
+    await router.handle({ type: "attach", tab_id: 7 });
+    await router.handle({ type: "cdp", id: 1, method: "Runtime.evaluate", params: {} });
+    expect(sent).toEqual([]);
+    expect(browser.calls).toEqual([]);
+  });
+
+  it("serves nothing before the handshake", async () => {
+    store.token = "tok";
+    await router.hello();
+    await router.handle({ type: "list_tabs" });
+    await router.handle({ type: "ping" });
+    expect(sent).toEqual([]);
+  });
+
+  it("forgets the token on request", async () => {
+    store.token = "tok";
+    await router.forgetPairing();
+    expect(store.token).toBeUndefined();
+  });
+});
+
+describe("Router", () => {
 
   it("answers list_tabs with the tab list", async () => {
     await router.handle({ type: "list_tabs" });

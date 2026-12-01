@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bagent_core::{
-    Action, Browser, Decision, Error, Flow, Postcondition, Snapshot, SnapshotOpts, Step, Target,
-    Tier,
+    Action, Browser, Decision, Error, Flow, Locator, Postcondition, Snapshot, SnapshotOpts, Step,
+    Target, Tier,
 };
 use bagent_flow::{
     FlowStore, HealHook, HealRequest, Healed, Outcome, ReplayError, Replayer, StoreError,
@@ -19,8 +19,7 @@ use bagent_llm::{ChatRequest, ChatResponse, Message, Part, Role, ToolSpec};
 use crate::guard::{Guard, Guarded, origin};
 use crate::prompt::{self, Choice};
 use crate::record::{
-    derive_postcondition, fill_params, is_field, locators_for, template, url_pattern, vars_used,
-    with_target,
+    derive_postcondition, fill_params, locators_for, template, url_pattern, vars_used, with_target,
 };
 use crate::{Metrics, Model, Router};
 
@@ -241,11 +240,11 @@ impl Agent {
             return Ok(report(RunStatus::Failed { reason }, steps, metrics));
         };
         let n = plan.len().min(self.brain.opts.max_steps);
-        let mut last_field = false;
+        let mut last = None;
         for (i, goal) in plan.iter().take(n).enumerate() {
             let out = self
                 .brain
-                .step(&g, task, (i, n, goal), &mut last_field, &mut metrics)
+                .step(&g, task, (i, n, goal), &mut last, &mut metrics)
                 .await;
             match out {
                 Ok(StepOut::Done(step)) => steps.extend(step.map(|s| *s)),
@@ -291,8 +290,8 @@ impl Agent {
             metrics: Arc::default(),
         };
         let o = &self.brain.opts;
-        let replayer =
-            Replayer::new(g, g, &heal, &self.store).timing(o.replay_timeout, o.replay_poll);
+        let replayer = Replayer::new(g, g, &heal, &self.store, &irreversible_reason)
+            .timing(o.replay_timeout, o.replay_poll);
         let vars: HashMap<_, _> = task.params.clone().into_iter().collect();
         let result = replayer.run(&flow, &vars).await;
         let metrics = *heal.metrics.lock().unwrap_or_else(|p| p.into_inner());
@@ -464,7 +463,7 @@ impl Brain {
         g: &Guarded<'_>,
         task: &Task,
         (i, n, goal): (usize, usize, &String),
-        last_field: &mut bool,
+        last: &mut Option<Step>,
         metrics: &mut Metrics,
     ) -> Result<StepOut, Error> {
         let label = format!("{}/{n}: {goal}", i + 1);
@@ -511,10 +510,7 @@ impl Brain {
                     irreversible: false,
                     note: None,
                 };
-                let enter =
-                    matches!(&action, Action::Press { key } if key == "Enter") && *last_field;
-                let gate = irreversible_reason(&probe, Some(&before))
-                    .or_else(|| enter.then(|| "Enter in a form submits it".to_string()));
+                let gate = irreversible_reason(&probe, last.as_ref(), Some(&before));
                 if let Some(reason) = &gate {
                     let summary = summary(&action, info.as_ref().map(|i| i.name.as_str()));
                     if g.confirm_action(&stored, summary, reason.clone()).await? == Decision::Deny {
@@ -529,10 +525,13 @@ impl Brain {
                     feedback = Some(format!("the action failed: {e}"));
                     continue;
                 }
-                *last_field = matches!(action, Action::Fill { .. } | Action::Type { .. })
-                    && info
-                        .as_ref()
-                        .is_some_and(|i| is_field(&i.role) && i.role != "searchbox");
+                // What has focus for a later Enter/Space, with its role even when unnamed.
+                let mut focus = probe;
+                focus.locators.extend(info.as_ref().map(|i| Locator {
+                    role: Some(i.role.clone()),
+                    ..Locator::default()
+                }));
+                *last = Some(focus);
                 if !self.opts.settle.is_zero() {
                     tokio::time::sleep(self.opts.settle).await;
                 }
@@ -659,7 +658,8 @@ impl HealHook for AgentHeal {
                     action: action.clone(),
                     ..step.clone()
                 };
-                step.irreversible |= irreversible_reason(&probe, Some(&req.snapshot)).is_some();
+                step.irreversible |=
+                    irreversible_reason(&probe, None, Some(&req.snapshot)).is_some();
                 healed = Some(step);
                 break 'tiers;
             }
