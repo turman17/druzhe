@@ -108,3 +108,50 @@ async fn unpair_without_relay_errors() {
     assert!(!r.success);
     assert!(r.error.unwrap().contains("relay"));
 }
+
+#[tokio::test]
+async fn every_run_is_logged_with_its_full_usage() {
+    // L18: standalone runs reach the usage page with output tokens, replays included.
+    let h = Harness::start("log", fake_config(&script())).await;
+    let (first, _) = h.run(run_args(TASK)).await;
+    let (second, _) = h.run(run_args(TASK)).await;
+    let log = std::fs::read_to_string(h.paths.agent_runs()).unwrap();
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert_eq!(lines[0]["run_id"], first.data.unwrap()["run_id"]);
+    assert_eq!(lines[0]["llm_calls"], 2);
+    assert_eq!(lines[0]["output_tokens"], 70);
+    assert!(lines[0]["flow_run_id"].is_null());
+    assert_eq!(lines[1]["run_id"], second.data.unwrap()["run_id"]);
+    assert_eq!(lines[1]["llm_calls"], 0);
+    assert!(lines[1]["flow_run_id"].is_i64(), "{}", lines[1]);
+}
+
+#[tokio::test]
+async fn an_agent_run_stops_when_cancelled() {
+    // M14: `bagent run` registers a daemon run that the dashboard's Stop can cancel.
+    let script = json!([
+        {"tool": "plan", "args": {"steps": ["Submit the form", "Fill the first name"]}},
+        {"tool": "click", "args": {"ref": "@Submit"}},
+        {"tool": "fill", "args": {"ref": "@First Name", "value": "x"}},
+    ]);
+    let h = Harness::start("cancel", fake_config(&script)).await;
+    h.confirm.cancel.set(h.svc.clone()).ok().unwrap();
+    let (resp, _) = h.run(run_args(TASK)).await;
+    let d = resp.data.unwrap();
+    assert_eq!(d["status"], "cancelled", "{d}");
+    let asked = h.confirm.asked.lock().unwrap().clone();
+    assert_eq!(asked, [d["run_id"].as_str().map(String::from)]);
+    assert_eq!(
+        h.browser.filled(),
+        Vec::<String>::new(),
+        "no step after the cancel"
+    );
+    assert!(
+        !h.svc.cancel_run(d["run_id"].as_str().unwrap()),
+        "finished runs unregister"
+    );
+}

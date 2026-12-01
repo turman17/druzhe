@@ -81,7 +81,7 @@ from the MCP project's local-server guide (modelcontextprotocol.io), not from An
 | `read` | Visible text of the page or of one element (`max_chars`) |
 | `flow_list`, `flow_run` | Saved flows; replay with zero LLM calls. A broken step comes back as `needs_heal` with a fresh snapshot |
 | `flow_heal` | Replace a broken step (checked against the flow version), saved as a new version |
-| `flow_save` | Save the acts recorded in this session as a flow, with values turned into `%vars%` |
+| `flow_save` | Save the acts recorded in this session as a flow, with values turned into `%vars%`. An existing name needs `overwrite: true` and its `version` |
 | `web_search`, `web_read` | Web search and page reading through fetchira |
 
 Page content (snapshots, text, tab titles, web results) is wrapped in random untrusted-content markers,
@@ -91,8 +91,12 @@ so the host model treats it as data.
 
 `bagent mcp` holds the Chrome connection in its own process. While it runs, it also serves the daemon
 socket, so `bagent snapshot` and other CLI commands share that connection. A plain `bagent daemon`
-that is already running is stopped and replaced. A second MCP session is refused, because only one
-process may drive Chrome.
+that is already running is stopped and replaced. A running dashboard (`bagent ui`) or a second MCP
+session is refused, because only one process may drive Chrome.
+
+Actions from every client (MCP, CLI, dashboard, `bagent run`) take turns on the tab. A ref is only
+valid until the next snapshot by anyone, or a navigation: acting on an older one fails with "stale
+ref", so take a new snapshot.
 
 When an action needs your confirmation, `bagent` asks you through **MCP elicitation** if the host
 supports it. Only Claude Code is verified to support it. If the host doesn't, or it uses protocol
@@ -108,6 +112,14 @@ bagent act click @e3          # one guarded action
 bagent read                   # page text
 bagent flow list | show | run NAME --var k=v | export | import | delete
 bagent status | stop
+bagent unpair                 # forget the extension pairing (also on the dashboard's Connection page)
+```
+
+Uploads read only from the directories in `config.toml`:
+
+```toml
+[guard]
+upload_dirs = ["~/Documents/cv"]
 ```
 
 ## Develop

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,7 +26,6 @@ use serde_json::{Value, json};
 use crate::api::{Command, RunArgs};
 use crate::config::{Config, Paths, ProviderConfig, resolve_secret};
 use crate::daemon::Client;
-use crate::record;
 use crate::service::{Events, Service};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -431,13 +431,76 @@ fn load_profile(paths: &Paths) -> Result<(Vault, Vec<String>)> {
     Ok((vault, keys))
 }
 
-/// Runs one task in the daemon; the response is the run summary.
-pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result<Value> {
+/// Runs one task in the daemon under a daemon run id (the request id when usable), so the
+/// dashboard can stop it and find its recording. The response is the run summary.
+pub async fn run(
+    svc: &Service,
+    request_id: &str,
+    args: RunArgs,
+    events: Option<Events>,
+) -> Result<Value> {
+    let (run_id, cancel) = svc.start_run(request_id);
+    let started_at = unix_now();
+    let res = run_task(svc, &run_id, cancel.clone(), args, events).await;
+    svc.end_run(&run_id);
+    let mut v = res?;
+    if cancel.load(Ordering::SeqCst) && v["status"] != "done" {
+        v["status"] = json!("cancelled");
+        v["reason"] = json!("stopped from the dashboard");
+    }
+    v["run_id"] = json!(run_id);
+    let line = json!({
+        "run_id": run_id,
+        "flow": v["flow"],
+        "flow_id": v["flow_id"],
+        "flow_run_id": v["flow_run_id"],
+        "status": v["status"],
+        "started_at": started_at,
+        "finished_at": unix_now(),
+        "llm_calls": v["llm_calls"],
+        "input_tokens": v["input_tokens"],
+        "output_tokens": v["output_tokens"],
+        "cache_read_tokens": v["cache_read_tokens"],
+        "cache_write_tokens": v["cache_write_tokens"],
+        "cost_usd": v["cost_usd"],
+        "model_steps": v["model_steps"],
+        "replay_steps": v["replay_steps"],
+    });
+    if let Err(e) = append_line(&svc.paths.agent_runs(), &line) {
+        tracing::error!("agent run log: {e:#}");
+    }
+    Ok(v)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn append_line(path: &Path, v: &Value) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| path.display().to_string())?;
+    writeln!(f, "{v}")?;
+    Ok(())
+}
+
+async fn run_task(
+    svc: &Service,
+    run_id: &str,
+    cancel: Arc<AtomicBool>,
+    args: RunArgs,
+    events: Option<Events>,
+) -> Result<Value> {
     let meter = Arc::new(Mutex::new(Meter::default()));
     let router = router(&svc.config, &args, &meter)?;
     let (vault, keys) = load_profile(&svc.paths)?;
     // The profile is re-read per run so edits apply without a daemon restart.
-    let guard = svc.guard(&args.allow)?.vault(vault);
+    let guard = svc.guard(&args.allow)?.vault(vault).run(run_id, cancel);
     let agent = Agent::new(router, guard, svc.store()).opts(AgentOpts {
         profile_keys: keys,
         ..AgentOpts::default()
@@ -460,7 +523,7 @@ pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result
         events,
     });
     let rec = if args.record {
-        Some(svc.live().record(&record::file_id(&name))?)
+        Some(svc.live().record(run_id)?)
     } else {
         None
     };
@@ -524,6 +587,7 @@ fn summary(name: &str, existed: bool, r: &RunReport, model_steps: u32, replay: u
         "flow": name,
         "flow_id": r.flow_id,
         "flow_action": flow_action,
+        "flow_run_id": r.flow_run_id,
         "replayed": r.replayed,
         "llm_calls": r.metrics.llm_calls,
         "input_tokens": u.input_tokens,

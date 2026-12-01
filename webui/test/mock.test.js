@@ -81,6 +81,9 @@ test('settings reject raw keys; connection pairing and mode', async () => {
   assert.equal(p.extension.paired, true);
   const a = await api.attachTab('T2');
   assert.deepEqual(a.tabs.filter((t) => t.attached).map((t) => t.id), ['T2']);
+  const u = await api.unpair();
+  assert.equal(u.extension.paired, false);
+  assert.equal(u.pairing_required, true);
 });
 
 test('mock event stream replays scripted run steps', async () => {

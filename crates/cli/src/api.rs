@@ -53,6 +53,10 @@ pub enum Command {
         /// Origin allowlist for this action; empty uses the config default.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allow: Vec<String>,
+        /// `generation` of the snapshot the step's ref came from; a ref from an older snapshot (any
+        /// client's snapshot or a navigation renumbers refs) is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     Read {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,7 +162,8 @@ mod tests {
                 step: Action::Click {
                     target: Ref(3).into()
                 },
-                allow: vec![]
+                allow: vec![],
+                generation: None,
             }
         );
         let back = serde_json::to_value(&r).unwrap();

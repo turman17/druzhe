@@ -46,6 +46,8 @@ pub struct Guard {
     /// Loopback ports of our own services (dashboard, relay).
     off_limits: Vec<u16>,
     stop_on_captcha: bool,
+    /// Daemon run id and cancel flag every wrapped `Guarded` starts with.
+    run: Option<(String, Arc<AtomicBool>)>,
 }
 
 impl Guard {
@@ -58,7 +60,15 @@ impl Guard {
             audit: None,
             off_limits: Vec::new(),
             stop_on_captcha: false,
+            run: None,
         }
+    }
+
+    /// Ties every `Guarded` this wraps to daemon run `run_id` (as `Guarded::for_run`), for
+    /// callers that wrap internally (the agent).
+    pub fn run(mut self, run_id: impl Into<String>, cancel: Arc<AtomicBool>) -> Self {
+        self.run = Some((run_id.into(), cancel));
+        self
     }
 
     pub fn allowlist(mut self, allow: OriginAllowlist) -> Self {
@@ -104,8 +114,8 @@ impl Guard {
             inner,
             guard: self.clone(),
             task_id: task_id.into(),
-            run_id: None,
-            cancel: Arc::default(),
+            run_id: self.run.as_ref().map(|r| r.0.clone()),
+            cancel: self.run.as_ref().map(|r| r.1.clone()).unwrap_or_default(),
             approved: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             captcha: Mutex::new(None),
@@ -212,6 +222,7 @@ impl Guarded {
         let mut e = AuditEntry::now(&self.task_id, origin, action, decision);
         e.reason = reason;
         e.attempt = attempt;
+        e.run_id.clone_from(&self.run_id);
         log.record(&e)
     }
 
@@ -412,7 +423,7 @@ pub fn summary(action: &Action, el: Option<&Element>) -> String {
             None => format!("press {key:?}"),
         };
     }
-    match (el, action.target()) {
+    let what = match (el, action.target()) {
         (Some(e), _) => format!("{verb} {}", element_label(e)),
         (None, Some(Target::Ref(r))) => format!("{verb} {r}"),
         (None, Some(Target::Locator(l))) => {
@@ -423,6 +434,17 @@ pub fn summary(action: &Action, el: Option<&Element>) -> String {
             format!("{verb} {name:?}")
         }
         (None, None) => verb,
+    };
+    // The user approves what leaves the machine: name the files (not their directories).
+    match action {
+        Action::Upload { paths, .. } => {
+            let names: Vec<&str> = paths
+                .iter()
+                .map(|p| p.rsplit('/').next().unwrap_or(p))
+                .collect();
+            format!("{what}: {}", names.join(", "))
+        }
+        _ => what,
     }
 }
 
@@ -1024,6 +1046,34 @@ mod tests {
         assert!(g.act(&click(Ref(1))).await.is_err());
         assert!(g.snapshot(&SnapshotOpts::default()).await.is_err());
         assert!(lock(&e.page.acts).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_guard_audits_and_cancels_under_its_run_id() {
+        // M14: the dashboard maps runs to daemon run ids through the audit lines.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let e = env_with(
+            "runid",
+            Decision::Approve,
+            page("https://shop.test/"),
+            |g| g.run("run-7", cancel.clone()),
+        );
+        e.g.act(&click(Ref(1))).await.unwrap();
+        assert!(lines(&e.audit).iter().all(|l| l["run_id"] == "run-7"));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(e.g.act(&click(Ref(1))).await.is_err());
+    }
+
+    #[test]
+    fn upload_summary_names_the_files() {
+        // M6: the user sees which files leave the machine, not where they live.
+        let up = Action::Upload {
+            target: Locator::css("#cv").into(),
+            paths: vec!["/home/me/cv/resume.pdf".into(), "/tmp/cover.txt".into()],
+        };
+        let s = summary(&up, None);
+        assert!(s.ends_with(": resume.pdf, cover.txt"), "{s}");
+        assert!(!s.contains("/home/me"), "{s}");
     }
 
     #[tokio::test]

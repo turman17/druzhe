@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::http::{Request as HttpRequest, StatusCode, header};
 use bagent_core::{Action, Flow, Locator, Step};
 use bagent_flow::FlowStore;
-use bagent_guard::{AuditLog, ChannelConfirm, Vault};
+use bagent_guard::{AuditEntry, AuditLog, ChannelConfirm, Vault};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -783,4 +783,152 @@ async fn recordings_are_served_by_run_id() {
     assert_eq!(bytes, b"GIF89a-test");
     let (s, _) = call(&e.app, "GET", "/api/runs/..%2Fx/recording", None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn forget_pairing_unpairs_the_extension() {
+    // M8: after the extension loses its token, the dashboard can reset pairing.
+    let dir = temp_dir("ui-unpair");
+    let paths = Paths {
+        config_dir: dir.join("c"),
+        data_dir: dir.join("d"),
+        runtime_dir: dir.join("r"),
+    };
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    std::fs::write(paths.relay_token(), r#"{"token":"t","extension_id":"x"}"#).unwrap();
+    let mut config = Config::default();
+    config.relay.port = 0;
+    let svc = Arc::new(Service::open(paths.clone(), config).await.unwrap());
+    let ui = Ui::new(svc.clone(), svc.store(), TOKEN.into(), PORT);
+    let app = ui.router();
+    let c = get_ok(&app, "/api/connection").await;
+    assert_eq!(c["extension"]["paired"], true, "{c}");
+    let (s, c) = call(&app, "POST", "/api/connection/unpair", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["extension"]["paired"], false, "{c}");
+    assert!(!paths.relay_token().exists());
+}
+
+/// One audit line for `task`, under daemon run `run_id` when given.
+fn audit_line(e: &Env, task: &str, run_id: Option<&str>) {
+    let mut a = AuditEntry::now(
+        task,
+        "https://shop.test",
+        &Action::Press { key: "Tab".into() },
+        bagent_guard::AuditDecision::Allowed,
+    );
+    a.run_id = run_id.map(String::from);
+    AuditLog::open(&e.paths.audit_log())
+        .unwrap()
+        .record(&a)
+        .unwrap();
+    e.ui.ingest_audit();
+}
+
+fn run_by_task(list: &Value, task: &str) -> String {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["task"] == task)
+        .unwrap_or_else(|| panic!("no {task} run in {list}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn stop_cancels_the_daemon_run_or_answers_409() {
+    // M14: a CLI replay ("77-1") is stopped by its daemon run id, not the dashboard's "r-N";
+    // host actions have nothing to cancel, so Stop says so instead of faking "stopped".
+    let e = env("ui-stop2").await;
+    let (_, cancel) = e.ui.svc.start_run("77-1");
+    audit_line(&e, "flow:apply", Some("77-1"));
+    audit_line(&e, "act:9-1", None);
+    let list = get_ok(&e.app, "/api/runs").await;
+    let (replay, host) = (
+        run_by_task(&list, "flow: apply"),
+        run_by_task(&list, "host actions"),
+    );
+
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &format!("/api/runs/{host}/stop"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(
+        get_ok(&e.app, &format!("/api/runs/{host}")).await["status"],
+        "running"
+    );
+
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &format!("/api/runs/{replay}/stop"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "stopped");
+    assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Its recording is named by the daemon run id.
+    std::fs::create_dir_all(e.ui.live.dir()).unwrap();
+    std::fs::write(e.ui.live.dir().join("77-1.gif"), b"GIF89a-run").unwrap();
+    let r = req("GET", &format!("/api/runs/{replay}/recording"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, bytes) = send_raw(&e.app, r).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(bytes, b"GIF89a-run");
+}
+
+#[tokio::test]
+async fn usage_counts_every_agent_run_once_with_output_tokens() {
+    // L18: `bagent run` tasks show with their full usage; their replay's runs row (which
+    // lacks failed heal attempts) is not counted again.
+    let e = env("ui-usage2").await;
+    let f = flow("fill", false);
+    e.ui.store.insert(&f).await.unwrap();
+    let now = (now_ms() / 1000) as i64;
+    let row = |llm_calls| bagent_flow::RunRecord {
+        id: None,
+        flow_id: f.id.clone(),
+        flow_version: 1,
+        started_at: now,
+        finished_at: Some(now),
+        ok: false,
+        llm_calls,
+        tokens: 0,
+        cost_usd: 0.0,
+        healed_steps: 0,
+        error: None,
+    };
+    let mine = e.ui.store.record_run(&row(0)).await.unwrap();
+    e.ui.store.record_run(&row(0)).await.unwrap();
+    let line = json!({
+        "run_id": "55-1", "flow": "fill", "flow_id": f.id, "flow_run_id": mine,
+        "status": "failed", "started_at": now, "finished_at": now, "llm_calls": 4,
+        "input_tokens": 100, "output_tokens": 40, "cache_read_tokens": 10,
+        "cache_write_tokens": 0, "cost_usd": 0.01, "model_steps": 0, "replay_steps": 1,
+    });
+    std::fs::write(e.paths.agent_runs(), format!("{line}\n")).unwrap();
+    let usage = get_ok(&e.app, "/api/usage?days=7").await;
+    same_shape(&usage, &mock("usage"), "Usage");
+    let tasks = usage["by_task"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let agent = tasks.iter().find(|r| r["key"] == "agent-run-55-1").unwrap();
+    assert_eq!(agent["label"], "run: fill");
+    assert_eq!(
+        (agent["llm_calls"].as_u64(), agent["output_tokens"].as_u64()),
+        (Some(4), Some(40))
+    );
+    assert_eq!(agent["input_tokens"], 110);
+    let today = usage["by_day"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (today["runs"].as_u64(), today["output_tokens"].as_u64()),
+        (Some(2), Some(40))
+    );
 }

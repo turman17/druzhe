@@ -126,7 +126,10 @@ pub struct RunReport {
     pub flow_id: Option<String>,
     /// Steps recorded in this run, as stored (placeholders, locators). Empty on replay.
     pub steps: Vec<Step>,
+    /// Every model call of the run, heal attempts that failed included.
     pub metrics: Metrics,
+    /// The flow store's `runs` row a replay wrote (it holds only healed steps' costs).
+    pub flow_run_id: Option<i64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,6 +215,7 @@ impl Agent {
             flow_id: None,
             steps,
             metrics,
+            flow_run_id: None,
         };
 
         if let Some(url) = &task.start_url {
@@ -297,6 +301,7 @@ impl Agent {
         let vars: HashMap<_, _> = task.params.clone().into_iter().collect();
         let result = replayer.run(&flow, &vars).await;
         let metrics = *heal.metrics.lock().unwrap_or_else(|p| p.into_inner());
+        let flow_run_id = result.as_ref().ok().and_then(|r| r.run.id);
         let status = match result {
             Ok(rep) => match rep.outcome {
                 Outcome::Done => RunStatus::Done,
@@ -322,6 +327,7 @@ impl Agent {
             flow_id: Some(flow.id),
             steps: Vec::new(),
             metrics,
+            flow_run_id,
         })
     }
 

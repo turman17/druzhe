@@ -158,16 +158,36 @@ impl FlowStore {
 
     /// Replaces the steps as a new version; the previous version stays readable.
     pub async fn patch(&self, id: &str, steps: Vec<Step>) -> Result<Flow> {
-        self.bump(id, None, &steps).await
+        self.bump(id, None, &steps, None).await
     }
 
     /// Like `patch`, but only if the flow is still at `expected`; a concurrent edit or
     /// patch gives `VersionConflict` and nothing is written.
     pub async fn patch_if(&self, id: &str, expected: u32, steps: Vec<Step>) -> Result<Flow> {
-        self.bump(id, Some(expected), &steps).await
+        self.bump(id, Some(expected), &steps, None).await
     }
 
-    async fn bump(&self, id: &str, expected: Option<u32>, steps: &[Step]) -> Result<Flow> {
+    /// `patch_if` that also replaces the URL patterns and vars, for re-recording a flow whose
+    /// steps changed which vars they use.
+    pub async fn replace_if(
+        &self,
+        id: &str,
+        expected: u32,
+        steps: Vec<Step>,
+        url_patterns: &[String],
+        vars: &[String],
+    ) -> Result<Flow> {
+        self.bump(id, Some(expected), &steps, Some((url_patterns, vars)))
+            .await
+    }
+
+    async fn bump(
+        &self,
+        id: &str,
+        expected: Option<u32>,
+        steps: &[Step],
+        meta: Option<(&[String], &[String])>,
+    ) -> Result<Flow> {
         let mut tx = self.pool.begin().await?;
         // The bump is the transaction's first statement, so it takes the write lock at once:
         // no read-then-write race between concurrent patches.
@@ -201,6 +221,14 @@ impl FlowStore {
                 _ => StoreError::NotFound(id.into()),
             });
         };
+        if let Some((patterns, vars)) = meta {
+            sqlx::query("UPDATE flows SET url_patterns = ?, vars = ? WHERE id = ?")
+                .bind(serde_json::to_string(patterns)?)
+                .bind(serde_json::to_string(vars)?)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         insert_steps(&mut tx, id, version, steps).await?;
         tx.commit().await?;
         self.get_version(id, version)
@@ -526,6 +554,25 @@ mod tests {
             s.patch_if("nope", 1, vec![]).await,
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn replace_if_updates_vars_and_patterns_atomically() {
+        let s = store().await;
+        s.insert(&flow("f1", "apply", &["https://a.test/*"]))
+            .await
+            .unwrap();
+        let (pats, vars) = (vec!["https://b.test/*".to_string()], vec!["q".to_string()]);
+        assert!(matches!(
+            s.replace_if("f1", 2, vec![step("#c")], &pats, &vars).await,
+            Err(StoreError::VersionConflict { .. })
+        ));
+        assert_eq!(s.get("f1").await.unwrap().unwrap().vars, ["cv"]);
+        let f = s
+            .replace_if("f1", 1, vec![step("#c")], &pats, &vars)
+            .await
+            .unwrap();
+        assert_eq!((f.version, f.url_patterns, f.vars), (2, pats, vars));
     }
 
     #[tokio::test]

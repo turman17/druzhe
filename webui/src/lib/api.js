@@ -198,6 +198,7 @@
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       pair: (code) => request('POST', '/api/connection/pair', { code }),
+      unpair: () => request('POST', '/api/connection/unpair', {}),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
     };
   }

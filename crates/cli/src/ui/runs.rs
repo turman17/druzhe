@@ -54,6 +54,9 @@ struct Run {
     steps: Vec<usize>,
     /// Started by the dashboard: open until `finish`, however long it idles.
     tracked: bool,
+    /// The daemon's id for this run (from its audit lines), which `Service::cancel_run` and
+    /// the recording file name use. None for host actions.
+    daemon_run: Option<String>,
     end: Option<End>,
 }
 
@@ -210,10 +213,12 @@ impl Runs {
     /// Adds one audit line; returns the index of the run it joined.
     pub fn push(&mut self, e: AuditEntry) -> usize {
         let key = task_key(&e.task_id);
-        let open = self
-            .runs
-            .iter()
-            .rposition(|r| r.key == key && r.is_open(e.ts_ms));
+        // Two daemon runs of one task (a CLI replay while the dashboard's is open) stay apart.
+        let open = self.runs.iter().rposition(|r| {
+            r.key == key
+                && r.is_open(e.ts_ms)
+                && (e.run_id.is_none() || r.daemon_run.is_none() || r.daemon_run == e.run_id)
+        });
         let idx = open.unwrap_or_else(|| {
             self.runs.push(Run {
                 id: format!("r-{}", self.entries.len()),
@@ -224,11 +229,15 @@ impl Runs {
                 last_ms: e.ts_ms,
                 steps: Vec::new(),
                 tracked: false,
+                daemon_run: None,
                 end: None,
             });
             self.runs.len() - 1
         });
         let run = &mut self.runs[idx];
+        if run.daemon_run.is_none() {
+            run.daemon_run.clone_from(&e.run_id);
+        }
         run.last_ms = run.last_ms.max(e.ts_ms);
         run.steps.push(self.entries.len());
         self.entries.push((e, idx));
@@ -259,6 +268,8 @@ impl Runs {
             last_ms: now_ms,
             steps: Vec::new(),
             tracked: true,
+            // The dashboard passes its run id as the request id, which the daemon runs under.
+            daemon_run: Some(id.clone()),
             end: None,
         });
         id
@@ -303,6 +314,11 @@ impl Runs {
 
     pub fn run_id(&self, idx: usize) -> &str {
         &self.runs[idx].id
+    }
+
+    /// The daemon's id for dashboard run `id`, if it has one.
+    pub fn daemon_run(&self, id: &str) -> Option<String> {
+        self.find(id)?.daemon_run.clone()
     }
 
     fn status(&self, r: &Run, now_ms: u64, waiting: &HashSet<String>) -> RunStatus {
@@ -565,6 +581,24 @@ mod tests {
         // No task at all: the latest live run.
         let req = confirm_req("", None);
         assert_eq!(r.run_for_confirm(&req, 3_000, &none()), Some(host));
+    }
+
+    #[test]
+    fn runs_map_to_daemon_run_ids() {
+        // M14: Stop and recordings need the daemon's id, not the dashboard's "r-N".
+        let mut r = Runs::default();
+        let mut e = entry("flow:apply", 1_000, AuditDecision::Allowed);
+        e.run_id = Some("123-4".into());
+        let cli = r.push(e.clone());
+        let host = r.push(entry("act:9-1", 1_000, AuditDecision::Allowed));
+        e.run_id = Some("mcp-7".into());
+        let other = r.push(e);
+        assert_ne!(cli, other, "two daemon runs of one flow stay apart");
+        assert_eq!(r.daemon_run(r.run_id(cli)).as_deref(), Some("123-4"));
+        assert_eq!(r.daemon_run(r.run_id(other)).as_deref(), Some("mcp-7"));
+        assert_eq!(r.daemon_run(r.run_id(host)), None);
+        let ui = r.start_flow("apply", "f1", 2_000);
+        assert_eq!(r.daemon_run(&ui), Some(ui.clone()));
     }
 
     #[test]
