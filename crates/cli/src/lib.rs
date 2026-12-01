@@ -7,5 +7,7 @@ pub mod config;
 pub mod confirm;
 pub mod connect;
 pub mod daemon;
+pub mod fetchira;
 pub mod guarded;
+pub mod mcp;
 pub mod service;

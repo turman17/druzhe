@@ -27,6 +27,9 @@ pub struct Cli {
 pub enum Cmd {
     /// Run the daemon in the foreground (other commands start it on demand).
     Daemon,
+    /// MCP server on stdio for Claude, Codex, Gemini and other hosts (holds the Chrome
+    /// connection and serves the daemon socket while it runs).
+    Mcp,
     /// Daemon and connection status.
     Status,
     /// Stop the daemon.
@@ -247,7 +250,7 @@ impl Cmd {
     /// The API command for commands that go to the daemon.
     pub fn to_command(&self) -> Result<Option<Command>> {
         Ok(Some(match self {
-            Cmd::Daemon | Cmd::Config { .. } | Cmd::Pair => return Ok(None),
+            Cmd::Daemon | Cmd::Mcp | Cmd::Config { .. } | Cmd::Pair => return Ok(None),
             Cmd::Status => Command::Status,
             Cmd::Stop => Command::Shutdown,
             Cmd::Attach {
@@ -316,6 +319,11 @@ pub async fn run(cli: Cli) -> Result<i32> {
         Cmd::Daemon => {
             let config = Config::load(&paths.config_file())?;
             daemon::run(paths, config).await?;
+            return Ok(0);
+        }
+        Cmd::Mcp => {
+            let config = Config::load(&paths.config_file())?;
+            crate::mcp::run(paths, config).await?;
             return Ok(0);
         }
         Cmd::Config { cmd } => {
