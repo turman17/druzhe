@@ -377,6 +377,28 @@ async fn unanswered_pairing_times_out() {
 }
 
 #[tokio::test]
+async fn extension_version_and_last_seen_are_kept() {
+    let s = setup("extinfo").await;
+    assert!(s.relay.extension_info().is_none());
+    let mut ext = paired_ext(&s).await;
+    let first = s.relay.extension_info().unwrap();
+    assert_eq!(first.version, "0.1.0");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    ext.send(json!({"type": "pong"})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while s.relay.extension_info().unwrap().last_seen == first.last_seen {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "last_seen not updated"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(ext);
+    // Still reported after the extension goes away.
+    assert_eq!(s.relay.extension_info().unwrap().version, "0.1.0");
+}
+
+#[tokio::test]
 async fn token_survives_restart() {
     let s = setup("restart").await;
     let (_ext, token) = pair(&s).await;

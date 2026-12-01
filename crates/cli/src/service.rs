@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_cdp::{CdpTransport, WsTransport};
@@ -46,6 +46,8 @@ struct Conn {
     session: Option<String>,
     tab: Option<Tab>,
     browser: Arc<dyn Browser>,
+    /// `Browser.getVersion` product, e.g. `Chrome/131.0.6778.86` (direct only).
+    chrome_version: Option<String>,
 }
 
 /// Everything the service needs that tests swap out.
@@ -82,6 +84,9 @@ pub struct Service {
     listening: Arc<AtomicBool>,
     active: Mutex<Instant>,
     shutdown: Notify,
+    /// Cancel flags of the replays in flight, by run id.
+    runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    next_run: AtomicU64,
 }
 
 impl Service {
@@ -101,6 +106,8 @@ impl Service {
             listening: Arc::default(),
             active: Mutex::new(Instant::now()),
             shutdown: Notify::new(),
+            runs: Mutex::default(),
+            next_run: AtomicU64::new(1),
         }
     }
 
@@ -168,6 +175,7 @@ impl Service {
             session: None,
             tab: None,
             browser,
+            chrome_version: None,
         });
         *lock(&self.last) = None;
     }
@@ -271,7 +279,7 @@ impl Service {
                 Ok(json!({"deleted": self.store.delete(&f.id).await?, "name": f.name}))
             }
             Command::FlowRun { name, vars, allow } => {
-                self.flow_run(&name, vars.into_iter().collect(), &allow)
+                self.flow_run(id, &name, vars.into_iter().collect(), &allow)
                     .await
             }
         }
@@ -289,10 +297,24 @@ impl Service {
             "connected": conn.is_some(),
             "transport": transport,
             "tab": conn.as_ref().and_then(|c| c.tab.clone()),
-            "relay": self.relay.as_ref().map(|r| json!({
-                "port": r.local_addr().port(),
-                "extension_connected": r.is_connected(),
-            })),
+            "chrome": conn.as_ref().and_then(|c| match &c.source {
+                Some(Source::Direct(ws)) => Some(json!({
+                    "version": c.chrome_version,
+                    "endpoint": ws,
+                })),
+                _ => None,
+            }),
+            "relay": self.relay.as_ref().map(|r| {
+                let ext = r.extension_info();
+                json!({
+                    "port": r.local_addr().port(),
+                    "extension_connected": r.is_connected(),
+                    "extension_version": ext.as_ref().map(|e| e.version.clone()),
+                    "extension_last_seen": ext.and_then(|e| {
+                        e.last_seen.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+                    }),
+                })
+            }),
             "socket": self.paths.socket(),
             "flows_db": self.paths.flows_db(),
             "idle_secs": self.idle_for().as_secs(),
@@ -358,6 +380,10 @@ impl Service {
             .as_ref()
             .filter(|c| c.source.as_ref() == Some(&source))
             .and_then(|c| c.cdp.clone().map(|cdp| (cdp, c.session.clone())));
+        let known_version = conn
+            .as_ref()
+            .filter(|_| reuse.is_some())
+            .and_then(|c| c.chrome_version.clone());
         let cdp: Arc<dyn CdpTransport> = match (&reuse, &source) {
             (Some((cdp, _)), _) => cdp.clone(),
             (None, Source::Direct(ws)) => Arc::new(
@@ -386,6 +412,10 @@ impl Service {
                 (Arc::new(CdpBrowser::attach(cdp.clone(), None).await?), None)
             }
         };
+        let chrome_version = match (&source, known_version) {
+            (Source::Direct(_), None) => chrome_version(cdp.as_ref()).await,
+            (_, v) => v,
+        };
         let transport = match source {
             Source::Direct(_) => "direct",
             Source::Extension => "extension",
@@ -397,6 +427,7 @@ impl Service {
             session,
             tab: Some(tab.clone()),
             browser,
+            chrome_version,
         });
         *lock(&self.last) = None;
         Ok(json!({"transport": transport, "tab": tab, "tabs": tabs}))
@@ -537,8 +568,31 @@ impl Service {
 
     /// Replays with zero LLM calls. A failed step is returned to the caller to heal (host
     /// mode); `bagent run` adds model healing later.
+    /// Stops the replay `run_id` before its next step; false if no such replay is running.
+    pub fn cancel_run(&self, run_id: &str) -> bool {
+        lock(&self.runs)
+            .get(run_id)
+            .inspect(|c| c.store(true, Ordering::SeqCst))
+            .is_some()
+    }
+
+    /// Registers a replay under the request id (the dashboard passes its own run id), or a
+    /// fresh one when that is empty or already running.
+    fn start_run(&self, request_id: &str) -> (String, Arc<AtomicBool>) {
+        let mut runs = lock(&self.runs);
+        let id = if request_id.is_empty() || runs.contains_key(request_id) {
+            format!("run-{}", self.next_run.fetch_add(1, Ordering::SeqCst))
+        } else {
+            request_id.to_string()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        runs.insert(id.clone(), cancel.clone());
+        (id, cancel)
+    }
+
     async fn flow_run(
         &self,
+        request_id: &str,
         name: &str,
         vars: HashMap<String, String>,
         allow: &[String],
@@ -546,15 +600,26 @@ impl Service {
         // Replayer classifies each step against the live snapshot, so imported or hand-edited
         // flows that lack the irreversible flag still confirm before a submit.
         let flow = self.flow(name).await?;
-        let g = Arc::new(
-            self.guarded(format!("flow:{}", flow.name), allow, false)
-                .await?,
-        );
-        let report = replay(g.clone(), self.store.clone(), flow.clone(), vars).await?;
+        let g = self
+            .guarded(format!("flow:{}", flow.name), allow, false)
+            .await?;
+        let (run_id, cancel) = self.start_run(request_id);
+        let g = Arc::new(g.for_run(run_id.clone(), cancel));
+        let res = replay(g.clone(), self.store.clone(), flow.clone(), vars).await;
+        lock(&self.runs).remove(&run_id);
+        let report = match res {
+            Err(_) if g.cancelled() => {
+                return Ok(
+                    json!({"flow": flow.name, "daemon_run_id": run_id, "outcome": "cancelled"}),
+                );
+            }
+            r => r?,
+        };
         let run = &report.run;
         let mut v = json!({
             "flow": flow.name,
             "version": report.flow.version,
+            "daemon_run_id": run_id,
             "run_id": run.id,
             "ok": run.ok,
             "llm_calls": run.llm_calls,
@@ -575,6 +640,9 @@ impl Service {
                 v["reason"] = json!(req.reason);
                 v["snapshot"] = json!(wrap_untrusted(&req.snapshot.url, &req.snapshot.text));
             }
+        }
+        if g.cancelled() && v["outcome"] != "done" {
+            v["outcome"] = json!("cancelled");
         }
         Ok(v)
     }
@@ -615,6 +683,12 @@ fn task_id(id: &str, kind: &str) -> String {
     } else {
         format!("{kind}:{id}")
     }
+}
+
+/// The browser's product string, best effort: a failure only leaves the version unknown.
+async fn chrome_version(cdp: &dyn CdpTransport) -> Option<String> {
+    let v = cdp.send(None, "Browser.getVersion", json!({})).await.ok()?;
+    v["product"].as_str().map(String::from)
 }
 
 /// A dropped Chrome or extension connection; the next request reconnects.
@@ -846,6 +920,158 @@ mod tests {
         let r = call(&s, json!({"action": "flow_run", "name": "apply"})).await;
         assert!(r.error.unwrap().contains("q"));
         assert!(fake.acts.lock().unwrap().is_empty());
+    }
+
+    struct Recording(Mutex<Vec<bagent_core::ConfirmRequest>>);
+
+    #[async_trait::async_trait]
+    impl Confirm for Recording {
+        async fn confirm(
+            &self,
+            req: &bagent_core::ConfirmRequest,
+        ) -> bagent_core::Result<Decision> {
+            lock(&self.0).push(req.clone());
+            Ok(Decision::Approve)
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_confirmation_names_task_run_and_action() {
+        let (mut s, _, _) = svc("confreq", Decision::Approve).await;
+        let rec = Arc::new(Recording(Mutex::default()));
+        s.confirm = rec.clone();
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let r = call(
+            &s,
+            json!({"id": "u-1", "action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+        )
+        .await;
+        let d = r.data.unwrap();
+        assert_eq!(d["daemon_run_id"], "u-1", "{d}");
+        let asked = lock(&rec.0);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].task_id, "flow:apply");
+        assert_eq!(asked[0].run_id.as_deref(), Some("u-1"));
+        assert!(matches!(asked[0].action, Action::Click { .. }));
+        // Finished runs are no longer cancellable.
+        assert!(!s.cancel_run("u-1"));
+    }
+
+    #[tokio::test]
+    async fn live_act_confirmation_keeps_placeholders() {
+        let (mut s, fake, _) = svc("confact", Decision::Approve).await;
+        let rec = Arc::new(Recording(Mutex::default()));
+        s.confirm = rec.clone();
+        let r = call(
+            &s,
+            json!({"id": "9", "action": "act",
+            "step": {"action": "click", "target": {"ref": "e2"}}}),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        let asked = lock(&rec.0);
+        assert_eq!(asked[0].task_id, "act:9");
+        assert_eq!(asked[0].run_id, None);
+        assert_eq!(fake.acts.lock().unwrap().len(), 1);
+    }
+
+    /// Holds each action until the test lets it go.
+    struct Gate {
+        inner: FakeBrowser,
+        acted: Notify,
+        go: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Browser for Gate {
+        async fn snapshot(&self, o: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
+            self.inner.snapshot(o).await
+        }
+        async fn act(&self, a: &Action) -> bagent_core::Result<bagent_core::ActOutcome> {
+            let out = self.inner.act(a).await;
+            self.acted.notify_one();
+            self.go.notified().await;
+            out
+        }
+        async fn read_text(&self, t: Option<&Target>) -> bagent_core::Result<String> {
+            self.inner.read_text(t).await
+        }
+        async fn url(&self) -> bagent_core::Result<String> {
+            self.inner.url().await
+        }
+        async fn check(&self, c: &bagent_core::Postcondition) -> bagent_core::Result<bool> {
+            self.inner.check(c).await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_replay_between_steps() {
+        let (s, _, _) = svc("cancel", Decision::Approve).await;
+        let s = Arc::new(s);
+        let gate = Arc::new(Gate {
+            inner: FakeBrowser::new("https://shop.test/form"),
+            acted: Notify::new(),
+            go: Notify::new(),
+        });
+        s.set_browser(gate.clone()).await;
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        assert!(!s.cancel_run("u-2"));
+        let s2 = s.clone();
+        let run = tokio::spawn(async move {
+            call(
+                &s2,
+                json!({"id": "u-2", "action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+            )
+            .await
+        });
+        gate.acted.notified().await;
+        assert!(s.cancel_run("u-2"));
+        gate.go.notify_one();
+        let r = run.await.unwrap();
+        let d = r.data.unwrap();
+        assert_eq!(d["outcome"], "cancelled", "{d}");
+        // Step 1 ran, the submit never did.
+        assert_eq!(gate.inner.acts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_has_no_chrome_when_embedded() {
+        let (s, _, _) = svc("status", Decision::Deny).await;
+        let d = call(&s, json!({"action": "status"})).await.data.unwrap();
+        // Embedded browser: no Chrome endpoint to report.
+        assert!(d["chrome"].is_null(), "{d}");
+    }
+
+    #[tokio::test]
+    async fn chrome_version_from_cdp() {
+        struct Cdp;
+        #[async_trait::async_trait]
+        impl CdpTransport for Cdp {
+            async fn send(
+                &self,
+                s: Option<&str>,
+                method: &str,
+                _: Value,
+            ) -> bagent_core::Result<Value> {
+                assert_eq!((s, method), (None, "Browser.getVersion"));
+                Ok(json!({"product": "Chrome/131.0.6778.86"}))
+            }
+            fn events(&self) -> tokio::sync::broadcast::Receiver<bagent_cdp::Event> {
+                tokio::sync::broadcast::channel(1).1
+            }
+        }
+        assert_eq!(
+            chrome_version(&Cdp).await.as_deref(),
+            Some("Chrome/131.0.6778.86")
+        );
     }
 
     #[tokio::test]

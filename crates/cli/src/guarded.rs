@@ -21,6 +21,10 @@ pub struct Guarded {
     pub audit: Arc<AuditLog>,
     pub confirm: Arc<dyn Confirm>,
     pub task_id: String,
+    /// The daemon's run id, passed on to confirmations so a UI can show the exact run.
+    pub run_id: Option<String>,
+    /// Set to stop the run: the next snapshot or action fails and confirmations deny.
+    cancel: Arc<AtomicBool>,
     /// Classify each action and confirm irreversible ones here. Replay turns this off
     /// because the replayer confirms flagged steps itself, through `Confirm for Guarded`.
     pub classify: bool,
@@ -51,8 +55,28 @@ impl Guarded {
             task_id: task_id.into(),
             classify,
             last,
+            run_id: None,
+            cancel: Arc::default(),
             approved: AtomicBool::new(false),
         }
+    }
+
+    /// Ties this guard to a daemon run that `cancel` can stop between steps.
+    pub fn for_run(mut self, run_id: impl Into<String>, cancel: Arc<AtomicBool>) -> Self {
+        self.run_id = Some(run_id.into());
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancelled() {
+            return Err(Error::Denied("run cancelled".into()));
+        }
+        Ok(())
     }
 
     fn record(&self, origin: &str, action: &Action, d: AuditDecision, reason: Option<String>) {
@@ -78,8 +102,18 @@ impl Guarded {
         Ok(Some(self.snapshot(&SnapshotOpts::default()).await?))
     }
 
+    /// Asks with this guard's task and run filled in (the replayer knows neither). A
+    /// cancelled run denies without asking.
     async fn ask(&self, req: &ConfirmRequest) -> Result<Decision> {
-        self.confirm.confirm(req).await
+        if self.cancelled() {
+            return Ok(Decision::Deny);
+        }
+        let mut req = req.clone();
+        req.task_id.clone_from(&self.task_id);
+        if req.run_id.is_none() {
+            req.run_id.clone_from(&self.run_id);
+        }
+        self.confirm.confirm(&req).await
     }
 }
 
@@ -122,12 +156,14 @@ fn summary(action: &Action, snap: Option<&Snapshot>) -> String {
 #[async_trait]
 impl Browser for Guarded {
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
+        self.check_cancel()?;
         let s = self.inner.snapshot(opts).await?;
         *lock(&self.last) = Some(s.clone());
         Ok(s)
     }
 
     async fn act(&self, action: &Action) -> Result<ActOutcome> {
+        self.check_cancel()?;
         let url = self.inner.url().await?;
         let origin = origin(&url);
         let resolved = match self.vault.resolve_action(action) {
@@ -161,6 +197,9 @@ impl Browser for Guarded {
                     summary: summary(action, snap.as_ref()),
                     origin: origin.clone(),
                     reason: reason.clone(),
+                    action: action.clone(),
+                    run_id: self.run_id.clone(),
+                    task_id: self.task_id.clone(),
                 };
                 if self.ask(&req).await? == Decision::Deny {
                     self.record(&origin, action, AuditDecision::Denied, Some(reason));
@@ -409,6 +448,11 @@ pub(crate) mod tests {
             summary: "click".into(),
             origin: "https://shop.test".into(),
             reason: "submit".into(),
+            action: Action::Click {
+                target: Ref(2).into(),
+            },
+            run_id: None,
+            task_id: String::new(),
         };
         assert_eq!(
             Confirm::confirm(&e.g, &req).await.unwrap(),
