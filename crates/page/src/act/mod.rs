@@ -6,6 +6,7 @@
 //! The click design (content-quad center, then a hit-test that refuses covered elements)
 //! follows agent-browser (Apache-2.0, `cli/src/native/click_point.rs`); see NOTICE.
 
+mod describe;
 mod form;
 mod keys;
 mod locate;
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use crate::capture::exception_text;
 use crate::resolve::ResolvedNode;
 
+pub use describe::{describe_node, focused};
 pub use form::{check, fill, select, type_into, upload};
 pub use keys::{KeyCombo, press, type_text};
 pub use locate::{ContextCache, glob_match, locate_all, locate_unique};

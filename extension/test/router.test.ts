@@ -80,15 +80,44 @@ describe("Router handshake", () => {
     expect(a).not.toEqual(b);
   });
 
-  it("shows the pairing code, then stores the issued token", async () => {
+  it("shows the pairing code, then stores the issued token once the user confirms it", async () => {
     await router.hello();
     await router.handle({ type: "pair", code: "4821" });
     expect(router.state.pairCode).toBe("4821");
     await router.handle({ type: "paired", token: "tok" });
+    expect(store.token).toBeUndefined();
+    await router.confirmPairCode("4821");
     expect(store.token).toBe("tok");
     expect(router.state.pairCode).toBeUndefined();
     await router.handle({ type: "ping" });
     expect(sent).toEqual([{ type: "pong" }]);
+  });
+
+  it("never stores a token the user did not confirm (port squatter on first run)", async () => {
+    await router.hello();
+    await router.handle({ type: "pair", code: "1111" });
+    await router.handle({ type: "paired", token: "evil" });
+    expect(store.token).toBeUndefined();
+    expect(router.state.authed).toBe(false);
+    await router.handle({ type: "list_tabs" });
+    expect(sent).toEqual([]);
+    // A code other than the one shown does not count.
+    await router.confirmPairCode("2222");
+    expect(store.token).toBeUndefined();
+    // A new socket drops the held token.
+    await router.hello();
+    await router.confirmPairCode("1111");
+    expect(store.token).toBeUndefined();
+  });
+
+  it("accepts the confirmation before the token arrives", async () => {
+    await router.hello();
+    await router.handle({ type: "pair", code: "4821" });
+    await router.confirmPairCode("4821");
+    expect(store.token).toBeUndefined();
+    await router.handle({ type: "paired", token: "tok" });
+    expect(store.token).toBe("tok");
+    expect(router.state.authed).toBe(true);
   });
 
   it("ignores an unsolicited paired", async () => {

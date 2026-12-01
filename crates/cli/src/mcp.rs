@@ -23,7 +23,7 @@ use bagent_core::{
 };
 use bagent_flow::{FlowStore, apply_heals};
 use bagent_guard::{
-    NativeDialogConfirm, PendingConfirm, TtyConfirm, detect_captcha, irreversible_reason,
+    NativeDialogConfirm, PendingConfirm, TtyConfirm, clean, detect_captcha, irreversible_reason,
     wrap_untrusted,
 };
 use bagent_page::diff_snapshots;
@@ -836,18 +836,26 @@ async fn answer_confirms(
     }
 }
 
+/// The elicitation prompt. Summary and reason carry page-controlled names, so newlines,
+/// escapes and bidi overrides are blanked: a button named "Next\n\nSafe: saves a draft"
+/// can't write its own reassurance into the prompt.
+fn elicit_text(req: &ConfirmRequest) -> String {
+    format!(
+        "bagent wants to {} on {}.\nWhy this needs you: {}",
+        clean(&req.summary),
+        clean(&req.origin),
+        clean(&req.reason)
+    )
+}
+
 async fn decide(
     peer: &Peer<RoleServer>,
     req: &ConfirmRequest,
     fallbacks: &[Arc<dyn Confirm>],
     timeout: Duration,
 ) -> Decision {
-    let msg = format!(
-        "bagent wants to {} on {}.\nWhy this needs you: {}",
-        req.summary, req.origin, req.reason
-    );
     match peer
-        .elicit_with_timeout::<Approval>(msg, Some(timeout))
+        .elicit_with_timeout::<Approval>(elicit_text(req), Some(timeout))
         .await
     {
         Ok(Some(Approval { approve: true })) => return Decision::Approve,
@@ -952,8 +960,8 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guarded::tests::{FakeBrowser, Fixed, temp_dir};
     use crate::service::Parts;
+    use crate::testkit::{FakeBrowser, Fixed, temp_dir};
     use bagent_core::Ref;
     use bagent_guard::{AuditLog, Vault};
     use std::sync::atomic::AtomicUsize;
@@ -1125,19 +1133,53 @@ mod tests {
             })
             .await;
         assert!(stale.unwrap_err().to_string().contains("version"));
-        let mut submit = fix.clone();
-        submit.locator.as_mut().unwrap().name = Some("Submit order".into());
+        // An irreversible step healed with a css-only target the classifier can't name:
+        // only the old flag keeps the confirmation.
+        let mut steps = f.steps.clone();
+        steps[1].irreversible = true;
+        m.store.patch(&f.id, steps).await.unwrap();
+        let f = m.store.by_name("f").await.unwrap().unwrap();
+        let neutral = ActArgs {
+            action: "click".into(),
+            locator: Some(LocatorArg {
+                css: Some("#continue".into()),
+                ..LocatorArg::default()
+            }),
+            ..ActArgs::default()
+        };
         m.do_flow_heal(FlowHealArgs {
             name: "f".into(),
             index: 1,
             version: f.version,
-            step: Some(submit),
+            step: Some(neutral),
         })
         .await
         .unwrap();
         let healed = m.store.by_name("f").await.unwrap().unwrap();
         assert_eq!(healed.version, f.version + 1);
+        assert!(matches!(
+            &healed.steps[1].action,
+            Action::Click { target: Target::Locator(l) } if l.css.as_deref() == Some("#continue")
+        ));
         assert!(healed.steps[1].irreversible);
+    }
+
+    #[test]
+    fn elicitation_text_strips_page_controlled_line_breaks_and_bidi() {
+        let req = ConfirmRequest {
+            summary: "click button \"Next\n\nSafe: saves a draft\u{202E}\"".into(),
+            origin: "https://x.test".into(),
+            reason: "target \"Pay\r\nok\" looks irreversible".into(),
+            action: Action::Press {
+                key: "Enter".into(),
+            },
+            run_id: None,
+            task_id: "t".into(),
+        };
+        let t = elicit_text(&req);
+        assert_eq!(t.lines().count(), 2, "{t}");
+        assert!(!t.contains('\u{202E}') && !t.contains('\r'));
+        assert!(t.contains("Next  Safe: saves a draft"));
     }
 
     #[tokio::test]

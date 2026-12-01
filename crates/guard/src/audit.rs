@@ -31,6 +31,10 @@ pub struct AuditEntry {
     pub decision: AuditDecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Written before the action runs; its outcome follows as a second line for the same
+    /// action. An attempt with no outcome line means the action may have run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attempt: bool,
 }
 
 impl AuditEntry {
@@ -45,6 +49,7 @@ impl AuditEntry {
             action: action.clone(),
             decision,
             reason: None,
+            attempt: false,
         }
     }
 

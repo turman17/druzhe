@@ -1,4 +1,4 @@
-use bagent_core::{Action, Locator, Snapshot, Step, Target};
+use bagent_core::{Action, Element, Locator, Snapshot, Step, Target};
 
 /// Single words that mark an element as committing something. Matched as whole tokens,
 /// case-insensitively, so "Posts" or "Submitted" do not match. Multilingual-lite: en, es,
@@ -127,7 +127,11 @@ const FIELD_ROLES: &[&str] = &[
 /// - Enter or Space acts on the focused element, taken from `prev` (the step before):
 ///   a form field submits, a search box does not, a clicked button is judged by its name,
 ///   and unknown focus is irreversible.
-/// - Typing, filling and navigation never commit on their own.
+/// - Typing a newline presses Enter in the target, so it is judged like Enter there.
+/// - Filling and navigation never commit on their own.
+///
+/// This judges what a step says about itself (names a caller wrote); [`live_reason`] judges
+/// the element the page has at act time, which is what the guard enforces.
 pub fn irreversible_reason(
     step: &Step,
     prev: Option<&Step>,
@@ -142,20 +146,138 @@ pub fn irreversible_reason(
         }
         Action::Upload { .. } => Some("upload sends local files to the site".into()),
         Action::Press { key } if activates(key) => focus_reason(prev),
+        Action::Type { text, .. } if has_newline(text) => focus_reason(Some(step)),
         _ => None,
+    }
+}
+
+fn has_newline(s: &str) -> bool {
+    s.contains(['\n', '\r'])
+}
+
+/// Roles that activate on Enter or Space like a click.
+const ACTIVATE_ROLES: &[&str] = &[
+    "button",
+    "link",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "tab",
+    "option",
+];
+
+/// Why `action` needs confirmation, judged from the live element it acts on (`el`, from
+/// `Browser::describe` at act time) and, for key presses, the focused element (`focus`).
+/// Fails closed: an element that cannot be described, or has no name, asks.
+///
+/// - Click and Check: the element's accessible name.
+/// - Upload: always (local data leaves the machine).
+/// - Enter or Space: judged on the focused element: a button or link as a click on it,
+///   Space in a text field types, Enter in a search field searches, Enter in any other field
+///   may submit or send, nothing focused (body) does nothing.
+/// - Type: into a button or link it activates it (a click); a newline is Enter on the target.
+/// - Fill, Select, Navigate, Scroll, Wait never commit on their own.
+pub fn live_reason(
+    action: &Action,
+    el: Option<&Element>,
+    focus: Option<&Element>,
+) -> Option<String> {
+    match action {
+        Action::Click { .. } | Action::Check { .. } => activate_reason(el),
+        Action::Upload { .. } => Some("upload sends local files to the site".into()),
+        Action::Press { key } if activates(key) => key_reason(key, focus),
+        Action::Type { text, .. } => match el {
+            Some(e) if is_activator(e) => activate_reason(el),
+            _ if has_newline(text) => key_reason("Enter", el),
+            // A typed space toggles a checkbox, radio or switch.
+            Some(_) if text.contains(' ') => key_reason(" ", el),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_activator(e: &Element) -> bool {
+    ACTIVATE_ROLES.contains(&e.role.as_str())
+        || matches!(e.tag.as_str(), "button" | "a")
+        || e.submits
+}
+
+fn is_field(e: &Element) -> bool {
+    FIELD_ROLES.contains(&e.role.as_str())
+        || e.role == "searchbox"
+        || matches!(e.tag.as_str(), "input" | "textarea" | "select")
+}
+
+/// A click (or the same by keyboard) on `el`.
+fn activate_reason(el: Option<&Element>) -> Option<String> {
+    let Some(e) = el else {
+        return Some("the target could not be checked on the page".into());
+    };
+    let name = e.name.trim();
+    if name.is_empty() {
+        return Some(format!(
+            "the target {} has no name to judge",
+            element_label(e)
+        ));
+    }
+    // A harmless aria-label must not hide a visible "Pay".
+    [name, e.text.trim()]
+        .into_iter()
+        .find(|t| is_irreversible_text(t))
+        .map(|t| format!("target {t:?} looks irreversible"))
+}
+
+fn key_reason(key: &str, focus: Option<&Element>) -> Option<String> {
+    let Some(e) = focus else {
+        return Some("key press with unknown focus may submit a form".into());
+    };
+    let space = key == " "
+        || key
+            .rsplit('+')
+            .next()
+            .is_some_and(|k| matches!(k.to_ascii_lowercase().as_str(), "space" | "spacebar"));
+    if is_activator(e) {
+        return activate_reason(Some(e));
+    }
+    if is_field(e) {
+        let text =
+            matches!(e.role.as_str(), "textbox" | "searchbox" | "combobox") || e.tag == "textarea";
+        return match (space, text) {
+            (true, true) => None,
+            // Space toggles a checkbox, radio or switch: like a click on it.
+            (true, false) => activate_reason(Some(e)),
+            (false, _) if e.search || e.role == "searchbox" => None,
+            (false, _) => Some("Enter in a form field may submit or send it".into()),
+        };
+    }
+    if matches!(e.tag.as_str(), "body" | "html") {
+        return None;
+    }
+    activate_reason(Some(e))
+}
+
+/// e.g. `button "Place order"`, or the tag when the role is empty.
+pub fn element_label(e: &Element) -> String {
+    let kind = if e.role.is_empty() { &e.tag } else { &e.role };
+    if e.name.trim().is_empty() {
+        kind.clone()
+    } else {
+        format!("{kind} {:?}", e.name)
     }
 }
 
 /// Keys that submit a form from a field or activate a focused button (with any modifiers).
 fn activates(key: &str) -> bool {
+    // The page's key parser takes any case ("enter", "Control+SPACE").
     let k = if key == " " {
-        key
+        key.to_string()
     } else {
-        key.rsplit('+').next().unwrap_or(key)
+        key.rsplit('+').next().unwrap_or(key).to_ascii_lowercase()
     };
     matches!(
-        k,
-        "Enter" | "NumpadEnter" | "Return" | "Space" | "Spacebar" | " "
+        k.as_str(),
+        "enter" | "numpadenter" | "return" | "space" | "spacebar" | " "
     )
 }
 
@@ -442,5 +564,126 @@ mod tests {
             value: "submit".into(),
         });
         assert!(irreversible_reason(&s, None, None).is_none());
+    }
+
+    #[test]
+    fn typed_newline_is_enter_in_the_field() {
+        let typed = |text: &str, l: Locator| Step {
+            locators: vec![l.clone()],
+            ..step(Action::Type {
+                target: l.into(),
+                text: text.into(),
+            })
+        };
+        let email = Locator::role("textbox", "Email");
+        assert!(irreversible_reason(&typed("me@x.test\n", email.clone()), None, None).is_some());
+        assert!(irreversible_reason(&typed("a\rb", email.clone()), None, None).is_some());
+        assert!(irreversible_reason(&typed("me@x.test", email), None, None).is_none());
+        let search = Locator::role("searchbox", "Search");
+        assert!(irreversible_reason(&typed("shoes\n", search), None, None).is_none());
+    }
+
+    fn el(role: &str, name: &str, tag: &str) -> Element {
+        Element {
+            role: role.into(),
+            name: name.into(),
+            tag: tag.into(),
+            ..Element::default()
+        }
+    }
+
+    fn click() -> Action {
+        Action::Click {
+            target: Locator::css("#x").into(),
+        }
+    }
+
+    #[test]
+    fn live_click_judges_the_resolved_element_not_the_locator() {
+        // A css-only target, or one whose locator says "Order", is judged by what it is.
+        let pay = el("button", "Delete order", "button");
+        assert!(live_reason(&click(), Some(&pay), None).is_some());
+        let next = el("button", "Next", "button");
+        assert!(live_reason(&click(), Some(&next), None).is_none());
+        let mut hidden = el("button", "Next", "button");
+        hidden.text = "Pay $20".into();
+        assert!(live_reason(&click(), Some(&hidden), None).is_some());
+    }
+
+    #[test]
+    fn live_click_fails_closed() {
+        assert!(live_reason(&click(), None, None).is_some());
+        let unnamed = el("button", "  ", "button");
+        assert!(live_reason(&click(), Some(&unnamed), None).is_some());
+        let check = Action::Check {
+            target: Locator::css("#x").into(),
+            checked: true,
+        };
+        assert!(live_reason(&check, None, None).is_some());
+    }
+
+    #[test]
+    fn live_type_newline_or_into_a_button_is_judged() {
+        let ty = |text: &str| Action::Type {
+            target: Locator::css("#x").into(),
+            text: text.into(),
+        };
+        let mut email = el("textbox", "Email", "input");
+        email.in_form = true;
+        assert!(live_reason(&ty("me@x.test\n"), Some(&email), None).is_some());
+        assert!(live_reason(&ty("me@x.test"), Some(&email), None).is_none());
+        let mut search = el("combobox", "Search", "input");
+        search.search = true;
+        assert!(live_reason(&ty("shoes\n"), Some(&search), None).is_none());
+        // A typed space or Enter on a focused button activates it.
+        let send = el("button", "Send", "button");
+        assert!(live_reason(&ty(" "), Some(&send), None).is_some());
+        let next = el("button", "Next", "button");
+        assert!(live_reason(&ty(" "), Some(&next), None).is_none());
+        // Unknown target with a newline fails closed.
+        assert!(live_reason(&ty("x\n"), None, None).is_some());
+    }
+
+    #[test]
+    fn live_keys_judge_the_focused_element() {
+        let press = |k: &str| Action::Press { key: k.into() };
+        let mut search = el("searchbox", "Search", "input");
+        search.search = true;
+        assert!(live_reason(&press("Enter"), None, Some(&search)).is_none());
+        let email = el("textbox", "Email", "input");
+        assert!(live_reason(&press("Enter"), None, Some(&email)).is_some());
+        assert!(live_reason(&press("Space"), None, Some(&email)).is_none());
+        let chat = el("textbox", "Message", "div");
+        assert!(live_reason(&press("Enter"), None, Some(&chat)).is_some());
+        let submit = el("button", "Submit application", "button");
+        assert!(live_reason(&press("Space"), None, Some(&submit)).is_some());
+        let next = el("link", "Next page", "a");
+        assert!(live_reason(&press("Enter"), None, Some(&next)).is_none());
+        let terms = el("checkbox", "Delete my data", "input");
+        assert!(live_reason(&press("Space"), None, Some(&terms)).is_some());
+        let body = el("", "", "body");
+        assert!(live_reason(&press("Enter"), None, Some(&body)).is_none());
+        assert!(live_reason(&press("Enter"), None, None).is_some());
+        assert!(live_reason(&press("Tab"), None, None).is_none());
+        // The page's key parser is case-insensitive, so the guard is too.
+        for k in ["enter", "RETURN", "Control+enter", "space"] {
+            assert!(live_reason(&press(k), None, Some(&submit)).is_some(), "{k}");
+            assert!(
+                irreversible_reason(&step(press(k)), None, None).is_some(),
+                "{k}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_typed_space_toggles_a_checkbox() {
+        let ty = Action::Type {
+            target: Locator::css("#x").into(),
+            text: " ".into(),
+        };
+        let terms = el("checkbox", "Delete my data", "input");
+        assert!(live_reason(&ty, Some(&terms), None).is_some());
+        let field = el("textbox", "Delete reason", "input");
+        assert!(live_reason(&ty, Some(&field), None).is_none());
     }
 }

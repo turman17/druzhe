@@ -305,6 +305,8 @@ impl Ui {
         let mut steps = Vec::new();
         for line in complete.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
             match serde_json::from_slice::<AuditEntry>(line) {
+                // The outcome line that follows is the step.
+                Ok(e) if e.attempt => {}
                 Ok(e) => {
                     let n = runs.len();
                     let run = runs.push(e);
@@ -1158,13 +1160,15 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
     let result = async {
         let svc = Arc::new(Service::open(paths.clone(), config).await?);
-        let db = format!("sqlite://{}", paths.flows_db().display());
-        let store = FlowStore::open(&db).await.with_context(|| db.clone())?;
         let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .with_context(|| format!("bind 127.0.0.1:{port}"))?;
         let port = tcp.local_addr()?.port();
-        let ui = Ui::new(svc.clone(), store, gen_token()?, port);
+        // The dashboard opens in the Chrome being driven: keep the agent off it, in this
+        // process and in any other (`bagent mcp`) that reads the announced port.
+        svc.set_ui_port(port);
+        std::fs::write(paths.ui_port_file(), format!("{port}\n"))?;
+        let ui = Ui::new(svc.clone(), svc.store(), gen_token()?, port);
         ui.spawn_workers(svc.take_confirm_queue());
         let url = format!("http://127.0.0.1:{port}/#token={}", ui.token);
         println!("{url}");
@@ -1183,6 +1187,7 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
     .await;
     let _ = std::fs::remove_file(paths.socket());
     let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::remove_file(paths.ui_port_file());
     tracing::info!("daemon stopped");
     result
 }

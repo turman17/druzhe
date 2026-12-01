@@ -40,6 +40,10 @@ interface Session {
   token?: string;
   /** The daemon sent `pair` on this socket, so a `paired` may follow. */
   pairing: boolean;
+  /** The user clicked "Code matches" for this socket's code. */
+  confirmed?: boolean;
+  /** The issued token, held until the user confirms the code. */
+  pendingToken?: string;
 }
 
 export class Router {
@@ -63,6 +67,24 @@ export class Router {
     return { type: "hello", ...(nonce !== undefined && { nonce }), ext_version: this.extVersion };
   }
 
+  /** The user clicked "Code matches" in the popup for `code`, the code it was shown. */
+  async confirmPairCode(code: string): Promise<void> {
+    const s = this.session;
+    if (this.state.pairCode === undefined || code !== this.state.pairCode || s.nonce !== undefined) return;
+    s.confirmed = true;
+    return this.finishPairing(s);
+  }
+
+  /** Stores the token once it was issued and the user confirmed the code, in either order. */
+  private async finishPairing(s: Session): Promise<void> {
+    if (!s.confirmed || s.pendingToken === undefined) return;
+    const token = s.pendingToken;
+    s.pendingToken = undefined;
+    await this.store.setToken(token);
+    if (this.session !== s) return;
+    this.update({ pairCode: undefined, authed: true });
+  }
+
   /** User-initiated reset (the daemon was unpaired): the next hello asks to pair again. */
   async forgetPairing(): Promise<void> {
     await this.store.clearToken();
@@ -82,10 +104,10 @@ export class Router {
       case "paired":
         if (!s.pairing) return;
         s.pairing = false;
-        await this.store.setToken(msg.token);
-        if (this.session !== s) return;
-        this.update({ pairCode: undefined, authed: true });
-        return;
+        // A port squatter can send `pair` and `paired` itself; only the user, comparing the
+        // popup code with the CLI, decides that this server is our daemon.
+        s.pendingToken = msg.token;
+        return this.finishPairing(s);
       case "challenge":
         return this.answer(s, msg.nonce, msg.proof);
     }

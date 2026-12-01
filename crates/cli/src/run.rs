@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use bagent_agent::{Agent, AgentOpts, Guard, Model, Router, RunReport, RunStatus, Task};
+use bagent_agent::{Agent, AgentOpts, Model, Router, RunReport, RunStatus, Task};
 use bagent_core::{
     ActOutcome, Action, Browser, Postcondition, Snapshot, SnapshotOpts, Target, Tier,
 };
-use bagent_guard::{AuditLog, OriginAllowlist, Vault};
+use bagent_guard::Vault;
 use bagent_llm::{
     Anthropic, ChatRequest, ChatResponse, EventStream, Gemini, LlmError, LlmProvider, OpenAiCompat,
     Part, StopReason, StreamEvent, ToolCall, Usage,
@@ -331,6 +331,13 @@ impl Browser for MeteredBrowser {
         Ok(out)
     }
 
+    async fn describe(
+        &self,
+        target: Option<&Target>,
+    ) -> bagent_core::Result<Option<bagent_core::Element>> {
+        self.inner.describe(target).await
+    }
+
     async fn read_text(&self, scope: Option<&Target>) -> bagent_core::Result<String> {
         self.inner.read_text(scope).await
     }
@@ -412,17 +419,6 @@ pub fn start_url(task: &str) -> Option<String> {
         })
 }
 
-/// `profile.toml` keys as `a.b` paths; names only, values stay in the vault.
-fn profile_keys(t: &toml::Table, prefix: &str, out: &mut Vec<String>) {
-    for (k, v) in t {
-        let key = format!("{prefix}{k}");
-        match v {
-            toml::Value::Table(t) => profile_keys(t, &format!("{key}."), out),
-            _ => out.push(key),
-        }
-    }
-}
-
 fn load_profile(paths: &Paths) -> Result<(Vault, Vec<String>)> {
     let path = paths.config_dir.join("profile.toml");
     let text = match std::fs::read_to_string(&path) {
@@ -431,10 +427,7 @@ fn load_profile(paths: &Paths) -> Result<(Vault, Vec<String>)> {
         Err(e) => return Err(e).with_context(|| path.display().to_string()),
     };
     let vault = Vault::from_toml(&text).with_context(|| path.display().to_string())?;
-    let mut keys = Vec::new();
-    if let Ok(t) = text.parse::<toml::Table>() {
-        profile_keys(&t, "", &mut keys);
-    }
+    let keys = vault.keys();
     Ok((vault, keys))
 }
 
@@ -443,15 +436,8 @@ pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result
     let meter = Arc::new(Mutex::new(Meter::default()));
     let router = router(&svc.config, &args, &meter)?;
     let (vault, keys) = load_profile(&svc.paths)?;
-    let patterns = if args.allow.is_empty() {
-        &svc.config.guard.allowlist
-    } else {
-        &args.allow
-    };
-    let guard = Guard::new(svc.confirm())
-        .allowlist(OriginAllowlist::new(patterns)?)
-        .vault(vault)
-        .audit(AuditLog::open(&svc.paths.audit_log())?);
+    // The profile is re-read per run so edits apply without a daemon restart.
+    let guard = svc.guard(&args.allow)?.vault(vault);
     let agent = Agent::new(router, guard, svc.store()).opts(AgentOpts {
         profile_keys: keys,
         ..AgentOpts::default()
@@ -491,7 +477,7 @@ pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result
     // As with flow replay in the service: the agent future is not provably `Send`, so it
     // runs on a blocking thread.
     let rt = tokio::runtime::Handle::current();
-    let report = tokio::task::spawn_blocking(move || rt.block_on(agent.run(&*browser, &task)))
+    let report = tokio::task::spawn_blocking(move || rt.block_on(agent.run(browser, &task)))
         .await
         .context("agent task")?;
     // Before the overlay goes: the last frames show where the run ended.
@@ -845,9 +831,10 @@ mod tests {
 
     #[test]
     fn profile_keys_are_dotted_names() {
-        let t: toml::Table = "a = 1\n[addr]\ncity = \"x\"".parse().unwrap();
-        let mut keys = Vec::new();
-        profile_keys(&t, "", &mut keys);
-        assert_eq!(keys, ["a", "addr.city"]);
+        let v = Vault::from_toml(
+            "a = 1\nb = { value = \"x\", origins = [\"b.test\"] }\n[addr]\ncity = \"x\"",
+        )
+        .unwrap();
+        assert_eq!(v.keys(), ["a", "addr.city", "b"]);
     }
 }

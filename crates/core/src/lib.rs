@@ -10,7 +10,7 @@ pub mod relay;
 mod snapshot;
 
 pub use action::{Action, Locator, Postcondition, Target, WaitCond};
-pub use browser::{ActOutcome, Browser, Confirm, ConfirmRequest, Decision, SnapshotOpts};
+pub use browser::{ActOutcome, Browser, Confirm, ConfirmRequest, Decision, Element, SnapshotOpts};
 pub use error::{Error, Result};
 pub use flow::{Flow, Step, Tier};
 pub use refs::Ref;

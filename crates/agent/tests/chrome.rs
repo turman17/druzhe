@@ -88,7 +88,7 @@ impl Confirm for Answer {
     }
 }
 
-async fn chrome() -> (Chrome, CdpBrowser) {
+async fn chrome() -> (Chrome, Arc<CdpBrowser>) {
     let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
     let chrome = Chrome::launch(&bin, true).await.unwrap();
     let t: Arc<dyn CdpTransport> = Arc::new(WsTransport::connect(chrome.ws_url()).await.unwrap());
@@ -107,7 +107,7 @@ async fn chrome() -> (Chrome, CdpBrowser) {
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
     let b = CdpBrowser::attach(t, Some(&session)).await.unwrap();
-    (chrome, b)
+    (chrome, Arc::new(b))
 }
 
 fn agent(llm: &Arc<ByName>, decision: Decision, store: &FlowStore, base: &str) -> Agent {
@@ -119,7 +119,12 @@ fn agent(llm: &Arc<ByName>, decision: Decision, store: &FlowStore, base: &str) -
     let host = base.split("://").nth(1).unwrap().split('/').next().unwrap();
     let guard = Guard::new(Arc::new(Answer(decision)))
         .allowlist(OriginAllowlist::new([format!("http://{host}")]).unwrap())
-        .vault(Vault::from_toml(r#"last_name = "Lovelace""#).unwrap());
+        .vault(
+            Vault::from_toml(&format!(
+                r#"last_name = {{ value = "Lovelace", origins = ["http://{host}"] }}"#
+            ))
+            .unwrap(),
+        );
     Agent::new(router, guard, store.clone())
 }
 
@@ -148,7 +153,7 @@ async fn records_on_the_ats_form_then_replays_without_llm_and_gates_submit() {
         ("fill", json!({"ref": "@Email", "value": "%email%"})),
     ]);
     let r = agent(&llm, Decision::Approve, &store, &base)
-        .run(&b, &task)
+        .run(b.clone(), &task)
         .await
         .unwrap();
     assert_eq!(r.status, RunStatus::Done, "{:#?}", r.steps);
@@ -165,7 +170,7 @@ async fn records_on_the_ats_form_then_replays_without_llm_and_gates_submit() {
     // Same task again on a fresh page: the saved flow replays with no model calls.
     let llm = ByName::new(vec![]);
     let r = agent(&llm, Decision::Approve, &store, &base)
-        .run(&b, &task.clone().param("first", "Grace"))
+        .run(b.clone(), &task.clone().param("first", "Grace"))
         .await
         .unwrap();
     assert_eq!(r.status, RunStatus::Done);
@@ -183,7 +188,10 @@ async fn records_on_the_ats_form_then_replays_without_llm_and_gates_submit() {
         ("click", json!({"ref": "@Submit Application"})),
     ]);
     let r = agent(&llm, Decision::Deny, &store, &base)
-        .run(&b, &Task::new("ats submit", "Submit").start_url(&form))
+        .run(
+            b.clone(),
+            &Task::new("ats submit", "Submit").start_url(&form),
+        )
         .await
         .unwrap();
     assert_eq!(r.status, RunStatus::Denied { step: 0 });
