@@ -1,0 +1,16 @@
+[package]
+name = "bagent-flow"
+description = "Flow store (SQLite) and replay for browser-agent."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bagent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
