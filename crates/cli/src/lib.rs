@@ -11,3 +11,4 @@ pub mod fetchira;
 pub mod guarded;
 pub mod mcp;
 pub mod service;
+pub mod ui;

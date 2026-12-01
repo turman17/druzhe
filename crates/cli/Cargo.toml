@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 bagent-agent = { path = "../agent" }
+axum.workspace = true
 bagent-cdp = { path = "../cdp" }
 bagent-core.workspace = true
 bagent-flow = { path = "../flow" }
@@ -21,9 +22,11 @@ bagent-guard = { path = "../guard" }
 bagent-page = { path = "../page" }
 bagent-relay = { path = "../relay" }
 clap.workspace = true
+futures-util.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = ["server", "macros", "schemars", "elicitation", "client", "transport-io", "transport-child-process"] }
 schemars.workspace = true
+rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -33,3 +36,5 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 bagent-cdp = { path = "../cdp" }
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
