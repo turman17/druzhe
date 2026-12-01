@@ -1,0 +1,53 @@
+# Overnight plan (2026-12-01 → 02)
+
+Requested by the user: finish the tasks, run the audit again, then create a new UI design in Figma (team
+"Smart Workout App") with a Ukrainian, Nadsat-style name, plus a design for the extension.
+If usage limits stop the session, resume from the first unchecked step here
+(`/loop resume docs/plans/overnight.md` keeps it going on its own).
+
+## 1. Finish build tasks
+- [ ] X4 merged into feat/v1, verify green, worktree removed.
+- [ ] H2-prep (what can run without the user): `cargo install --path crates/cli`; register
+      `bagent mcp` in Claude Code; host-mode end-to-end on the fixture sites through a headless
+      `claude -p` session using our MCP tools (record -> replay with 0 LLM calls -> gated submit);
+      standalone `bagent bench` on fixtures with the script provider; write results to docs/bench/.
+- [ ] H2-real stays for the user (needs their accounts, Chrome Allow click and approvals): Medium or
+      Substack publish, Greenhouse or Lever apply, Claude in Chrome comparison. Checklist in
+      docs/h2-checklist.md.
+
+## 2. Audit again (review wave 3)
+- [ ] code-reviewer over the whole of feat/v1 (not only the last diff): security, correctness, fake
+      tests, spec coverage of docs/specs/v1.md acceptance criteria.
+- [ ] Route findings to fix tasks; fix highs before anything else; verify green.
+- [ ] /simplify pass and docs (README, CHANGELOG, ADRs if a decision changed).
+
+## 3. Name (Nadsat-style Ukrainian)
+In A Clockwork Orange, Nadsat takes Slavic words and spells them in Latin letters: "droog" from друг
+(friend), "viddy" from видіти (to see). The product name follows the same rule, in Ukrainian.
+- Chosen: **Druh** (друг, "friend"). It is Nadsat's best-known word ("droog"), in its Ukrainian
+  form. The agent is your droog in the browser. It is short, easy to type, and works as the CLI
+  name (`druh run`, `druh mcp`).
+- Alternatives kept for the user: **Kermo** (кермо, steering wheel), **Bachu** (бачу, "I see"),
+  **Shvydko** (швидко, "fast").
+- The design uses the name. Renaming the code and binary (`bagent` -> `druh`) waits for user approval.
+
+## 4. Figma design (team "Smart Workout App", new file "Druh — UI v2")
+Process: figma-use + figma-generate-design skills, design tokens first (variables, light + dark),
+then components, then screens. It follows frontend best practice: 8 pt grid, WCAG AA contrast,
+visible focus states, reduced-motion variants, and consistent states (empty, loading, error).
+- [ ] Brand page: name, logotype, mark (droog eye / cursor), palette, type scale, motion principles.
+- [ ] Foundations: color/spacing/radius/type variables (light + dark), elevation, icon set rules.
+- [ ] Components: buttons, inputs, tabs, table rows, step row (tier/model/tokens/$), confirmation
+      card, status pill, code/snapshot block, toast, modal, live-view frame with agent cursor.
+- [ ] Dashboard screens (desktop 1440 + narrow 390): Live run (screencast + steps + caption),
+      Confirmations, Flows list + detail, Audit, Usage, Settings, Connection/pairing. Empty and
+      error states.
+- [ ] Extension: popup (paired / unpaired with code-match / attached tab / error), toolbar icon set
+      (16/32/48/128, idle/active/needs-approval), in-page overlay spec (border glow, cursor,
+      highlight, caption) with motion timings.
+- [ ] Hand-off notes in the file: tokens map to webui CSS variables, and component names map to
+      webui components.
+
+## 5. Morning report
+- [ ] Short summary for the user: what merged, audit results, Figma link, decisions needing approval
+      (name/rename, H2 targets, push/PR).
