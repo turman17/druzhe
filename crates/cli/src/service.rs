@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,6 +25,7 @@ use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::{ConfirmChain, PairingSlot};
 use crate::connect::{self, Tab};
 use crate::guarded::Guarded;
+use crate::record::{self, Live};
 
 /// How long `bagent pair` waits for the extension to show a code, and the code stays valid.
 const PAIR_WAIT: Duration = Duration::from_secs(120);
@@ -82,6 +83,8 @@ pub struct Service {
     listening: Arc<AtomicBool>,
     active: Mutex<Instant>,
     shutdown: Notify,
+    /// The one screencast of this process, shared by the dashboard and recordings.
+    live: OnceLock<Arc<Live>>,
 }
 
 impl Service {
@@ -101,6 +104,7 @@ impl Service {
             listening: Arc::default(),
             active: Mutex::new(Instant::now()),
             shutdown: Notify::new(),
+            live: OnceLock::new(),
         }
     }
 
@@ -442,6 +446,24 @@ impl Service {
         conn.as_ref()
             .map(|c| c.browser.clone())
             .ok_or_else(|| anyhow!("not connected"))
+    }
+
+    /// The screencast of the attached tab (created on first use).
+    pub fn live(self: &Arc<Self>) -> Arc<Live> {
+        self.live
+            .get_or_init(|| {
+                let src: Arc<dyn record::Source> = Arc::new(Arc::downgrade(self));
+                Live::new(src, record::recordings_dir(&self.paths))
+            })
+            .clone()
+    }
+
+    /// The attached tab's transport and flat session (`None`: the transport is rooted at the
+    /// tab), for the screencast. `None` when not connected; never connects.
+    pub async fn page_target(&self) -> Option<(Arc<dyn CdpTransport>, Option<String>)> {
+        let conn = self.conn.lock().await;
+        let c = conn.as_ref()?;
+        Some((c.cdp.clone()?, c.session.clone()))
     }
 
     /// A guarded browser for one task. `allow` overrides the config allowlist when non-empty.

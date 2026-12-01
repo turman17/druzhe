@@ -118,9 +118,9 @@
       return URL.createObjectURL(blob);
     }
 
-    // Live events over fetch (EventSource can't send the Bearer header). Reconnects after a drop;
-    // stops for good on 401/403 and reports it through onError.
-    function events(onEvent, onError) {
+    // An SSE stream over fetch (EventSource can't send the Bearer header). Reconnects after a
+    // drop; stops for good on 401/403 and reports it through onError.
+    function stream(path, onEvent, onError) {
       let closed = false;
       let ctrl = null;
       let timer = null;
@@ -128,7 +128,7 @@
         while (!closed) {
           ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
           try {
-            const r = await doFetch(base + '/api/events', {
+            const r = await doFetch(base + path, {
               method: 'GET',
               headers: headers({ accept: 'text/event-stream' }),
               signal: ctrl && ctrl.signal,
@@ -165,15 +165,23 @@
       };
     }
 
+    const events = (onEvent, onError) => stream('/api/events', onEvent, onError);
+    // Live JPEG frames ({ jpeg: base64, width, height, at }) of the attached tab. The server
+    // runs the screencast only while a stream is open, so close() it when the view goes away.
+    const screencast = (onFrame, onError) =>
+      stream('/api/runs/current/screencast', (type, data) => { if (type === 'frame') onFrame(data); }, onError);
+
     return {
       request,
       events,
+      screencast,
       status: () => request('GET', '/api/status'),
       runs: (limit) => request('GET', '/api/runs' + query({ limit })),
       currentRun: () => request('GET', '/api/runs/current').then((r) => r.run),
       run: (id) => request('GET', `/api/runs/${seg(id)}`),
       stopRun: (id) => request('POST', `/api/runs/${seg(id)}/stop`, {}),
       screenshotUrl: (id) => blobUrl(`/api/runs/${seg(id)}/screenshot`),
+      recordingUrl: (id) => blobUrl(`/api/runs/${seg(id)}/recording`),
       confirmations: () => request('GET', '/api/confirmations'),
       decide: (id, decision) => request('POST', `/api/confirmations/${seg(id)}`, { decision }),
       flows: () => request('GET', '/api/flows'),

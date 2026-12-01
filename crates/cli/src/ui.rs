@@ -36,6 +36,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::api::{Command, Request};
 use crate::config::{Config, Paths};
 use crate::daemon;
+use crate::record::{self, Live};
 use crate::service::Service;
 use runs::{AuditQuery, RunStatus, Runs};
 
@@ -43,6 +44,8 @@ use runs::{AuditQuery, RunStatus, Runs};
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; font-src 'self'";
 const TICK: Duration = Duration::from_millis(250);
 const CONNECTION_POLL: Duration = Duration::from_secs(2);
+/// A frame counts as a run's screenshot up to this long after the run ended.
+const SHOT_GRACE_MS: u64 = 5_000;
 
 #[derive(RustEmbed)]
 #[folder = "../../webui/dist/"]
@@ -91,6 +94,8 @@ pub struct Ui {
     pending: Mutex<BTreeMap<u64, Pending>>,
     next_confirm: Mutex<u64>,
     events: broadcast::Sender<Event>,
+    /// Screencast of the attached tab, running only while a live view watches.
+    live: Arc<Live>,
 }
 
 #[derive(Debug)]
@@ -127,6 +132,17 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> std::result::Result<T, ApiError> 
 impl Ui {
     /// `port` is where the server listens; only that port is accepted in `Host` and `Origin`.
     pub fn new(svc: Arc<Service>, store: FlowStore, token: String, port: u16) -> Arc<Self> {
+        let live = svc.live();
+        Self::with_live(svc, store, token, port, live)
+    }
+
+    fn with_live(
+        svc: Arc<Service>,
+        store: FlowStore,
+        token: String,
+        port: u16,
+        live: Arc<Live>,
+    ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
         let ui = Arc::new(Self {
             svc,
@@ -143,6 +159,7 @@ impl Ui {
             pending: Mutex::default(),
             next_confirm: Mutex::new(0),
             events,
+            live,
         });
         ui.ingest_audit();
         ui.mark_sent();
@@ -154,9 +171,11 @@ impl Ui {
             .route("/api/status", get(status))
             .route("/api/runs", get(runs_list))
             .route("/api/runs/current", get(run_current))
+            .route("/api/runs/current/screencast", get(screencast))
             .route("/api/runs/{id}", get(run_get))
             .route("/api/runs/{id}/stop", post(run_stop))
             .route("/api/runs/{id}/screenshot", get(screenshot))
+            .route("/api/runs/{id}/recording", get(recording))
             .route("/api/confirmations", get(confirmations))
             .route("/api/confirmations/{id}", post(decide))
             .route("/api/flows", get(flows))
@@ -368,6 +387,22 @@ impl Ui {
                 );
             }
         }
+    }
+
+    /// The newest screencast frame if it arrived during run `id` (or just after it ended).
+    fn shot_of(&self, id: &str) -> Option<record::Frame> {
+        let run = lock(&self.runs).summary(id, now_ms(), &self.waiting())?;
+        let (frame, at) = self.live.latest()?;
+        let started = run["started_at"].as_u64()? * 1000;
+        let ended = run["ended_at"].as_u64().map(|t| t * 1000 + SHOT_GRACE_MS);
+        (at >= started && ended.is_none_or(|e| at <= e)).then_some(frame)
+    }
+
+    /// A run's detail with `has_screenshot` filled in.
+    fn detail(&self, id: &str) -> Option<Value> {
+        let mut v = lock(&self.runs).detail(id, now_ms(), &self.waiting())?;
+        v["has_screenshot"] = json!(self.shot_of(id).is_some());
+        Some(v)
     }
 
     async fn call(&self, cmd: Command) -> std::result::Result<Value, ApiError> {
@@ -636,18 +671,13 @@ async fn runs_list(State(ui): State<Arc<Ui>>, Query(q): Query<Limit>) -> ApiResu
 }
 
 async fn run_current(State(ui): State<Arc<Ui>>) -> ApiResult {
-    let waiting = ui.waiting();
-    let runs = lock(&ui.runs);
-    let now = now_ms();
-    let run = runs
-        .current(now, &waiting)
-        .and_then(|id| runs.detail(&id, now, &waiting));
+    let id = lock(&ui.runs).current(now_ms(), &ui.waiting());
+    let run = id.and_then(|id| ui.detail(&id));
     Ok(Json(json!({"run": run})))
 }
 
 async fn run_get(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
-    lock(&ui.runs)
-        .detail(&id, now_ms(), &ui.waiting())
+    ui.detail(&id)
         .map(Json)
         .ok_or_else(|| ApiError::not_found("such run"))
 }
@@ -680,8 +710,53 @@ async fn run_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResul
     run_get(State(ui), Path(id)).await
 }
 
-async fn screenshot() -> ApiError {
-    ApiError::not_found("screenshot")
+async fn screenshot(
+    State(ui): State<Arc<Ui>>,
+    Path(id): Path<String>,
+) -> std::result::Result<Response, ApiError> {
+    let frame = ui
+        .shot_of(&id)
+        .ok_or_else(|| ApiError::not_found("screenshot"))?;
+    let jpeg = record::frame_jpeg(&frame)?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response())
+}
+
+async fn recording(
+    State(ui): State<Arc<Ui>>,
+    Path(id): Path<String>,
+) -> std::result::Result<Response, ApiError> {
+    let path =
+        record::recording_path(ui.live.dir(), &id).map_err(|e| ApiError::bad(e.to_string()))?;
+    let gif = std::fs::read(&path).map_err(|_| ApiError::not_found("recording"))?;
+    Ok(([(header::CONTENT_TYPE, "image/gif")], gif).into_response())
+}
+
+/// Live frames of the attached tab as `frame` events (`{ jpeg, width, height, at }`, `jpeg`
+/// base64). The screencast runs while at least one stream is open; a slow client skips frames.
+async fn screencast(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
+    let viewer = ui.live.subscribe();
+    let first = ui.live.latest().map(|(f, _)| f);
+    let frame_event = |f: record::Frame| {
+        let data =
+            json!({"jpeg": &*f.jpeg_b64, "width": f.width, "height": f.height, "at": now_ms()});
+        Ok::<_, Infallible>(SseEvent::default().event("frame").data(data.to_string()))
+    };
+    // A still page sends no new frame, so a new viewer starts from the newest one.
+    let head = futures_util::stream::iter(first.map(frame_event));
+    let tail = futures_util::stream::unfold(viewer, move |mut v| async move {
+        loop {
+            match v.frames.recv().await {
+                Ok(f) => return Some((frame_event(f), v)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(futures_util::StreamExt::chain(head, tail)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
 }
 
 async fn confirmations(State(ui): State<Arc<Ui>>) -> ApiResult {

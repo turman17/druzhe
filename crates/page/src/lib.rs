@@ -12,6 +12,7 @@ mod page;
 mod read;
 mod refs;
 mod resolve;
+pub mod screencast;
 mod snapshot;
 
 pub use ax::{AxNode, AxProperty, AxValue, parse_full_tree};
