@@ -1,0 +1,15 @@
+browser-agent
+Copyright 2026 The browser-agent authors
+
+This product includes software ported from agent-browser
+(https://github.com/vercel-labs/agent-browser), Copyright Vercel, Inc.,
+licensed under the Apache License, Version 2.0.
+
+Ported and modified files (each carries a header naming its upstream source):
+  crates/page/src/snapshot.rs  <- cli/src/native/snapshot.rs
+  crates/page/src/capture.rs   <- cli/src/native/snapshot.rs
+  crates/page/src/refs.rs      <- cli/src/native/element.rs
+  crates/page/src/resolve.rs   <- cli/src/native/element.rs
+  crates/page/src/diff.rs      <- cli/src/native/diff.rs
+
+agent-browser's native/a11y module (which bundles MPL-2.0 axe-core) is not included.

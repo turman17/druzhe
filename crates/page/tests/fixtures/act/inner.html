@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Inner</title><style>body { margin: 12px; }</style></head>
+<body>
+  <p><input id="field" aria-label="Inner field"></p>
+  <button id="btn" type="button">Inner button</button> <span id="out">none</span>
+<script>
+  const who = new URLSearchParams(location.search).get('who');
+  document.getElementById('btn').onclick = () => { document.getElementById('out').textContent = 'clicked ' + who; };
+</script>
+</body>
+</html>

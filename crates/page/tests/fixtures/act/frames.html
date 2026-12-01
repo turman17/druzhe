@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Frames</title></head>
+<body>
+  <h1>Frames</h1>
+  <iframe id="same" title="Same" src="inner.html?who=same" style="margin-top: 40px; width: 400px; height: 160px"></iframe>
+  <iframe id="oop" title="Cross" style="margin-left: 30px; width: 400px; height: 160px"></iframe>
+<script>
+  // Another site (localhost vs 127.0.0.1) so site isolation puts it in its own process.
+  const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+  document.getElementById('oop').src = 'http://' + other + ':' + location.port + '/inner.html?who=oop';
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+[package]
+name = "bagent-page"
+description = "Page model for browser-agent: accessibility snapshots with durable refs, text read, snapshot diffs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bagent-cdp = { path = "../cdp" }
+bagent-core.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]

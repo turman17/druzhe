@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Editor</title>
+<style>#ed { border: 1px solid #888; min-height: 80px; padding: 8px; }</style></head>
+<body>
+  <h1>Editor</h1>
+  <!-- Rich-text editor that owns its model: it cancels native editing and applies
+       beforeinput intents itself, so setting textContent/value from script does nothing. -->
+  <div id="ed" contenteditable="true" role="textbox" aria-label="Story" aria-multiline="true"></div>
+  <pre id="model"></pre>
+<script>
+  const ed = document.getElementById('ed'), out = document.getElementById('model');
+  let paras = [''];
+  function render() {
+    ed.replaceChildren(...paras.map((p) => { const d = document.createElement('p'); d.textContent = p || '​'; return d; }));
+    const last = ed.lastChild, sel = getSelection(), r = document.createRange();
+    r.selectNodeContents(last); r.collapse(false); sel.removeAllRanges(); sel.addRange(r);
+    out.textContent = JSON.stringify(paras);
+  }
+  ed.addEventListener('beforeinput', (e) => {
+    e.preventDefault();
+    if (e.inputType === 'insertText' || e.inputType === 'insertReplacementText') paras[paras.length - 1] += e.data;
+    else if (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') paras.push('');
+    else if (e.inputType === 'deleteContentBackward') paras[paras.length - 1] = paras[paras.length - 1].slice(0, -1);
+    render();
+  });
+  render();
+</script>
+</body>
+</html>

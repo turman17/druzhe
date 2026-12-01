@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Cards</title>
+<style>
+  .card { cursor: pointer; padding: 8px; border: 1px solid #999; margin: 4px; }
+  .plan input { display: none; }
+</style>
+</head>
+<body>
+  <h2>Pick one</h2>
+  <div class="card" onclick="this.dataset.hit = 1">Open settings</div>
+  <div class="card"><span>Nested text inherits pointer</span></div>
+  <div tabindex="0">Focusable panel</div>
+  <div contenteditable="true">Edit me</div>
+  <label class="plan card"><input type="radio" name="plan" checked> Pro plan</label>
+  <button>Real button</button>
+  <section id="side"><h3>Sidebar</h3><a href="#x">Side link</a></section>
+</body>
+</html>

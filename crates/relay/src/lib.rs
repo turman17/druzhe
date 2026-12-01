@@ -1,0 +1,463 @@
+//! Daemon side of the extension relay. The extension connects to `ws://127.0.0.1:<port>/extension`,
+//! pairs once (code confirmed by the user, then a random token), and forwards CDP over
+//! `chrome.debugger`. `ExtRelay` exposes that connection as a `CdpTransport`.
+//!
+//! Host and Origin checks only stop browsers (DNS rebinding, web pages); any local process can forge
+//! them, so the token is the real secret.
+
+mod auth;
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use bagent_cdp::{CdpTransport, Event};
+use bagent_core::relay::{RelayMsg, TabInfo};
+use bagent_core::{Error, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use auth::Pairing;
+
+pub const DEFAULT_PORT: u16 = 47321;
+const EVENT_CAPACITY: usize = 1024;
+
+pub struct RelayConfig {
+    /// 0 picks a free port (tests).
+    pub port: u16,
+    /// Where the pairing token lives (written 0600).
+    pub token_path: PathBuf,
+    /// Pins the extension id before pairing; otherwise the first paired id is pinned.
+    pub extension_id: Option<String>,
+    pub command_timeout: Duration,
+    pub ping_interval: Duration,
+}
+
+impl RelayConfig {
+    pub fn new(token_path: impl Into<PathBuf>) -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            token_path: token_path.into(),
+            extension_id: None,
+            command_timeout: Duration::from_secs(30),
+            ping_interval: Duration::from_secs(20),
+        }
+    }
+}
+
+/// Asks the user to confirm the pairing code shown in the extension (CLI prompt or dashboard).
+#[async_trait]
+pub trait ConfirmPairing: Send + Sync {
+    async fn confirm(&self, code: &str) -> bool;
+}
+
+/// Non-CDP replies the extension sends, plus our own disconnect marker so waiters stop early.
+#[derive(Clone)]
+enum Notice {
+    Msg(RelayMsg),
+    Disconnected,
+}
+
+#[derive(Default)]
+struct ConnState {
+    /// Generation and outbound queue of the active, authenticated connection.
+    active: Option<(u64, mpsc::UnboundedSender<RelayMsg>)>,
+    next_gen: u64,
+    replies: HashMap<u64, oneshot::Sender<Result<Value>>>,
+}
+
+struct Inner {
+    config: RelayConfig,
+    port: u16,
+    confirm: Arc<dyn ConfirmPairing>,
+    pairing: Mutex<Option<Pairing>>,
+    conn: Mutex<ConnState>,
+    events: broadcast::Sender<Event>,
+    notices: broadcast::Sender<Notice>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct ExtRelay {
+    inner: Arc<Inner>,
+    addr: SocketAddr,
+    next_id: AtomicU64,
+    server: JoinHandle<()>,
+}
+
+impl ExtRelay {
+    /// Binds 127.0.0.1 only and serves `/extension` in the background until dropped.
+    pub async fn bind(config: RelayConfig, confirm: Arc<dyn ConfirmPairing>) -> Result<Self> {
+        let pairing = auth::load(&config.token_path)?;
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, config.port)))
+                .await?;
+        let addr = listener.local_addr()?;
+        let inner = Arc::new(Inner {
+            config,
+            port: addr.port(),
+            confirm,
+            pairing: Mutex::new(pairing),
+            conn: Mutex::default(),
+            events: broadcast::channel(EVENT_CAPACITY).0,
+            notices: broadcast::channel(EVENT_CAPACITY).0,
+        });
+        let app = Router::new()
+            .route("/extension", get(upgrade))
+            .with_state(inner.clone());
+        let server = tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!("relay server: {e}");
+            }
+        });
+        Ok(Self {
+            inner,
+            addr,
+            next_id: AtomicU64::new(1),
+            server,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn is_connected(&self) -> bool {
+        lock(&self.inner.conn).active.is_some()
+    }
+
+    /// Attaches `chrome.debugger` to a tab; resolves when the extension reports `Attached`.
+    pub async fn attach(&self, tab_id: i64) -> Result<()> {
+        self.request(RelayMsg::Attach { tab_id }, |m| match m {
+            RelayMsg::Attached { tab_id: t } if *t == tab_id => Some(Ok(())),
+            RelayMsg::Detached { tab_id: t, reason } if t.is_none_or(|t| t == tab_id) => Some(Err(
+                Error::Transport(format!("tab {tab_id} detached: {reason}")),
+            )),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
+        self.request(RelayMsg::ListTabs, |m| match m {
+            RelayMsg::Tabs { tabs } => Some(Ok(tabs.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Sends `msg` and waits for the first notice `pick` accepts.
+    async fn request<T>(
+        &self,
+        msg: RelayMsg,
+        mut pick: impl FnMut(&RelayMsg) -> Option<Result<T>>,
+    ) -> Result<T> {
+        // Subscribe before sending so a fast reply cannot be missed.
+        let mut rx = self.inner.notices.subscribe();
+        self.inner.post(msg)?;
+        let wait = async {
+            loop {
+                match rx.recv().await {
+                    Ok(Notice::Msg(m)) => {
+                        if let Some(res) = pick(&m) {
+                            return res;
+                        }
+                    }
+                    Ok(Notice::Disconnected) | Err(broadcast::error::RecvError::Closed) => {
+                        return Err(Error::Transport("extension disconnected".into()));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                }
+            }
+        };
+        tokio::time::timeout(self.inner.config.command_timeout, wait)
+            .await
+            .map_err(|_| Error::Timeout("waiting for extension".into()))?
+    }
+}
+
+impl Drop for ExtRelay {
+    fn drop(&mut self) {
+        self.server.abort();
+        self.inner.deactivate(None);
+    }
+}
+
+#[async_trait]
+impl CdpTransport for ExtRelay {
+    async fn send(&self, session_id: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut c = lock(&self.inner.conn);
+            let Some((_, out)) = &c.active else {
+                return Err(Error::Transport("extension not connected".into()));
+            };
+            let msg = RelayMsg::Cdp {
+                session_id: session_id.map(String::from),
+                id,
+                method: method.to_string(),
+                params,
+            };
+            if out.send(msg).is_err() {
+                return Err(Error::Transport("extension not connected".into()));
+            }
+            c.replies.insert(id, tx);
+        }
+        let timeout = self.inner.config.command_timeout;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(Error::Transport(format!(
+                "extension disconnected during {method}"
+            ))),
+            Err(_) => {
+                lock(&self.inner.conn).replies.remove(&id);
+                Err(Error::Timeout(format!("{method} after {timeout:?}")))
+            }
+        }
+    }
+
+    fn events(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+}
+
+impl Inner {
+    fn post(&self, msg: RelayMsg) -> Result<()> {
+        let c = lock(&self.conn);
+        match &c.active {
+            Some((_, out)) if out.send(msg).is_ok() => Ok(()),
+            _ => Err(Error::Transport("extension not connected".into())),
+        }
+    }
+
+    /// Makes a connection the active one. Dropping the previous sender closes the old socket, and
+    /// clearing replies fails its in-flight commands.
+    fn activate(&self, out: mpsc::UnboundedSender<RelayMsg>) -> u64 {
+        let mut c = lock(&self.conn);
+        let had = c.active.is_some();
+        c.next_gen += 1;
+        let generation = c.next_gen;
+        c.active = Some((generation, out));
+        c.replies.clear();
+        drop(c);
+        if had {
+            let _ = self.notices.send(Notice::Disconnected);
+        }
+        generation
+    }
+
+    /// Deactivates `generation` (or whatever is active for `None`) if it is still current.
+    fn deactivate(&self, generation: Option<u64>) {
+        let mut c = lock(&self.conn);
+        match (&c.active, generation) {
+            (Some((g, _)), Some(want)) if *g != want => return,
+            (None, _) => return,
+            _ => {}
+        }
+        c.active = None;
+        c.replies.clear();
+        drop(c);
+        let _ = self.notices.send(Notice::Disconnected);
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        matches!(lock(&self.conn).active, Some((g, _)) if g == generation)
+    }
+
+    fn dispatch(&self, generation: u64, msg: RelayMsg) {
+        // A replaced connection may still flush a few frames; they belong to nobody now.
+        if !self.is_current(generation) {
+            return;
+        }
+        match msg {
+            RelayMsg::CdpResult { id, result, error } => {
+                let Some(reply) = lock(&self.conn).replies.remove(&id) else {
+                    return;
+                };
+                let res = match error {
+                    Some(e) => Err(Error::Cdp {
+                        code: e.code,
+                        message: e.message,
+                    }),
+                    None => Ok(result.unwrap_or(Value::Null)),
+                };
+                let _ = reply.send(res);
+            }
+            RelayMsg::CdpEvent {
+                session_id,
+                method,
+                params,
+            } => {
+                let _ = self.events.send(Event {
+                    session_id,
+                    method,
+                    params,
+                });
+            }
+            RelayMsg::Pong => {}
+            m @ (RelayMsg::Attached { .. } | RelayMsg::Detached { .. } | RelayMsg::Tabs { .. }) => {
+                let _ = self.notices.send(Notice::Msg(m));
+            }
+            other => tracing::debug!("relay: unexpected message from extension: {other:?}"),
+        }
+    }
+
+    fn host_ok(&self, headers: &HeaderMap) -> bool {
+        let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+            return false;
+        };
+        // We bind IPv4 loopback only, so IPv6 literals never legitimately reach us.
+        let (name, port) = host
+            .rsplit_once(':')
+            .map_or((host, None), |(n, p)| (n, Some(p)));
+        let name_ok = matches!(name, "127.0.0.1" | "localhost");
+        let port_ok = port.is_none_or(|p| p.parse() == Ok(self.port));
+        name_ok && port_ok
+    }
+
+    /// Returns the extension id when the Origin is an allowed `chrome-extension://` origin.
+    fn origin_ok(&self, headers: &HeaderMap) -> Option<String> {
+        let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
+        let id = origin.strip_prefix("chrome-extension://")?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        let paired = lock(&self.pairing).as_ref().map(|p| p.extension_id.clone());
+        match self.config.extension_id.clone().or(paired) {
+            Some(allowed) if allowed != id => None,
+            _ => Some(id.to_string()),
+        }
+    }
+}
+
+/// Host and Origin checks as an extractor, so a bad request is refused before the upgrade.
+struct Checked(String);
+
+impl FromRequestParts<Arc<Inner>> for Checked {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        inner: &Arc<Inner>,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        if !inner.host_ok(&parts.headers) {
+            return Err((StatusCode::FORBIDDEN, "bad host").into_response());
+        }
+        match inner.origin_ok(&parts.headers) {
+            Some(id) => Ok(Checked(id)),
+            None => Err((StatusCode::FORBIDDEN, "bad origin").into_response()),
+        }
+    }
+}
+
+async fn upgrade(
+    State(inner): State<Arc<Inner>>,
+    Checked(ext_id): Checked,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |socket| async move {
+        if let Err(e) = handle(socket, inner, ext_id).await {
+            tracing::debug!("relay connection: {e}");
+        }
+    })
+}
+
+async fn recv(socket: &mut WebSocket) -> Option<RelayMsg> {
+    while let Some(Ok(msg)) = socket.next().await {
+        match msg {
+            Message::Text(t) => match serde_json::from_str(t.as_str()) {
+                Ok(m) => return Some(m),
+                Err(e) => tracing::warn!("relay: unparsable message: {e}"),
+            },
+            Message::Close(_) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn send_msg(socket: &mut WebSocket, msg: &RelayMsg) -> Result<()> {
+    let text = serde_json::to_string(msg)?;
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|e| Error::Transport(e.to_string()))
+}
+
+async fn handle(mut socket: WebSocket, inner: Arc<Inner>, ext_id: String) -> Result<()> {
+    let hello = tokio::time::timeout(inner.config.command_timeout, recv(&mut socket))
+        .await
+        .map_err(|_| Error::Timeout("hello".into()))?;
+    match hello {
+        Some(RelayMsg::Hello { token: Some(t), .. }) => {
+            let ok = lock(&inner.pairing)
+                .as_ref()
+                .is_some_and(|p| auth::ct_eq(p.token.as_bytes(), t.as_bytes()));
+            if !ok {
+                let _ = socket.close().await;
+                return Err(Error::Denied("bad token".into()));
+            }
+        }
+        Some(RelayMsg::Hello { token: None, .. }) => {
+            let code = auth::pairing_code()?;
+            send_msg(&mut socket, &RelayMsg::Pair { code: code.clone() }).await?;
+            if !inner.confirm.confirm(&code).await {
+                let _ = socket.close().await;
+                return Err(Error::Denied("pairing declined".into()));
+            }
+            let pairing = Pairing {
+                token: auth::new_token()?,
+                extension_id: ext_id,
+            };
+            auth::save(&inner.config.token_path, &pairing)?;
+            let token = pairing.token.clone();
+            *lock(&inner.pairing) = Some(pairing);
+            send_msg(&mut socket, &RelayMsg::Paired { token }).await?;
+        }
+        _ => {
+            let _ = socket.close().await;
+            return Err(Error::Denied("expected hello".into()));
+        }
+    }
+    run(socket, inner).await;
+    Ok(())
+}
+
+/// Pumps the active connection until either side closes or a newer connection replaces it.
+async fn run(mut socket: WebSocket, inner: Arc<Inner>) {
+    let (out, mut out_rx) = mpsc::unbounded_channel();
+    let generation = inner.activate(out);
+    // The first tick fires at once, which doubles as the "you are live" signal to the extension.
+    let mut ping = tokio::time::interval(inner.config.ping_interval);
+    loop {
+        tokio::select! {
+            msg = out_rx.recv() => match msg {
+                Some(m) => if send_msg(&mut socket, &m).await.is_err() { break },
+                None => break,
+            },
+            _ = ping.tick() => if send_msg(&mut socket, &RelayMsg::Ping).await.is_err() { break },
+            msg = recv(&mut socket) => match msg {
+                Some(m) => inner.dispatch(generation, m),
+                None => break,
+            },
+        }
+    }
+    inner.deactivate(Some(generation));
+    let _ = socket.close().await;
+}
