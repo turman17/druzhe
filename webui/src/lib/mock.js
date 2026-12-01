@@ -1,0 +1,270 @@
+/* In-memory stand-in for the `bagent ui` server, used with ?mock=1 and by tests. It is a `fetch`
+   replacement over the fixtures in webui/mock/*.json, so the real API client runs unchanged.
+   /api/events replays mock/events.json (one step every few seconds) and echoes mutations. */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./view.js'));
+  else (root.BA = root.BA || {}).mock = factory(root.BA.view);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (view) {
+  'use strict';
+
+  const SHOT = '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600">'
+    + '<rect width="960" height="600" fill="#f4f4f2"/><rect width="960" height="56" fill="#24292f"/>'
+    + '<text x="24" y="36" fill="#fff" font-family="sans-serif" font-size="18">greenhouse · Acme Corp</text>'
+    + '<text x="24" y="104" fill="#111" font-family="sans-serif" font-size="26">Senior Platform Engineer</text>'
+    + '<rect x="24" y="140" width="420" height="36" rx="4" fill="#fff" stroke="#bbb"/>'
+    + '<rect x="24" y="196" width="420" height="36" rx="4" fill="#fff" stroke="#bbb"/>'
+    + '<rect x="24" y="252" width="420" height="36" rx="4" fill="#fff" stroke="#bbb"/>'
+    + '<rect x="24" y="520" width="190" height="44" rx="4" fill="#2f6f4f"/>'
+    + '<text x="52" y="548" fill="#fff" font-family="sans-serif" font-size="17">Submit application</text>'
+    + '<rect x="20" y="516" width="198" height="52" rx="6" fill="none" stroke="#ff7a1a" stroke-width="3"/></svg>';
+
+  const json = (status, body) => new Response(JSON.stringify(body), {
+    status, headers: { 'content-type': 'application/json' },
+  });
+  const err = (status, msg) => json(status, { error: msg });
+  const clone = (x) => JSON.parse(JSON.stringify(x));
+  const now = () => Math.floor(Date.now() / 1000);
+
+  function summary(run) {
+    if (!run) return null;
+    const { id, task, status, mode, flow_id, started_at, ended_at, totals } = run;
+    return { id, task, status, mode, flow_id, started_at, ended_at, totals };
+  }
+
+  function flowSummary(d) {
+    const f = d.flow;
+    return {
+      id: f.id, name: f.name, version: f.version, url_patterns: f.url_patterns, vars: f.vars || [],
+      step_count: f.steps.length, runs: d.runs || 0, last_run_at: d.last_run_at || null, updated_at: f.updated_at,
+    };
+  }
+
+  const TIME_KEYS = new Set(['at', 'started_at', 'ended_at', 'created_at', 'updated_at', 'last_run_at', 'last_seen']);
+
+  // Shifts every unix-seconds field so the fixtures' current run started two minutes ago.
+  function rebase(x, delta) {
+    if (Array.isArray(x)) x.forEach((v) => rebase(v, delta));
+    else if (x && typeof x === 'object') {
+      for (const [k, v] of Object.entries(x)) {
+        if (TIME_KEYS.has(k) && typeof v === 'number') x[k] = v + delta;
+        else rebase(v, delta);
+      }
+    }
+    return x;
+  }
+
+  function createMockFetch(fixtures, opts) {
+    const o = opts || {};
+    const stepMs = o.stepMs == null ? 2600 : o.stepMs;
+    const s = clone(fixtures);
+    if (s.run && s.run.started_at) rebase(s, now() - 120 - s.run.started_at);
+    s.flows = s.flows || [];
+    s.confirmations = s.confirmations || [];
+    let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection };
+    const subs = new Set();
+    let script = (s.events || []).slice();
+    let playing = false;
+
+    function emit(type, data) {
+      live = view.applyEvent(live, type, data);
+      const frame = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+      for (const push of subs) push(frame);
+    }
+
+    function play() {
+      if (playing || !stepMs) return;
+      playing = true;
+      const next = () => {
+        if (!script.length || !subs.size) { playing = false; return; }
+        const e = script.shift();
+        const data = clone(e.data);
+        if (data.step) data.step.at = now();
+        if (e.event === 'confirmation') data.created_at = now();
+        emit(e.event, data);
+        setTimeout(next, e.delay_ms != null ? e.delay_ms : stepMs);
+      };
+      setTimeout(next, stepMs);
+    }
+
+    function stream(signal) {
+      const enc = new TextEncoder();
+      let push;
+      const body = new ReadableStream({
+        start(ctrl) {
+          push = (frame) => { try { ctrl.enqueue(enc.encode(frame)); } catch (e) { subs.delete(push); } };
+          subs.add(push);
+          push(': connected\n\n');
+          if (signal) signal.addEventListener('abort', () => { subs.delete(push); try { ctrl.close(); } catch (e) { /* closed */ } });
+          play();
+        },
+        cancel() { subs.delete(push); },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+
+    function replayRun(detail, vars) {
+      const f = detail.flow;
+      const t = now();
+      const sub = (str) => String(str).replace(/%([A-Za-z_]\w*)%/g, (m, k) => (vars[k] != null && vars[k] !== '' ? vars[k] : m));
+      const steps = f.steps.map((st, i) => ({
+        n: i + 1, at: t, tier: 'replay', model: null, action: JSON.parse(sub(JSON.stringify(st.action))),
+        summary: st.note || view.actionLabel(st.action), status: st.irreversible ? 'waiting_confirm' : 'ok',
+        input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cost_usd: 0, duration_ms: 180 + i * 40,
+      }));
+      const firstGate = steps.findIndex((x) => x.status === 'waiting_confirm');
+      const done = firstGate < 0 ? steps : steps.slice(0, firstGate + 1);
+      return {
+        id: 'r-' + Math.random().toString(36).slice(2, 8), task: `flow: ${f.name}`,
+        status: firstGate < 0 ? 'done' : 'waiting_confirm', mode: 'replay', flow_id: f.id,
+        started_at: t, ended_at: firstGate < 0 ? t : null, origin: (f.url_patterns[0] || '').split('/').slice(0, 3).join('/'),
+        steps: done, snapshot: null, has_screenshot: false,
+        totals: { llm_calls: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0 },
+      };
+    }
+
+    const routes = [
+      ['GET', /^\/api\/status$/, () => json(200, {
+        version: '0.1.0-mock', connection: live.connection ? live.connection.status : 'disconnected',
+        run: summary(live.run), pending_confirmations: live.confirmations.length,
+      })],
+      ['GET', /^\/api\/runs$/, (m, q) => {
+        const list = (s.runs || []).slice();
+        if (live.run && !list.some((r) => r.id === live.run.id)) list.unshift(summary(live.run));
+        return json(200, list.slice(0, Number(q.get('limit')) || 20));
+      }],
+      ['GET', /^\/api\/runs\/current$/, () => json(200, { run: live.run })],
+      ['GET', /^\/api\/runs\/([^/]+)\/screenshot$/, (m) => (live.run && live.run.id === m[1] && live.run.has_screenshot
+        ? new Response(new Blob([SHOT], { type: 'image/svg+xml' }), { status: 200, headers: { 'content-type': 'image/svg+xml' } })
+        : err(404, 'no screenshot'))],
+      ['POST', /^\/api\/runs\/([^/]+)\/stop$/, (m) => {
+        if (!live.run || live.run.id !== m[1]) return err(404, 'run not found');
+        script = [];
+        emit('run_status', { run_id: m[1], status: 'stopped', totals: live.run.totals, ended_at: now() });
+        return json(200, live.run);
+      }],
+      ['GET', /^\/api\/runs\/([^/]+)$/, (m) => {
+        if (live.run && live.run.id === m[1]) return json(200, live.run);
+        const r = (s.runs || []).find((x) => x.id === m[1]);
+        return r ? json(200, { origin: '', steps: [], snapshot: null, has_screenshot: false, ...r }) : err(404, 'run not found');
+      }],
+      ['GET', /^\/api\/confirmations$/, () => json(200, live.confirmations)],
+      ['POST', /^\/api\/confirmations\/([^/]+)$/, (m, q, body) => {
+        const c = live.confirmations.find((x) => x.id === m[1]);
+        if (!c) return err(404, 'confirmation not found or already resolved');
+        if (body.decision !== 'approve' && body.decision !== 'deny') return err(400, 'decision must be approve or deny');
+        emit('confirmation_resolved', { id: c.id, decision: body.decision });
+        if (live.run && live.run.id === c.run_id) {
+          emit('run_status', { run_id: c.run_id, status: body.decision === 'approve' ? 'running' : 'stopped', totals: live.run.totals });
+        }
+        return json(200, { id: c.id, decision: body.decision });
+      }],
+      ['GET', /^\/api\/flows$/, () => json(200, s.flows.map(flowSummary))],
+      ['POST', /^\/api\/flows\/import$/, (m, q, body) => {
+        const f = body || {};
+        if (typeof f.id !== 'string' || typeof f.name !== 'string' || !Array.isArray(f.steps) || !Number.isInteger(f.version)) {
+          return err(400, 'not a flow: needs id, name, version and steps');
+        }
+        const existing = s.flows.find((d) => d.flow.id === f.id);
+        if (existing && existing.flow.version >= f.version) return err(409, `flow ${f.id} v${existing.flow.version} already exists`);
+        const d = { flow: { vars: [], url_patterns: [], ...f }, var_defaults: existing ? existing.var_defaults : {}, versions: [{ version: f.version, updated_at: now(), change: 'imported' }].concat(existing ? existing.versions : []) };
+        s.flows = s.flows.filter((x) => x.flow.id !== f.id).concat([d]);
+        return json(200, flowSummary(d));
+      }],
+      ['GET', /^\/api\/flows\/([^/]+)\/export$/, (m) => {
+        const d = s.flows.find((x) => x.flow.id === m[1]);
+        return d ? json(200, d.flow) : err(404, 'flow not found');
+      }],
+      ['PUT', /^\/api\/flows\/([^/]+)\/vars$/, (m, q, body) => {
+        const d = s.flows.find((x) => x.flow.id === m[1]);
+        if (!d) return err(404, 'flow not found');
+        const unknown = Object.keys(body.defaults || {}).filter((k) => !d.flow.vars.includes(k));
+        if (unknown.length) return err(400, 'unknown vars: ' + unknown.join(', '));
+        d.var_defaults = { ...body.defaults };
+        return json(200, d);
+      }],
+      ['POST', /^\/api\/flows\/([^/]+)\/run$/, (m, q, body) => {
+        const d = s.flows.find((x) => x.flow.id === m[1]);
+        if (!d) return err(404, 'flow not found');
+        const vars = { ...d.var_defaults, ...(body.vars || {}) };
+        const missing = d.flow.vars.filter((k) => vars[k] == null || vars[k] === '');
+        if (missing.length) return err(400, 'missing vars: ' + missing.join(', '));
+        script = [];
+        const run = replayRun(d, vars);
+        live = { ...live, run };
+        d.runs = (d.runs || 0) + 1;
+        d.last_run_at = run.started_at;
+        emit('run_status', { run_id: run.id, status: run.status, totals: run.totals });
+        return json(200, { run_id: run.id });
+      }],
+      ['GET', /^\/api\/flows\/([^/]+)$/, (m) => {
+        const d = s.flows.find((x) => x.flow.id === m[1]);
+        return d ? json(200, d) : err(404, 'flow not found');
+      }],
+      ['DELETE', /^\/api\/flows\/([^/]+)$/, (m) => {
+        if (!s.flows.some((x) => x.flow.id === m[1])) return err(404, 'flow not found');
+        s.flows = s.flows.filter((x) => x.flow.id !== m[1]);
+        return json(200, { id: m[1] });
+      }],
+      ['GET', /^\/api\/audit$/, (m, q) => {
+        const f = Object.fromEntries(q.entries());
+        const all = view.filterAudit(s.audit || [], f);
+        return json(200, { entries: all.slice(0, Number(f.limit) || 200), total: all.length });
+      }],
+      ['GET', /^\/api\/usage$/, (m, q) => {
+        const days = Number(q.get('days')) || 30;
+        const u = s.usage || { by_task: [], by_day: [] };
+        return json(200, { days, by_task: u.by_task, by_day: u.by_day.slice(-days) });
+      }],
+      ['GET', /^\/api\/settings$/, () => json(200, s.settings)],
+      ['PUT', /^\/api\/settings$/, (m, q, body) => {
+        const errs = view.settingsErrors(body);
+        const first = Object.entries(errs)[0];
+        if (first) return err(400, `${first[0]}: ${first[1]}`);
+        s.settings = body;
+        return json(200, s.settings);
+      }],
+      ['GET', /^\/api\/connection$/, () => json(200, live.connection)],
+      ['PUT', /^\/api\/connection$/, (m, q, body) => {
+        if (body.mode !== 'auto_connect' && body.mode !== 'extension') return err(400, 'mode must be auto_connect or extension');
+        const c = { ...live.connection, mode: body.mode };
+        const paired = !!(c.extension && c.extension.paired);
+        c.pairing_required = body.mode === 'extension' && !paired;
+        c.status = c.pairing_required ? 'pairing' : 'connected';
+        emit('connection', c);
+        return json(200, c);
+      }],
+      ['POST', /^\/api\/connection\/pair$/, (m, q, body) => {
+        if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/.test(String(body.code || '').trim().toUpperCase())) return err(400, 'bad pairing code');
+        const c = { ...live.connection, pairing_required: false, status: 'connected', extension: { paired: true, version: '0.1.0', last_seen: now() } };
+        emit('connection', c);
+        return json(200, c);
+      }],
+      ['POST', /^\/api\/connection\/tabs\/([^/]+)\/attach$/, (m) => {
+        const c = live.connection;
+        if (!c.tabs.some((t) => String(t.id) === m[1])) return err(404, 'tab not found');
+        const next = { ...c, tabs: c.tabs.map((t) => ({ ...t, attached: String(t.id) === m[1] })) };
+        emit('connection', next);
+        return json(200, next);
+      }],
+    ];
+
+    return async function mockFetch(url, init) {
+      const i = init || {};
+      const u = new URL(url, 'http://mock.local');
+      const method = (i.method || 'GET').toUpperCase();
+      if (u.pathname === '/api/events') return stream(i.signal);
+      let body = {};
+      if (i.body) {
+        try { body = JSON.parse(i.body); } catch (e) { return err(400, 'invalid JSON'); }
+      }
+      for (const [m, re, handler] of routes) {
+        if (m !== method) continue;
+        const match = u.pathname.match(re);
+        if (match) return handler(match.map((x, k) => (k ? decodeURIComponent(x) : x)), u.searchParams, body);
+      }
+      return err(404, `no route ${method} ${u.pathname}`);
+    };
+  }
+
+  return { createMockFetch };
+});

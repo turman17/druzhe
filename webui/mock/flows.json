@@ -1,0 +1,393 @@
+[
+  {
+    "flow": {
+      "id": "f-greenhouse-apply",
+      "name": "greenhouse apply",
+      "version": 3,
+      "url_patterns": [
+        "https://boards.greenhouse.io/*/jobs/*"
+      ],
+      "vars": [
+        "cv",
+        "source"
+      ],
+      "steps": [
+        {
+          "action": {
+            "action": "fill",
+            "target": {
+              "locator": {
+                "label": "First Name"
+              }
+            },
+            "value": "{{profile.first_name}}"
+          },
+          "locators": [
+            {
+              "label": "First Name"
+            },
+            {
+              "css": "#first_name"
+            }
+          ],
+          "postcondition": {
+            "value_equals": {
+              "target": {
+                "css": "#first_name"
+              },
+              "value": "{{profile.first_name}}"
+            }
+          },
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "fill",
+            "target": {
+              "locator": {
+                "label": "Last Name"
+              }
+            },
+            "value": "{{profile.last_name}}"
+          },
+          "locators": [
+            {
+              "label": "Last Name"
+            },
+            {
+              "css": "#last_name"
+            }
+          ],
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "fill",
+            "target": {
+              "locator": {
+                "role": "textbox",
+                "name": "Email address"
+              }
+            },
+            "value": "{{profile.email}}"
+          },
+          "locators": [
+            {
+              "role": "textbox",
+              "name": "Email address"
+            },
+            {
+              "label": "Email"
+            },
+            {
+              "css": "input[type=email]"
+            }
+          ],
+          "irreversible": false,
+          "note": "healed in v3: label changed from \"Email\""
+        },
+        {
+          "action": {
+            "action": "upload",
+            "target": {
+              "locator": {
+                "role": "button",
+                "name": "Attach resume"
+              }
+            },
+            "paths": [
+              "%cv%"
+            ]
+          },
+          "locators": [
+            {
+              "role": "button",
+              "name": "Attach resume"
+            },
+            {
+              "css": "#resume_fieldset input[type=file]"
+            }
+          ],
+          "postcondition": {
+            "text_contains": {
+              "text": ".pdf"
+            }
+          },
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "select",
+            "target": {
+              "locator": {
+                "role": "combobox",
+                "name": "How did you hear about us?"
+              }
+            },
+            "values": [
+              "%source%"
+            ]
+          },
+          "locators": [
+            {
+              "role": "combobox",
+              "name": "How did you hear about us?"
+            }
+          ],
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "click",
+            "target": {
+              "locator": {
+                "role": "button",
+                "name": "Submit application"
+              }
+            }
+          },
+          "locators": [
+            {
+              "role": "button",
+              "name": "Submit application"
+            },
+            {
+              "css": "#submit_app"
+            }
+          ],
+          "postcondition": {
+            "any": [
+              {
+                "url_matches": "*/confirmation"
+              },
+              {
+                "text_contains": {
+                  "text": "Thank you for applying"
+                }
+              }
+            ]
+          },
+          "irreversible": true,
+          "note": "final submit"
+        }
+      ],
+      "created_at": 1763985600,
+      "updated_at": 1764586800
+    },
+    "var_defaults": {
+      "cv": "~/Documents/resume.pdf",
+      "source": "LinkedIn"
+    },
+    "runs": 4,
+    "last_run_at": 1764504000,
+    "versions": [
+      {
+        "version": 3,
+        "updated_at": 1764586800,
+        "change": "healed step 3 (email label)"
+      },
+      {
+        "version": 2,
+        "updated_at": 1764331200,
+        "change": "added source var"
+      },
+      {
+        "version": 1,
+        "updated_at": 1763985600,
+        "change": "recorded"
+      }
+    ]
+  },
+  {
+    "flow": {
+      "id": "f-medium-publish",
+      "name": "medium publish draft",
+      "version": 1,
+      "url_patterns": [
+        "https://medium.com/new-story",
+        "https://medium.com/p/*/edit"
+      ],
+      "vars": [
+        "title",
+        "body",
+        "tags"
+      ],
+      "steps": [
+        {
+          "action": {
+            "action": "navigate",
+            "url": "https://medium.com/new-story"
+          },
+          "postcondition": {
+            "element_present": {
+              "role": "textbox",
+              "name": "Title"
+            }
+          },
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "type",
+            "target": {
+              "locator": {
+                "role": "textbox",
+                "name": "Title"
+              }
+            },
+            "text": "%title%"
+          },
+          "locators": [
+            {
+              "role": "textbox",
+              "name": "Title"
+            },
+            {
+              "css": "h3[data-testid=editorTitleParagraph]"
+            }
+          ],
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "type",
+            "target": {
+              "locator": {
+                "role": "textbox",
+                "name": "Story"
+              }
+            },
+            "text": "%body%"
+          },
+          "locators": [
+            {
+              "role": "textbox",
+              "name": "Story"
+            }
+          ],
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "click",
+            "target": {
+              "locator": {
+                "role": "button",
+                "name": "Publish"
+              }
+            }
+          },
+          "locators": [
+            {
+              "role": "button",
+              "name": "Publish"
+            }
+          ],
+          "postcondition": {
+            "element_present": {
+              "role": "textbox",
+              "name": "Add a topic"
+            }
+          },
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "type",
+            "target": {
+              "locator": {
+                "role": "textbox",
+                "name": "Add a topic"
+              }
+            },
+            "text": "%tags%"
+          },
+          "irreversible": false
+        },
+        {
+          "action": {
+            "action": "click",
+            "target": {
+              "locator": {
+                "role": "button",
+                "name": "Publish now"
+              }
+            }
+          },
+          "postcondition": {
+            "url_matches": "https://medium.com/*/*-*"
+          },
+          "irreversible": true,
+          "note": "publishes publicly"
+        }
+      ],
+      "created_at": 1764504000,
+      "updated_at": 1764504000
+    },
+    "var_defaults": {
+      "tags": "rust, browsers"
+    },
+    "runs": 2,
+    "last_run_at": 1764585000,
+    "versions": [
+      {
+        "version": 1,
+        "updated_at": 1764504000,
+        "change": "recorded"
+      }
+    ]
+  },
+  {
+    "flow": {
+      "id": "f-substack-draft",
+      "name": "substack save draft",
+      "version": 2,
+      "url_patterns": [
+        "https://*.substack.com/publish/post*"
+      ],
+      "vars": [],
+      "steps": [
+        {
+          "action": {
+            "action": "click",
+            "target": {
+              "locator": {
+                "role": "button",
+                "name": "Save"
+              }
+            }
+          },
+          "locators": [
+            {
+              "role": "button",
+              "name": "Save"
+            }
+          ],
+          "postcondition": {
+            "text_contains": {
+              "text": "Saved"
+            }
+          },
+          "irreversible": false
+        }
+      ],
+      "created_at": 1763380800,
+      "updated_at": 1764158400
+    },
+    "var_defaults": {},
+    "runs": 9,
+    "last_run_at": 1764158400,
+    "versions": [
+      {
+        "version": 2,
+        "updated_at": 1764158400,
+        "change": "healed step 1"
+      },
+      {
+        "version": 1,
+        "updated_at": 1763380800,
+        "change": "recorded"
+      }
+    ]
+  }
+]

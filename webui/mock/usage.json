@@ -1,0 +1,205 @@
+{
+  "days": 14,
+  "by_day": [
+    {
+      "key": "2025-11-18",
+      "label": "2025-11-18",
+      "runs": 2,
+      "llm_calls": 21,
+      "input_tokens": 81900,
+      "output_tokens": 3360,
+      "cost_usd": 0.1911,
+      "replay_steps": 0,
+      "llm_steps": 21
+    },
+    {
+      "key": "2025-11-19",
+      "label": "2025-11-19",
+      "runs": 1,
+      "llm_calls": 8,
+      "input_tokens": 31200,
+      "output_tokens": 1280,
+      "cost_usd": 0.0728,
+      "replay_steps": 2,
+      "llm_steps": 8
+    },
+    {
+      "key": "2025-11-20",
+      "label": "2025-11-20",
+      "runs": 0,
+      "llm_calls": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cost_usd": 0,
+      "replay_steps": 0,
+      "llm_steps": 0
+    },
+    {
+      "key": "2025-11-21",
+      "label": "2025-11-21",
+      "runs": 3,
+      "llm_calls": 16,
+      "input_tokens": 62400,
+      "output_tokens": 2560,
+      "cost_usd": 0.1456,
+      "replay_steps": 6,
+      "llm_steps": 16
+    },
+    {
+      "key": "2025-11-22",
+      "label": "2025-11-22",
+      "runs": 4,
+      "llm_calls": 14,
+      "input_tokens": 54600,
+      "output_tokens": 2240,
+      "cost_usd": 0.1274,
+      "replay_steps": 9,
+      "llm_steps": 14
+    },
+    {
+      "key": "2025-11-23",
+      "label": "2025-11-23",
+      "runs": 2,
+      "llm_calls": 8,
+      "input_tokens": 31200,
+      "output_tokens": 1280,
+      "cost_usd": 0.0728,
+      "replay_steps": 6,
+      "llm_steps": 8
+    },
+    {
+      "key": "2025-11-24",
+      "label": "2025-11-24",
+      "runs": 1,
+      "llm_calls": 3,
+      "input_tokens": 11700,
+      "output_tokens": 480,
+      "cost_usd": 0.0273,
+      "replay_steps": 6,
+      "llm_steps": 3
+    },
+    {
+      "key": "2025-11-25",
+      "label": "2025-11-25",
+      "runs": 5,
+      "llm_calls": 10,
+      "input_tokens": 39000,
+      "output_tokens": 1600,
+      "cost_usd": 0.091,
+      "replay_steps": 18,
+      "llm_steps": 10
+    },
+    {
+      "key": "2025-11-26",
+      "label": "2025-11-26",
+      "runs": 3,
+      "llm_calls": 6,
+      "input_tokens": 23400,
+      "output_tokens": 960,
+      "cost_usd": 0.0546,
+      "replay_steps": 12,
+      "llm_steps": 6
+    },
+    {
+      "key": "2025-11-27",
+      "label": "2025-11-27",
+      "runs": 2,
+      "llm_calls": 4,
+      "input_tokens": 15600,
+      "output_tokens": 640,
+      "cost_usd": 0.0364,
+      "replay_steps": 9,
+      "llm_steps": 4
+    },
+    {
+      "key": "2025-11-28",
+      "label": "2025-11-28",
+      "runs": 6,
+      "llm_calls": 9,
+      "input_tokens": 35100,
+      "output_tokens": 1440,
+      "cost_usd": 0.0819,
+      "replay_steps": 26,
+      "llm_steps": 9
+    },
+    {
+      "key": "2025-11-29",
+      "label": "2025-11-29",
+      "runs": 4,
+      "llm_calls": 5,
+      "input_tokens": 19500,
+      "output_tokens": 800,
+      "cost_usd": 0.0455,
+      "replay_steps": 20,
+      "llm_steps": 5
+    },
+    {
+      "key": "2025-11-30",
+      "label": "2025-11-30",
+      "runs": 3,
+      "llm_calls": 4,
+      "input_tokens": 15600,
+      "output_tokens": 640,
+      "cost_usd": 0.0364,
+      "replay_steps": 15,
+      "llm_steps": 4
+    },
+    {
+      "key": "2025-12-01",
+      "label": "2025-12-01",
+      "runs": 2,
+      "llm_calls": 5,
+      "input_tokens": 19500,
+      "output_tokens": 800,
+      "cost_usd": 0.0455,
+      "replay_steps": 12,
+      "llm_steps": 5
+    }
+  ],
+  "by_task": [
+    {
+      "key": "r-7f3a2c",
+      "label": "Apply to Senior Platform Engineer at Acme (greenhouse) with my resume",
+      "runs": 1,
+      "llm_calls": 5,
+      "input_tokens": 15826,
+      "output_tokens": 615,
+      "cost_usd": 0.044,
+      "replay_steps": 2,
+      "llm_steps": 5
+    },
+    {
+      "key": "r-61be09",
+      "label": "flow: medium publish draft",
+      "runs": 1,
+      "llm_calls": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cost_usd": 0,
+      "replay_steps": 6,
+      "llm_steps": 0
+    },
+    {
+      "key": "r-5d0c14",
+      "label": "Publish \"Notes on CDP auto-attach\" to Medium (host mode)",
+      "runs": 1,
+      "llm_calls": 0,
+      "input_tokens": 8420,
+      "output_tokens": 0,
+      "cost_usd": 0,
+      "replay_steps": 0,
+      "llm_steps": 11
+    },
+    {
+      "key": "r-4a9e77",
+      "label": "Apply to Staff Engineer at Globex (lever)",
+      "runs": 1,
+      "llm_calls": 14,
+      "input_tokens": 61234,
+      "output_tokens": 2210,
+      "cost_usd": 0.191,
+      "replay_steps": 0,
+      "llm_steps": 14
+    }
+  ]
+}

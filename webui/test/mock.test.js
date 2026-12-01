@@ -1,0 +1,106 @@
+// The mock backend through the real client: keeps the fixtures in webui/mock on the API.md shapes.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createClient, ApiError } = require('../src/lib/api.js');
+const { createMockFetch } = require('../src/lib/mock.js');
+
+const dir = path.join(__dirname, '..', 'mock');
+const fixtures = Object.fromEntries(fs.readdirSync(dir).filter((f) => f.endsWith('.json'))
+  .map((f) => [path.basename(f, '.json'), JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'))]));
+const client = () => createClient({ fetch: createMockFetch(fixtures, { stepMs: 0 }) });
+
+const has = (obj, keys) => keys.forEach((k) => assert.ok(k in obj, `missing ${k}`));
+
+test('fixtures match the contract shapes', async () => {
+  const api = client();
+  const run = await api.currentRun();
+  has(run, ['id', 'task', 'status', 'mode', 'started_at', 'totals', 'origin', 'steps', 'snapshot', 'has_screenshot']);
+  for (const s of run.steps) has(s, ['n', 'at', 'tier', 'model', 'action', 'summary', 'status', 'input_tokens', 'output_tokens', 'cost_usd', 'duration_ms']);
+  for (const c of await api.confirmations()) has(c, ['id', 'run_id', 'summary', 'origin', 'reason', 'action', 'unresolved']);
+  for (const f of await api.flows()) has(f, ['id', 'name', 'version', 'url_patterns', 'vars', 'step_count']);
+  const st = await api.status();
+  assert.equal(st.pending_confirmations, fixtures.confirmations.length);
+  const u = await api.usage(7);
+  assert.equal(u.by_day.length, 7);
+  has(await api.connection(), ['mode', 'status', 'tabs', 'pairing_required']);
+});
+
+test('flow vars, export, import, run, delete', async () => {
+  const api = client();
+  const d = await api.setVarDefaults('f-greenhouse-apply', { cv: '/tmp/cv.pdf' });
+  assert.deepEqual(d.var_defaults, { cv: '/tmp/cv.pdf' });
+  await assert.rejects(api.setVarDefaults('f-greenhouse-apply', { nope: 1 }), (e) => e.status === 400);
+  await assert.rejects(api.runFlow('f-greenhouse-apply', {}), /missing vars: source/);
+  const { run_id } = await api.runFlow('f-greenhouse-apply', { source: 'Referral' });
+  const run = await api.currentRun();
+  assert.equal(run.id, run_id);
+  assert.equal(run.totals.llm_calls, 0);
+  assert.equal(run.status, 'waiting_confirm');
+  assert.ok(run.steps.some((s) => JSON.stringify(s.action).includes('Referral')));
+
+  const flow = await api.exportFlow('f-substack-draft');
+  await assert.rejects(api.importFlow(flow), (e) => e.status === 409);
+  const s = await api.importFlow({ ...flow, version: flow.version + 1 });
+  assert.equal(s.version, flow.version + 1);
+  await assert.rejects(api.importFlow({ name: 'x' }), (e) => e.status === 400);
+  await api.deleteFlow('f-substack-draft');
+  assert.ok(!(await api.flows()).some((f) => f.id === 'f-substack-draft'));
+  await assert.rejects(api.flow('f-substack-draft'), (e) => e instanceof ApiError && e.status === 404);
+});
+
+test('confirmations resolve once', async () => {
+  const api = client();
+  const [c] = await api.confirmations();
+  await assert.rejects(api.decide(c.id, 'maybe'), (e) => e.status === 400);
+  await api.decide(c.id, 'deny');
+  assert.ok(!(await api.confirmations()).some((x) => x.id === c.id));
+  await assert.rejects(api.decide(c.id, 'approve'), (e) => e.status === 404);
+});
+
+test('audit filters server-side', async () => {
+  const api = client();
+  const all = await api.audit({});
+  const denied = await api.audit({ outcome: 'denied' });
+  assert.equal(all.total, fixtures.audit.length);
+  assert.ok(denied.entries.length > 0 && denied.entries.every((e) => e.outcome === 'denied'));
+});
+
+test('settings reject raw keys; connection pairing and mode', async () => {
+  const api = client();
+  const s = await api.settings();
+  await assert.rejects(api.saveSettings({ ...s, providers: [{ ...s.providers[0], api_key: 'sk-ant-raw' }] }), (e) => e.status === 400);
+  const saved = await api.saveSettings({ ...s, tiers: { ...s.tiers, cheap: 'auto' } });
+  assert.equal(saved.tiers.cheap, 'auto');
+  const c = await api.setConnectionMode('extension');
+  assert.equal(c.status, 'pairing');
+  await assert.rejects(api.pair('nope'), (e) => e.status === 400);
+  const p = await api.pair('ABCD-1234');
+  assert.equal(p.status, 'connected');
+  assert.equal(p.extension.paired, true);
+  const a = await api.attachTab('T2');
+  assert.deepEqual(a.tabs.filter((t) => t.attached).map((t) => t.id), ['T2']);
+});
+
+test('mock event stream replays scripted run steps', async () => {
+  const api = createClient({ fetch: createMockFetch(fixtures, { stepMs: 1 }) });
+  const got = [];
+  await new Promise((resolve) => {
+    const sub = api.events((type, data) => {
+      got.push(type);
+      if (got.length === fixtures.events.length) { sub.close(); resolve(); }
+    });
+  });
+  assert.deepEqual(got, fixtures.events.map((e) => e.event));
+  const run = await api.currentRun();
+  assert.equal(run.status, 'waiting_confirm');
+  assert.equal(run.steps.length, fixtures.run.steps.length + 2);
+});
+
+test('mock times are rebased to now', async () => {
+  const run = await client().currentRun();
+  const age = Date.now() / 1000 - run.started_at;
+  assert.ok(age >= 100 && age < 200, `age ${age}`);
+  assert.equal(fixtures.run.started_at, 1764590400); // fixtures themselves untouched
+});

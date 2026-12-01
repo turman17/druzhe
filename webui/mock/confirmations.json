@@ -1,0 +1,41 @@
+[
+  {
+    "id": "c-1",
+    "run_id": "r-7f3a2c",
+    "created_at": 1764590460,
+    "summary": "click \"Submit application\"",
+    "origin": "https://boards.greenhouse.io",
+    "reason": "submit: sends the application to Acme",
+    "action": {
+      "action": "click",
+      "target": {
+        "locator": {
+          "role": "button",
+          "name": "Submit application"
+        }
+      }
+    },
+    "unresolved": []
+  },
+  {
+    "id": "c-2",
+    "run_id": "r-61be09",
+    "created_at": 1764590420,
+    "summary": "fill textbox \"Phone\" ← {{profile.phone}}",
+    "origin": "https://jobs.lever.co",
+    "reason": "new origin not in the task allowlist; profile.phone is empty in the vault",
+    "action": {
+      "action": "fill",
+      "target": {
+        "locator": {
+          "role": "textbox",
+          "name": "Phone"
+        }
+      },
+      "value": "{{profile.phone}}"
+    },
+    "unresolved": [
+      "{{profile.phone}}"
+    ]
+  }
+]

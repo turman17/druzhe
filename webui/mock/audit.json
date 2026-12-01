@@ -1,0 +1,142 @@
+[
+  {
+    "id": "a-1",
+    "at": 1764590460,
+    "run_id": "r-7f3a2c",
+    "kind": "confirm",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "click button \"Submit application\" — waiting for you",
+    "tier": null,
+    "outcome": "blocked"
+  },
+  {
+    "id": "a-2",
+    "at": 1764590449,
+    "run_id": "r-7f3a2c",
+    "kind": "action",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "privacy consent",
+    "tier": "cheap",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-3",
+    "at": 1764590442,
+    "run_id": "r-7f3a2c",
+    "kind": "action",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "custom dropdown, needed a screenshot",
+    "tier": "vision",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-4",
+    "at": 1764590435,
+    "run_id": "r-7f3a2c",
+    "kind": "action",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "attach resume",
+    "tier": "cheap",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-5",
+    "at": 1764590428,
+    "run_id": "r-7f3a2c",
+    "kind": "action",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "email field (label changed, healed)",
+    "tier": "cheap",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-6",
+    "at": 1764590421,
+    "run_id": "r-7f3a2c",
+    "kind": "action",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "last name from vault",
+    "tier": "replay",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-7",
+    "at": 1764590414,
+    "run_id": "r-7f3a2c",
+    "kind": "action",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "first name from vault",
+    "tier": "replay",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-8",
+    "at": 1764590407,
+    "run_id": "r-7f3a2c",
+    "kind": "navigate",
+    "origin": "https://boards.greenhouse.io",
+    "summary": "open posting",
+    "tier": "top",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-9",
+    "at": 1764585029,
+    "run_id": "r-61be09",
+    "kind": "confirm",
+    "origin": "https://medium.com",
+    "summary": "click button \"Publish now\"",
+    "tier": "replay",
+    "outcome": "approved"
+  },
+  {
+    "id": "a-10",
+    "at": 1764585020,
+    "run_id": "r-61be09",
+    "kind": "flow",
+    "origin": "https://medium.com",
+    "summary": "replayed medium publish draft v1 (6 steps, 0 LLM calls)",
+    "tier": "replay",
+    "outcome": "ok"
+  },
+  {
+    "id": "a-11",
+    "at": 1764500700,
+    "run_id": "r-5d0c14",
+    "kind": "blocked",
+    "origin": "https://evil-tracker.example",
+    "summary": "navigate blocked: origin not in task allowlist",
+    "tier": null,
+    "outcome": "blocked"
+  },
+  {
+    "id": "a-12",
+    "at": 1764500780,
+    "run_id": "r-5d0c14",
+    "kind": "confirm",
+    "origin": "https://medium.com",
+    "summary": "click button \"Publish\"",
+    "tier": null,
+    "outcome": "approved"
+  },
+  {
+    "id": "a-13",
+    "at": 1764417980,
+    "run_id": "r-4a9e77",
+    "kind": "error",
+    "origin": "https://jobs.lever.co",
+    "summary": "postcondition failed after vision tier: url ~ */thanks",
+    "tier": "vision",
+    "outcome": "failed"
+  },
+  {
+    "id": "a-14",
+    "at": 1764417900,
+    "run_id": "r-4a9e77",
+    "kind": "confirm",
+    "origin": "https://jobs.lever.co",
+    "summary": "click button \"Submit application\"",
+    "tier": "top",
+    "outcome": "denied"
+  }
+]

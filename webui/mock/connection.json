@@ -1,0 +1,34 @@
+{
+  "mode": "auto_connect",
+  "status": "connected",
+  "chrome": {
+    "version": "Chrome/146.0.7680.31",
+    "endpoint": "ws://127.0.0.1:9222/devtools/browser/3f0c…"
+  },
+  "extension": {
+    "paired": false,
+    "version": null,
+    "last_seen": null
+  },
+  "pairing_required": false,
+  "tabs": [
+    {
+      "id": "T1",
+      "title": "Job Application for Senior Platform Engineer at Acme",
+      "url": "https://boards.greenhouse.io/acme/jobs/4471",
+      "attached": true
+    },
+    {
+      "id": "T2",
+      "title": "Drafts — Medium",
+      "url": "https://medium.com/me/stories/drafts",
+      "attached": false
+    },
+    {
+      "id": "T3",
+      "title": "Inbox (3) — Mail",
+      "url": "https://mail.example.com/",
+      "attached": false
+    }
+  ]
+}

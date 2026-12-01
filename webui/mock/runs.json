@@ -1,0 +1,62 @@
+[
+  {
+    "id": "r-7f3a2c",
+    "task": "Apply to Senior Platform Engineer at Acme (greenhouse) with my resume",
+    "status": "running",
+    "mode": "standalone",
+    "flow_id": null,
+    "started_at": 1764590400,
+    "ended_at": null,
+    "totals": {
+      "llm_calls": 5,
+      "input_tokens": 15826,
+      "output_tokens": 615,
+      "cost_usd": 0.044
+    }
+  },
+  {
+    "id": "r-61be09",
+    "task": "flow: medium publish draft",
+    "status": "done",
+    "mode": "replay",
+    "flow_id": "f-medium-publish",
+    "started_at": 1764585000,
+    "ended_at": 1764585029,
+    "totals": {
+      "llm_calls": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cost_usd": 0
+    }
+  },
+  {
+    "id": "r-5d0c14",
+    "task": "Publish \"Notes on CDP auto-attach\" to Medium",
+    "status": "done",
+    "mode": "host",
+    "flow_id": null,
+    "started_at": 1764500400,
+    "ended_at": 1764500780,
+    "totals": {
+      "llm_calls": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cost_usd": 0
+    }
+  },
+  {
+    "id": "r-4a9e77",
+    "task": "Apply to Staff Engineer at Globex (lever)",
+    "status": "failed",
+    "mode": "standalone",
+    "flow_id": null,
+    "started_at": 1764417600,
+    "ended_at": 1764417990,
+    "totals": {
+      "llm_calls": 14,
+      "input_tokens": 61234,
+      "output_tokens": 2210,
+      "cost_usd": 0.191
+    }
+  }
+]
