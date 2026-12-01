@@ -1,0 +1,595 @@
+//! `bagent` command line: clap definitions, mapping to API commands, and output.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, anyhow, bail};
+use bagent_core::{Action, Locator, Ref, SnapshotOpts, Target, WaitCond};
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+
+use crate::api::{Command, Response};
+use crate::config::{Config, Paths};
+use crate::daemon::{self, Client};
+
+#[derive(Debug, Parser)]
+#[command(name = "bagent", version, about = "Browser agent for your own Chrome")]
+pub struct Cli {
+    /// Print raw JSON responses.
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// Run the daemon in the foreground (other commands start it on demand).
+    Daemon,
+    /// Daemon and connection status.
+    Status,
+    /// Stop the daemon.
+    Stop,
+    /// Connect to Chrome and attach to a tab; lists tabs.
+    Attach {
+        /// Browser WebSocket URL.
+        #[arg(long)]
+        ws: Option<String>,
+        /// `--remote-debugging-port` of a Chrome on 127.0.0.1.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Chrome profile dir with `DevToolsActivePort`.
+        #[arg(long)]
+        user_data_dir: Option<PathBuf>,
+        /// Use the paired extension.
+        #[arg(long)]
+        extension: bool,
+        /// Tab id or index from `bagent tabs`.
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// List tabs.
+    Tabs,
+    /// Pair the browser extension: confirm the code it shows.
+    Pair,
+    /// Accessibility snapshot with `@eN` refs.
+    Snapshot {
+        /// Interactive elements only.
+        #[arg(short, long)]
+        interactive: bool,
+        #[arg(short, long)]
+        compact: bool,
+        /// CSS selector to scope to.
+        #[arg(short, long)]
+        selector: Option<String>,
+        #[arg(short, long)]
+        depth: Option<u32>,
+    },
+    /// Run one action, e.g. `bagent act click @e3`.
+    Act {
+        /// Origin allowlist for this action (comma-separated); default from config.
+        #[arg(long, global = true, value_delimiter = ',')]
+        allow: Vec<String>,
+        #[command(subcommand)]
+        verb: ActVerb,
+    },
+    /// Visible text of the page, or of a ref / CSS selector.
+    Read { target: Option<String> },
+    /// Saved flows.
+    Flow {
+        #[command(subcommand)]
+        cmd: FlowCmd,
+    },
+    /// Config file.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+}
+
+/// Targets are refs (`@e3`) or CSS selectors.
+#[derive(Debug, Subcommand)]
+pub enum ActVerb {
+    Click {
+        target: String,
+    },
+    Fill {
+        target: String,
+        value: String,
+    },
+    Type {
+        target: String,
+        text: String,
+    },
+    Select {
+        target: String,
+        #[arg(required = true)]
+        values: Vec<String>,
+    },
+    Check {
+        target: String,
+        /// Uncheck instead.
+        #[arg(long)]
+        off: bool,
+    },
+    Upload {
+        target: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    Press {
+        key: String,
+    },
+    Scroll {
+        target: Option<String>,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        dx: i32,
+        #[arg(long, default_value_t = 400, allow_hyphen_values = true)]
+        dy: i32,
+    },
+    Navigate {
+        url: String,
+    },
+    /// Milliseconds, `load` or `idle`.
+    Wait {
+        what: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlowCmd {
+    List,
+    Show {
+        name: String,
+    },
+    /// Print a flow as JSON, or write it to `-o`.
+    Export {
+        name: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Import a flow from a JSON file (`-` for stdin).
+    Import {
+        file: PathBuf,
+    },
+    Delete {
+        name: String,
+    },
+    /// Replay a flow with no LLM calls.
+    Run {
+        name: String,
+        /// `key=value`, repeatable.
+        #[arg(long = "var", value_parser = parse_var)]
+        vars: Vec<(String, String)>,
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    Path,
+    Show,
+}
+
+fn parse_var(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .ok_or_else(|| format!("expected key=value, got {s:?}"))
+}
+
+pub fn parse_target(s: &str) -> Target {
+    match s.parse::<Ref>() {
+        Ok(r) => Target::Ref(r),
+        Err(_) => Target::Locator(Locator::css(s)),
+    }
+}
+
+fn parse_wait(s: &str) -> Result<WaitCond> {
+    match s {
+        "load" => Ok(WaitCond::Load),
+        "idle" => Ok(WaitCond::Idle),
+        ms => ms
+            .parse()
+            .map(WaitCond::Ms)
+            .map_err(|_| anyhow!("wait takes milliseconds, `load` or `idle`, got {ms:?}")),
+    }
+}
+
+/// Upload paths are resolved here because the daemon has its own working directory.
+fn absolute(p: &std::path::Path) -> Result<String> {
+    let abs = std::fs::canonicalize(p).with_context(|| format!("{}", p.display()))?;
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+impl ActVerb {
+    pub fn to_action(&self) -> Result<Action> {
+        let t = |s: &String| parse_target(s);
+        Ok(match self {
+            ActVerb::Click { target } => Action::Click { target: t(target) },
+            ActVerb::Fill { target, value } => Action::Fill {
+                target: t(target),
+                value: value.clone(),
+            },
+            ActVerb::Type { target, text } => Action::Type {
+                target: t(target),
+                text: text.clone(),
+            },
+            ActVerb::Select { target, values } => Action::Select {
+                target: t(target),
+                values: values.clone(),
+            },
+            ActVerb::Check { target, off } => Action::Check {
+                target: t(target),
+                checked: !off,
+            },
+            ActVerb::Upload { target, paths } => Action::Upload {
+                target: t(target),
+                paths: paths.iter().map(|p| absolute(p)).collect::<Result<_>>()?,
+            },
+            ActVerb::Press { key } => Action::Press { key: key.clone() },
+            ActVerb::Scroll { target, dx, dy } => Action::Scroll {
+                target: target.as_ref().map(t),
+                dx: *dx,
+                dy: *dy,
+            },
+            ActVerb::Navigate { url } => Action::Navigate { url: url.clone() },
+            ActVerb::Wait { what } => Action::Wait {
+                cond: parse_wait(what)?,
+            },
+        })
+    }
+}
+
+impl Cmd {
+    /// The API command for commands that go to the daemon.
+    pub fn to_command(&self) -> Result<Option<Command>> {
+        Ok(Some(match self {
+            Cmd::Daemon | Cmd::Config { .. } | Cmd::Pair => return Ok(None),
+            Cmd::Status => Command::Status,
+            Cmd::Stop => Command::Shutdown,
+            Cmd::Attach {
+                ws,
+                port,
+                user_data_dir,
+                extension,
+                tab,
+            } => Command::Attach {
+                ws_url: ws.clone(),
+                port: *port,
+                user_data_dir: user_data_dir.clone(),
+                extension: *extension,
+                tab: tab.clone(),
+            },
+            Cmd::Tabs => Command::Tabs,
+            Cmd::Snapshot {
+                interactive,
+                compact,
+                selector,
+                depth,
+            } => Command::Snapshot {
+                opts: SnapshotOpts {
+                    interactive: *interactive,
+                    compact: *compact,
+                    scope: selector.clone(),
+                    depth: *depth,
+                },
+            },
+            Cmd::Act { allow, verb } => Command::Act {
+                step: verb.to_action()?,
+                allow: allow.clone(),
+            },
+            Cmd::Read { target } => Command::Read {
+                target: target.as_deref().map(parse_target),
+            },
+            Cmd::Flow { cmd } => match cmd {
+                FlowCmd::List => Command::FlowList,
+                FlowCmd::Show { name } => Command::FlowShow { name: name.clone() },
+                FlowCmd::Export { name, .. } => Command::FlowExport { name: name.clone() },
+                FlowCmd::Import { file } => Command::FlowImport {
+                    json: read_input(file)?,
+                },
+                FlowCmd::Delete { name } => Command::FlowDelete { name: name.clone() },
+                FlowCmd::Run { name, vars, allow } => Command::FlowRun {
+                    name: name.clone(),
+                    vars: vars.iter().cloned().collect::<BTreeMap<_, _>>(),
+                    allow: allow.clone(),
+                },
+            },
+        }))
+    }
+}
+
+fn read_input(file: &std::path::Path) -> Result<String> {
+    if file.as_os_str() == "-" {
+        return Ok(std::io::read_to_string(std::io::stdin())?);
+    }
+    std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))
+}
+
+/// Runs the CLI; returns the process exit code.
+pub async fn run(cli: Cli) -> Result<i32> {
+    let paths = Paths::from_env()?;
+    match &cli.cmd {
+        Cmd::Daemon => {
+            let config = Config::load(&paths.config_file())?;
+            daemon::run(paths, config).await?;
+            return Ok(0);
+        }
+        Cmd::Config { cmd } => {
+            match cmd {
+                ConfigCmd::Path => println!("{}", paths.config_file().display()),
+                ConfigCmd::Show => {
+                    print!("{}", Config::load(&paths.config_file())?.redacted_toml()?)
+                }
+            }
+            return Ok(0);
+        }
+        Cmd::Stop => {
+            let Ok(mut c) = Client::connect(&paths.socket()).await else {
+                println!("daemon not running");
+                return Ok(0);
+            };
+            c.call(Command::Shutdown).await?;
+            println!("daemon stopping");
+            return Ok(0);
+        }
+        Cmd::Pair => return pair(&paths, cli.json).await,
+        _ => {}
+    }
+    let cmd = cli
+        .cmd
+        .to_command()?
+        .ok_or_else(|| anyhow!("not a daemon command"))?;
+    let mut client = Client::connect_or_spawn(&paths).await?;
+    let resp = client.call(cmd).await?;
+    print_response(&cli.cmd, &resp, cli.json)
+}
+
+async fn pair(paths: &Paths, json: bool) -> Result<i32> {
+    let mut client = Client::connect_or_spawn(paths).await?;
+    eprintln!("Waiting for the extension; open its popup and click Connect...");
+    let resp = client.call(Command::Pair).await?;
+    let data = ok_data(&resp)?;
+    let Some(code) = data["code"].as_str() else {
+        println!("extension already paired and connected");
+        return Ok(0);
+    };
+    let code = code.to_string();
+    let approve = tokio::task::spawn_blocking({
+        let code = code.clone();
+        move || ask_tty(&format!("Does the extension show code {code}? [y/N] "))
+    })
+    .await??;
+    let resp = client.call(Command::PairConfirm { code, approve }).await?;
+    if json {
+        println!("{}", serde_json::to_string(&resp)?);
+    }
+    ok_data(&resp)?;
+    println!("{}", if approve { "paired" } else { "pairing refused" });
+    Ok(if approve { 0 } else { 1 })
+}
+
+/// Reads the answer from the terminal, not stdin, so a piped or model-driven stdin can't approve.
+fn ask_tty(prompt: &str) -> Result<bool> {
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("pairing needs a terminal")?;
+    let mut w = tty.try_clone()?;
+    write!(w, "{prompt}")?;
+    w.flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(tty).read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn ok_data(resp: &Response) -> Result<Value> {
+    if resp.success {
+        Ok(resp.data.clone().unwrap_or(Value::Null))
+    } else {
+        bail!("{}", resp.error.as_deref().unwrap_or("request failed"))
+    }
+}
+
+fn print_tabs(tabs: &Value, current: Option<&str>) {
+    for t in tabs.as_array().into_iter().flatten() {
+        let id = t["id"].as_str().unwrap_or_default();
+        let mark = if Some(id) == current || (current.is_none() && t["active"] == true) {
+            '*'
+        } else {
+            ' '
+        };
+        println!(
+            "{mark} {id}  {}  {}",
+            t["title"].as_str().unwrap_or_default(),
+            t["url"].as_str().unwrap_or_default()
+        );
+    }
+}
+
+fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
+    if json {
+        println!("{}", serde_json::to_string(resp)?);
+        return Ok(if resp.success { 0 } else { 1 });
+    }
+    let d = ok_data(resp)?;
+    match cmd {
+        Cmd::Snapshot { .. } | Cmd::Read { .. } => {
+            if let Some(h) = d["hint"].as_str() {
+                eprintln!("warning: {h}");
+            }
+            println!("{}", d["text"].as_str().unwrap_or_default());
+        }
+        Cmd::Attach { .. } => {
+            println!("attached via {}", d["transport"].as_str().unwrap_or("?"));
+            print_tabs(&d["tabs"], d["tab"]["id"].as_str());
+        }
+        Cmd::Tabs => print_tabs(&d["tabs"], None),
+        Cmd::Flow { cmd: FlowCmd::List } => {
+            for f in d["flows"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  v{}  {} steps  vars: {}",
+                    f["name"].as_str().unwrap_or_default(),
+                    f["version"],
+                    f["steps"],
+                    f["vars"]
+                );
+            }
+        }
+        Cmd::Flow {
+            cmd: FlowCmd::Export { out, .. },
+        } => {
+            let json = d["json"].as_str().unwrap_or_default();
+            match out {
+                Some(p) => std::fs::write(p, json).with_context(|| format!("{}", p.display()))?,
+                None => println!("{json}"),
+            }
+        }
+        Cmd::Flow {
+            cmd: FlowCmd::Run { .. },
+        } => {
+            println!("{}", serde_json::to_string_pretty(&d)?);
+            return Ok(if d["ok"] == true { 0 } else { 1 });
+        }
+        _ => println!("{}", serde_json::to_string_pretty(&d)?),
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cmd {
+        let mut v = vec!["bagent"];
+        v.extend_from_slice(args);
+        Cli::try_parse_from(v).unwrap().cmd
+    }
+
+    fn cmd(args: &[&str]) -> Command {
+        parse(args).to_command().unwrap().unwrap()
+    }
+
+    #[test]
+    fn act_click_ref() {
+        assert_eq!(
+            cmd(&["act", "click", "@e3"]),
+            Command::Act {
+                step: Action::Click {
+                    target: Ref(3).into()
+                },
+                allow: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn act_targets_fall_back_to_css() {
+        let Command::Act { step, allow } =
+            cmd(&["act", "fill", "#email", "a@b.c", "--allow", "x.test,y.test"])
+        else {
+            panic!()
+        };
+        assert_eq!(
+            step,
+            Action::Fill {
+                target: Locator::css("#email").into(),
+                value: "a@b.c".into()
+            }
+        );
+        assert_eq!(allow, ["x.test", "y.test"]);
+    }
+
+    #[test]
+    fn act_scroll_and_wait() {
+        assert_eq!(
+            cmd(&["act", "scroll", "--dy", "-200"]),
+            Command::Act {
+                step: Action::Scroll {
+                    target: None,
+                    dx: 0,
+                    dy: -200
+                },
+                allow: vec![]
+            }
+        );
+        let Command::Act { step, .. } = cmd(&["act", "wait", "250"]) else {
+            panic!()
+        };
+        assert_eq!(
+            step,
+            Action::Wait {
+                cond: WaitCond::Ms(250)
+            }
+        );
+        assert!(parse(&["act", "wait", "soon"]).to_command().is_err());
+    }
+
+    #[test]
+    fn act_upload_paths_are_absolute() {
+        let Command::Act { step, .. } = cmd(&["act", "upload", "@e1", "Cargo.toml"]) else {
+            panic!()
+        };
+        let Action::Upload { paths, .. } = step else {
+            panic!()
+        };
+        assert!(paths[0].starts_with('/') && paths[0].ends_with("Cargo.toml"));
+    }
+
+    #[test]
+    fn flow_run_vars() {
+        let c = cmd(&["flow", "run", "apply", "--var", "q=a=b", "--var", "n=1"]);
+        let Command::FlowRun { name, vars, .. } = c else {
+            panic!()
+        };
+        assert_eq!(name, "apply");
+        assert_eq!(vars["q"], "a=b");
+        assert_eq!(vars["n"], "1");
+        assert!(Cli::try_parse_from(["bagent", "flow", "run", "x", "--var", "nokey"]).is_err());
+    }
+
+    #[test]
+    fn snapshot_flags() {
+        assert_eq!(
+            cmd(&["snapshot", "-i", "-s", "form", "-d", "3"]),
+            Command::Snapshot {
+                opts: SnapshotOpts {
+                    interactive: true,
+                    compact: false,
+                    scope: Some("form".into()),
+                    depth: Some(3)
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn read_target() {
+        assert_eq!(
+            cmd(&["read", "@e2"]),
+            Command::Read {
+                target: Some(Ref(2).into())
+            }
+        );
+        assert_eq!(cmd(&["read"]), Command::Read { target: None });
+    }
+
+    #[test]
+    fn local_commands_skip_the_daemon() {
+        assert!(parse(&["config", "path"]).to_command().unwrap().is_none());
+        assert!(parse(&["daemon"]).to_command().unwrap().is_none());
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

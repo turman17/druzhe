@@ -1,0 +1,838 @@
+//! Daemon state and the request handler. The socket server, and later the MCP server and the
+//! dashboard, all call `Service::handle`; one Chrome connection is shared by every client.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use bagent_cdp::{CdpTransport, WsTransport};
+use bagent_core::{Browser, Confirm, Flow, Snapshot, SnapshotOpts, Step, Target};
+use bagent_flow::{FlowStore, NoHeal, Outcome, ReplayReport, Replayer};
+use bagent_guard::{
+    AuditDecision, AuditEntry, AuditLog, ChannelConfirm, NativeDialogConfirm, OriginAllowlist,
+    PendingConfirm, TtyConfirm, Vault, detect_captcha, irreversible_reason, wrap_untrusted,
+};
+use bagent_page::CdpBrowser;
+use bagent_relay::{ExtRelay, RelayConfig};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+use crate::api::{Command, Request, Response};
+use crate::config::{ChromeMode, Config, Paths};
+use crate::confirm::{ConfirmChain, PairingSlot};
+use crate::connect::{self, ROOT_SESSION, RootSession, Tab};
+use crate::guarded::Guarded;
+
+/// How long `bagent pair` waits for the extension to show a code, and the code stays valid.
+const PAIR_WAIT: Duration = Duration::from_secs(120);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    Direct(String),
+    Extension,
+}
+
+struct Conn {
+    source: Option<Source>,
+    cdp: Option<Arc<dyn CdpTransport>>,
+    /// Flat session of the attached tab (direct only), detached on tab switch.
+    session: Option<String>,
+    tab: Option<Tab>,
+    browser: Arc<dyn Browser>,
+}
+
+/// Everything the service needs that tests swap out.
+pub struct Parts {
+    pub paths: Paths,
+    pub config: Config,
+    pub store: FlowStore,
+    pub audit: AuditLog,
+    pub vault: Vault,
+    pub confirm: Arc<dyn Confirm>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AttachArgs {
+    pub ws_url: Option<String>,
+    pub port: Option<u16>,
+    pub user_data_dir: Option<PathBuf>,
+    pub extension: bool,
+    pub tab: Option<String>,
+}
+
+pub struct Service {
+    pub paths: Paths,
+    pub config: Config,
+    store: FlowStore,
+    audit: Arc<AuditLog>,
+    vault: Arc<Vault>,
+    confirm: Arc<dyn Confirm>,
+    relay: Option<Arc<ExtRelay>>,
+    pairing: Arc<PairingSlot>,
+    conn: tokio::sync::Mutex<Option<Conn>>,
+    last: Arc<Mutex<Option<Snapshot>>>,
+    confirm_queue: Mutex<Option<mpsc::Receiver<PendingConfirm>>>,
+    listening: Arc<AtomicBool>,
+    active: Mutex<Instant>,
+    shutdown: Notify,
+}
+
+impl Service {
+    pub fn from_parts(p: Parts) -> Self {
+        Self {
+            paths: p.paths,
+            config: p.config,
+            store: p.store,
+            audit: Arc::new(p.audit),
+            vault: Arc::new(p.vault),
+            confirm: p.confirm,
+            relay: None,
+            pairing: Arc::new(PairingSlot::new(PAIR_WAIT)),
+            conn: tokio::sync::Mutex::new(None),
+            last: Arc::default(),
+            confirm_queue: Mutex::new(None),
+            listening: Arc::default(),
+            active: Mutex::new(Instant::now()),
+            shutdown: Notify::new(),
+        }
+    }
+
+    /// The real daemon state: flow DB, audit log, vault, confirmation chain and, unless
+    /// `chrome.mode = "direct"`, the extension relay.
+    pub async fn open(paths: Paths, config: Config) -> Result<Self> {
+        std::fs::create_dir_all(&paths.data_dir)?;
+        let db = format!("sqlite://{}", paths.flows_db().display());
+        let store = FlowStore::open(&db).await.with_context(|| db.clone())?;
+        let audit = AuditLog::open(&paths.audit_log())?;
+        let profile = paths.config_dir.join("profile.toml");
+        let vault = if profile.exists() {
+            Vault::load(&profile)?
+        } else {
+            Vault::from_toml("")?
+        };
+        let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
+        let (channel, rx) = ChannelConfirm::new(timeout);
+        let listening = Arc::new(AtomicBool::new(false));
+        let confirm = Arc::new(ConfirmChain {
+            channel,
+            listening: listening.clone(),
+            fallbacks: vec![
+                Arc::new(NativeDialogConfirm { timeout }),
+                Arc::new(TtyConfirm),
+            ],
+        });
+        let mut svc = Self::from_parts(Parts {
+            paths,
+            config,
+            store,
+            audit,
+            vault,
+            confirm,
+        });
+        svc.listening = listening;
+        *lock(&svc.confirm_queue) = Some(rx);
+        if svc.config.chrome.mode != ChromeMode::Direct {
+            let mut rc = RelayConfig::new(svc.paths.relay_token());
+            rc.port = svc.config.relay.port;
+            rc.extension_id = svc.config.relay.extension_id.clone();
+            match ExtRelay::bind(rc, svc.pairing.clone()).await {
+                Ok(r) => svc.relay = Some(Arc::new(r)),
+                Err(e) => tracing::warn!("extension relay disabled: {e}"),
+            }
+        }
+        Ok(svc)
+    }
+
+    /// Takes the confirmation queue (once). From then on confirmations go to its holder
+    /// instead of native dialogs; dropping it makes every later confirmation a deny.
+    pub fn take_confirm_queue(&self) -> Option<mpsc::Receiver<PendingConfirm>> {
+        let rx = lock(&self.confirm_queue).take();
+        if rx.is_some() {
+            self.listening.store(true, Ordering::SeqCst);
+        }
+        rx
+    }
+
+    /// Uses `browser` as the attached tab, e.g. a test fake or an embedder's own connection.
+    pub async fn set_browser(&self, browser: Arc<dyn Browser>) {
+        *self.conn.lock().await = Some(Conn {
+            source: None,
+            cdp: None,
+            session: None,
+            tab: None,
+            browser,
+        });
+        *lock(&self.last) = None;
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        lock(&self.active).elapsed()
+    }
+
+    fn touch(&self) {
+        *lock(&self.active) = Instant::now();
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.notify_one();
+    }
+
+    pub async fn shutdown_requested(&self) {
+        self.shutdown.notified().await;
+    }
+
+    pub async fn handle(&self, req: Request) -> Response {
+        self.touch();
+        let res = self.dispatch(&req.id, req.cmd).await;
+        self.touch();
+        match res {
+            Ok(data) => Response::ok(req.id, data),
+            Err(e) => {
+                if is_disconnect(&e) {
+                    *self.conn.lock().await = None;
+                }
+                Response::err(req.id, format!("{e:#}"))
+            }
+        }
+    }
+
+    async fn dispatch(&self, id: &str, cmd: Command) -> Result<Value> {
+        match cmd {
+            Command::Status => self.status().await,
+            Command::Shutdown => {
+                self.request_shutdown();
+                Ok(json!({"stopping": true}))
+            }
+            Command::Attach {
+                ws_url,
+                port,
+                user_data_dir,
+                extension,
+                tab,
+            } => {
+                self.attach(AttachArgs {
+                    ws_url,
+                    port,
+                    user_data_dir,
+                    extension,
+                    tab,
+                })
+                .await
+            }
+            Command::Tabs => self.tabs().await,
+            Command::Pair => self.pair().await,
+            Command::PairConfirm { code, approve } => {
+                if !self.pairing.answer(&code, approve) {
+                    bail!("no pairing waiting for code {code}");
+                }
+                Ok(json!({"paired": approve}))
+            }
+            Command::Snapshot { opts } => self.snapshot(&opts).await,
+            Command::Act { step, allow } => {
+                let g = self.guarded(task_id(id, "act"), &allow, true).await?;
+                let out = g.act(&step).await?;
+                if out.navigated {
+                    *lock(&self.last) = None;
+                }
+                Ok(serde_json::to_value(out)?)
+            }
+            Command::Read { target } => self.read(target.as_ref()).await,
+            Command::FlowList => self.flow_list().await,
+            Command::FlowShow { name } => {
+                let f = self.flow(&name).await?;
+                let runs = self.store.runs(&f.id).await?;
+                let mut v = serde_json::to_value(&f)?;
+                v["runs"] = json!(runs.len());
+                v["last_run_ok"] = json!(runs.last().map(|r| r.ok));
+                Ok(v)
+            }
+            Command::FlowExport { name } => {
+                let f = self.flow(&name).await?;
+                Ok(json!({"json": self.store.export_json(&f.id).await?}))
+            }
+            Command::FlowImport { json } => {
+                let f = self.store.import_json(&json).await?;
+                Ok(json!({"id": f.id, "name": f.name, "version": f.version}))
+            }
+            Command::FlowDelete { name } => {
+                let f = self.flow(&name).await?;
+                Ok(json!({"deleted": self.store.delete(&f.id).await?, "name": f.name}))
+            }
+            Command::FlowRun { name, vars, allow } => {
+                self.flow_run(&name, vars.into_iter().collect(), &allow)
+                    .await
+            }
+        }
+    }
+
+    async fn status(&self) -> Result<Value> {
+        let conn = self.conn.lock().await;
+        let transport = conn.as_ref().map(|c| match &c.source {
+            Some(Source::Direct(_)) => "direct",
+            Some(Source::Extension) => "extension",
+            None => "embedded",
+        });
+        Ok(json!({
+            "pid": std::process::id(),
+            "connected": conn.is_some(),
+            "transport": transport,
+            "tab": conn.as_ref().and_then(|c| c.tab.clone()),
+            "relay": self.relay.as_ref().map(|r| json!({
+                "port": r.local_addr().port(),
+                "extension_connected": r.is_connected(),
+            })),
+            "socket": self.paths.socket(),
+            "flows_db": self.paths.flows_db(),
+            "idle_secs": self.idle_for().as_secs(),
+        }))
+    }
+
+    async fn source(&self, a: &AttachArgs) -> Result<Source> {
+        if let Some(ws) = &a.ws_url {
+            return Ok(Source::Direct(ws.clone()));
+        }
+        if let Some(port) = a.port {
+            return Ok(Source::Direct(connect::ws_from_port(port).await?));
+        }
+        let mode = if a.extension {
+            ChromeMode::Extension
+        } else {
+            self.config.chrome.mode
+        };
+        let dir = a
+            .user_data_dir
+            .as_deref()
+            .or(self.config.chrome.user_data_dir.as_deref());
+        let ext_ready = self.relay.as_ref().is_some_and(|r| r.is_connected());
+        match mode {
+            ChromeMode::Direct => Ok(Source::Direct(bagent_cdp::discover(dir)?)),
+            ChromeMode::Extension if ext_ready => Ok(Source::Extension),
+            ChromeMode::Extension => {
+                bail!("extension not connected: load extension/ in Chrome, then run `bagent pair`")
+            }
+            ChromeMode::Auto => match bagent_cdp::discover(dir) {
+                Ok(ws) => Ok(Source::Direct(ws)),
+                Err(_) if ext_ready => Ok(Source::Extension),
+                Err(e) => Err(anyhow!("{e}; or connect the extension with `bagent pair`")),
+            },
+        }
+    }
+
+    fn relay(&self) -> Result<&Arc<ExtRelay>> {
+        self.relay
+            .as_ref()
+            .ok_or_else(|| anyhow!("extension relay is off (chrome.mode = \"direct\")"))
+    }
+
+    async fn list_tabs(&self, source: &Source, cdp: &dyn CdpTransport) -> Result<Vec<Tab>> {
+        match source {
+            Source::Direct(_) => connect::direct_tabs(cdp).await,
+            Source::Extension => Ok(self
+                .relay()?
+                .list_tabs()
+                .await?
+                .into_iter()
+                .map(Tab::from)
+                .collect()),
+        }
+    }
+
+    /// Connects (reusing the open connection when the source is the same, since auto-connect
+    /// asks the user to Allow every new one) and attaches to the chosen tab.
+    pub async fn attach(&self, a: AttachArgs) -> Result<Value> {
+        let source = self.source(&a).await?;
+        let mut conn = self.conn.lock().await;
+        let reuse = conn
+            .as_ref()
+            .filter(|c| c.source.as_ref() == Some(&source))
+            .and_then(|c| c.cdp.clone().map(|cdp| (cdp, c.session.clone())));
+        let cdp: Arc<dyn CdpTransport> = match (&reuse, &source) {
+            (Some((cdp, _)), _) => cdp.clone(),
+            (None, Source::Direct(ws)) => Arc::new(
+                WsTransport::connect(ws)
+                    .await
+                    .context("connect to Chrome (did you click Allow?)")?,
+            ),
+            (None, Source::Extension) => self.relay()?.clone(),
+        };
+        let tabs = self.list_tabs(&source, cdp.as_ref()).await?;
+        let tab = connect::pick_tab(&tabs, a.tab.as_deref())?.clone();
+        let (browser, session): (Arc<dyn Browser>, _) = match &source {
+            Source::Direct(_) => {
+                if let Some((_, Some(old))) = &reuse {
+                    let p = json!({"sessionId": old});
+                    let _ = cdp.send(None, "Target.detachFromTarget", p).await;
+                }
+                let s = connect::attach_target(cdp.as_ref(), &tab.id).await?;
+                let b = CdpBrowser::attach(cdp.clone(), s.clone()).await?;
+                (Arc::new(b), Some(s))
+            }
+            Source::Extension => {
+                let id = tab.id.parse().context("extension tab id")?;
+                self.relay()?.attach(id).await?;
+                let root: Arc<dyn CdpTransport> = Arc::new(RootSession::new(cdp.clone()));
+                (
+                    Arc::new(CdpBrowser::attach(root, ROOT_SESSION).await?),
+                    None,
+                )
+            }
+        };
+        let transport = match source {
+            Source::Direct(_) => "direct",
+            Source::Extension => "extension",
+        };
+        tracing::info!(transport, tab = %tab.id, "attached");
+        *conn = Some(Conn {
+            source: Some(source),
+            cdp: Some(cdp),
+            session,
+            tab: Some(tab.clone()),
+            browser,
+        });
+        *lock(&self.last) = None;
+        Ok(json!({"transport": transport, "tab": tab, "tabs": tabs}))
+    }
+
+    async fn tabs(&self) -> Result<Value> {
+        self.browser().await?;
+        let conn = self.conn.lock().await;
+        let c = conn.as_ref().ok_or_else(|| anyhow!("not connected"))?;
+        let (Some(source), Some(cdp)) = (&c.source, &c.cdp) else {
+            bail!("tab listing needs a Chrome connection; run `bagent attach`");
+        };
+        let mut tabs = self.list_tabs(source, cdp.as_ref()).await?;
+        let current = c.tab.as_ref().map(|t| t.id.clone());
+        for t in &mut tabs {
+            t.active = Some(&t.id) == current.as_ref();
+        }
+        Ok(json!({"tabs": tabs}))
+    }
+
+    async fn pair(&self) -> Result<Value> {
+        let relay = self.relay()?;
+        if relay.is_connected() {
+            return Ok(json!({"paired": true, "connected": true}));
+        }
+        match self.pairing.wait_code(PAIR_WAIT).await {
+            Some(code) => Ok(json!({"code": code})),
+            None => bail!(
+                "no pairing request from the extension within {}s; is it loaded and pointed at port {}?",
+                PAIR_WAIT.as_secs(),
+                relay.local_addr().port()
+            ),
+        }
+    }
+
+    /// The attached tab, connecting with the config defaults first if needed.
+    pub async fn browser(&self) -> Result<Arc<dyn Browser>> {
+        if let Some(c) = self.conn.lock().await.as_ref() {
+            return Ok(c.browser.clone());
+        }
+        self.attach(AttachArgs::default()).await?;
+        let conn = self.conn.lock().await;
+        conn.as_ref()
+            .map(|c| c.browser.clone())
+            .ok_or_else(|| anyhow!("not connected"))
+    }
+
+    /// A guarded browser for one task. `allow` overrides the config allowlist when non-empty.
+    pub async fn guarded(&self, task: String, allow: &[String], classify: bool) -> Result<Guarded> {
+        let patterns = if allow.is_empty() {
+            &self.config.guard.allowlist
+        } else {
+            allow
+        };
+        Ok(Guarded::new(
+            self.browser().await?,
+            self.vault.clone(),
+            OriginAllowlist::new(patterns)?,
+            self.audit.clone(),
+            self.confirm.clone(),
+            task,
+            classify,
+            self.last.clone(),
+        ))
+    }
+
+    async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Value> {
+        let s = self.browser().await?.snapshot(opts).await?;
+        *lock(&self.last) = Some(s.clone());
+        let mut v = json!({
+            "url": s.url,
+            "title": s.title,
+            "refs": s.refs.len(),
+            "text": wrap_untrusted(&s.url, &s.text),
+        });
+        if let Some(kind) = detect_captcha(&s) {
+            v["captcha"] = json!(format!("{kind:?}"));
+            v["hint"] = json!("captcha detected: hand over to the user, do not try to solve it");
+        }
+        Ok(v)
+    }
+
+    async fn read(&self, target: Option<&Target>) -> Result<Value> {
+        let b = self.browser().await?;
+        let url = b.url().await?;
+        let text = b.read_text(target).await?;
+        Ok(json!({"url": url, "text": wrap_untrusted(&url, &text)}))
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow> {
+        if let Some(f) = self.store.by_name(name).await? {
+            return Ok(f);
+        }
+        self.store
+            .get(name)
+            .await?
+            .ok_or_else(|| anyhow!("no flow named {name:?}; see `bagent flow list`"))
+    }
+
+    async fn flow_list(&self) -> Result<Value> {
+        let flows = self.store.list().await?;
+        let rows: Vec<Value> = flows
+            .iter()
+            .map(|f| {
+                json!({
+                    "id": f.id, "name": f.name, "version": f.version, "steps": f.steps.len(),
+                    "vars": f.vars, "url_patterns": f.url_patterns, "updated_at": f.updated_at,
+                })
+            })
+            .collect();
+        Ok(json!({"flows": rows}))
+    }
+
+    /// Replays with zero LLM calls. A failed step is returned to the caller to heal (host
+    /// mode); `bagent run` adds model healing later.
+    async fn flow_run(
+        &self,
+        name: &str,
+        vars: HashMap<String, String>,
+        allow: &[String],
+    ) -> Result<Value> {
+        let mut flow = self.flow(name).await?;
+        // Imported or hand-edited flows may lack the flag; the classifier fills it in so a
+        // submit never runs unconfirmed.
+        for s in &mut flow.steps {
+            s.irreversible |= irreversible_reason(s, None).is_some();
+        }
+        let g = Arc::new(
+            self.guarded(format!("flow:{}", flow.name), allow, false)
+                .await?,
+        );
+        let report = replay(g.clone(), self.store.clone(), flow.clone(), vars).await?;
+        let run = &report.run;
+        let mut v = json!({
+            "flow": flow.name,
+            "version": report.flow.version,
+            "run_id": run.id,
+            "ok": run.ok,
+            "llm_calls": run.llm_calls,
+            "error": run.error,
+        });
+        match report.outcome {
+            Outcome::Done => v["outcome"] = json!("done"),
+            Outcome::Denied { step_index } => {
+                v["outcome"] = json!("denied");
+                v["step_index"] = json!(step_index);
+                self.audit_denied(&g, &flow.steps[step_index]).await;
+            }
+            Outcome::NeedsHeal(req) => {
+                v["outcome"] = json!("needs_heal");
+                v["step_index"] = json!(req.step_index);
+                v["step"] = serde_json::to_value(&req.step)?;
+                v["failed"] = serde_json::to_value(&req.failed)?;
+                v["reason"] = json!(req.reason);
+                v["snapshot"] = json!(wrap_untrusted(&req.snapshot.url, &req.snapshot.text));
+            }
+        }
+        Ok(v)
+    }
+
+    async fn audit_denied(&self, g: &Guarded, step: &Step) {
+        let url = g.url().await.unwrap_or_default();
+        let e = AuditEntry::now(&g.task_id, &url, &step.action, AuditDecision::Denied)
+            .with_reason("user denied during replay");
+        if let Err(err) = self.audit.record(&e) {
+            tracing::error!("audit log: {err}");
+        }
+    }
+}
+
+/// Runs the replay on a blocking thread with `Handle::block_on`, which needs no `Send`:
+/// rustc cannot prove `Replayer::run` `Send` for every lifetime when it borrows locals (sqlx
+/// futures under the replayer's async closures), so awaiting it inline breaks `tokio::spawn`.
+async fn replay(
+    g: Arc<Guarded>,
+    store: FlowStore,
+    flow: Flow,
+    vars: HashMap<String, String>,
+) -> Result<ReplayReport> {
+    let rt = tokio::runtime::Handle::current();
+    let report = tokio::task::spawn_blocking(move || {
+        rt.block_on(Replayer::new(&*g, &*g, &NoHeal, &store).run(&flow, &vars))
+    })
+    .await
+    .context("replay task")??;
+    Ok(report)
+}
+
+fn task_id(id: &str, kind: &str) -> String {
+    if id.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind}:{id}")
+    }
+}
+
+/// A dropped Chrome or extension connection; the next request reconnects.
+fn is_disconnect(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<bagent_core::Error>(),
+            Some(bagent_core::Error::Transport(_))
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guarded::tests::{FakeBrowser, Fixed, audit_lines, temp_dir};
+    use bagent_core::{Action, Decision, Locator, Ref};
+    use std::sync::atomic::AtomicUsize;
+
+    async fn svc(name: &str, decision: Decision) -> (Service, Arc<FakeBrowser>, Paths) {
+        let dir = temp_dir(name);
+        let paths = Paths {
+            config_dir: dir.join("c"),
+            data_dir: dir.join("d"),
+            runtime_dir: dir.join("r"),
+        };
+        let s = Service::from_parts(Parts {
+            paths: paths.clone(),
+            config: Config::default(),
+            store: FlowStore::in_memory().await.unwrap(),
+            audit: AuditLog::open(&paths.audit_log()).unwrap(),
+            vault: Vault::from_toml("email = \"me@x.test\"").unwrap(),
+            confirm: Arc::new(Fixed(decision, AtomicUsize::new(0))),
+        });
+        let fake = Arc::new(FakeBrowser::new("https://shop.test/form"));
+        s.set_browser(fake.clone()).await;
+        (s, fake, paths)
+    }
+
+    async fn call(s: &Service, cmd: Value) -> Response {
+        let req: Request = serde_json::from_value(cmd).unwrap();
+        s.handle(req).await
+    }
+
+    fn flow_json(name: &str) -> String {
+        let f = Flow {
+            id: format!("id-{name}"),
+            name: name.into(),
+            version: 1,
+            url_patterns: vec!["https://shop.test/*".into()],
+            vars: vec!["q".into()],
+            steps: vec![
+                Step {
+                    action: Action::Fill {
+                        target: Locator::role("button", "Next").into(),
+                        value: "%q%".into(),
+                    },
+                    locators: vec![],
+                    postcondition: None,
+                    irreversible: false,
+                    note: None,
+                },
+                Step {
+                    action: Action::Click {
+                        target: Locator::role("button", "Submit").into(),
+                    },
+                    locators: vec![],
+                    postcondition: None,
+                    irreversible: false,
+                    note: None,
+                },
+            ],
+            created_at: 1,
+            updated_at: 1,
+        };
+        serde_json::to_string(&f).unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshot_text_is_fenced_as_untrusted() {
+        let (s, _, _) = svc("snap", Decision::Deny).await;
+        let r = call(
+            &s,
+            json!({"id": "1", "action": "snapshot", "opts": {"interactive": true}}),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(r.id, "1");
+        let d = r.data.unwrap();
+        let text = d["text"].as_str().unwrap();
+        assert!(text.contains("button \"Submit\""));
+        assert_ne!(
+            text,
+            "- button \"Next\" [ref=e1]\n- button \"Submit\" [ref=e2]"
+        );
+        assert_eq!(d["refs"], 2);
+    }
+
+    #[tokio::test]
+    async fn act_click_by_ref_runs_and_is_audited() {
+        let (s, fake, paths) = svc("act", Decision::Deny).await;
+        let r = call(
+            &s,
+            json!({"id": "7", "action": "act",
+            "step": {"action": "click", "target": {"ref": "e1"}}}),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(
+            fake.acts.lock().unwrap()[0],
+            Action::Click {
+                target: Ref(1).into()
+            }
+        );
+        let lines = audit_lines(&paths.audit_log());
+        assert_eq!(lines[0]["task_id"], "act:7");
+    }
+
+    #[tokio::test]
+    async fn act_submit_denied_is_an_error() {
+        let (s, fake, _) = svc("deny", Decision::Deny).await;
+        let r = call(
+            &s,
+            json!({"action": "act",
+            "step": {"action": "click", "target": {"ref": "e2"}}}),
+        )
+        .await;
+        assert!(!r.success);
+        assert!(r.error.unwrap().contains("denied"));
+        assert!(fake.acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn act_respects_request_allowlist() {
+        let (s, fake, _) = svc("allow", Decision::Approve).await;
+        let r = call(
+            &s,
+            json!({"action": "act", "allow": ["other.test"],
+            "step": {"action": "press", "key": "Tab"}}),
+        )
+        .await;
+        assert!(!r.success);
+        assert!(fake.acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_is_fenced() {
+        let (s, _, _) = svc("read", Decision::Deny).await;
+        let r = call(&s, json!({"action": "read"})).await;
+        let text = r.data.unwrap()["text"].as_str().unwrap().to_string();
+        assert!(text.contains("Hello page") && text != "Hello page");
+    }
+
+    #[tokio::test]
+    async fn flow_import_list_show_export_delete() {
+        let (s, _, _) = svc("flows", Decision::Deny).await;
+        let r = call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        let list = call(&s, json!({"action": "flow_list"})).await.data.unwrap();
+        assert_eq!(list["flows"][0]["name"], "apply");
+        assert_eq!(list["flows"][0]["steps"], 2);
+        let show = call(&s, json!({"action": "flow_show", "name": "apply"})).await;
+        assert_eq!(show.data.unwrap()["steps"].as_array().unwrap().len(), 2);
+        let exp = call(&s, json!({"action": "flow_export", "name": "apply"})).await;
+        let exported: Flow =
+            serde_json::from_str(exp.data.unwrap()["json"].as_str().unwrap()).unwrap();
+        assert_eq!(exported.name, "apply");
+        let del = call(&s, json!({"action": "flow_delete", "name": "apply"})).await;
+        assert_eq!(del.data.unwrap()["deleted"], true);
+        let gone = call(&s, json!({"action": "flow_show", "name": "apply"})).await;
+        assert!(!gone.success);
+    }
+
+    #[tokio::test]
+    async fn flow_run_substitutes_vars_and_confirms_submit() {
+        let (s, fake, _) = svc("run", Decision::Approve).await;
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let r = call(
+            &s,
+            json!({"action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        let d = r.data.unwrap();
+        assert_eq!(d["outcome"], "done", "{d}");
+        assert_eq!(d["llm_calls"], 0);
+        let acts = fake.acts.lock().unwrap();
+        assert_eq!(acts.len(), 2);
+        assert!(matches!(&acts[0], Action::Fill { value, .. } if value == "hi"));
+    }
+
+    #[tokio::test]
+    async fn flow_run_denied_submit_stops() {
+        let (s, fake, paths) = svc("rundeny", Decision::Deny).await;
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let r = call(
+            &s,
+            json!({"action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+        )
+        .await;
+        let d = r.data.unwrap();
+        assert_eq!(d["outcome"], "denied");
+        assert_eq!(d["step_index"], 1);
+        assert_eq!(fake.acts.lock().unwrap().len(), 1);
+        let lines = audit_lines(&paths.audit_log());
+        assert_eq!(lines.last().unwrap()["decision"], "denied");
+    }
+
+    #[tokio::test]
+    async fn flow_run_missing_var_fails() {
+        let (s, fake, _) = svc("runvar", Decision::Approve).await;
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let r = call(&s, json!({"action": "flow_run", "name": "apply"})).await;
+        assert!(r.error.unwrap().contains("q"));
+        assert!(fake.acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirm_queue_taken_once() {
+        let (s, _, _) = svc("queue", Decision::Deny).await;
+        // `from_parts` has no queue; only `open` creates one.
+        assert!(s.take_confirm_queue().is_none());
+    }
+
+    #[test]
+    fn transport_errors_count_as_disconnect() {
+        let e = anyhow::Error::from(bagent_core::Error::Transport("closed".into()));
+        assert!(is_disconnect(&e.context("snapshot")));
+        assert!(!is_disconnect(&anyhow!("other")));
+    }
+}
