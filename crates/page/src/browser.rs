@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
 use crate::act::{self, ContextCache, Frames, Oopif};
+use crate::overlay::{self, Overlay};
 use crate::page::Page;
 use crate::read::{tidy, truncate};
 use crate::resolve::ResolvedNode;
@@ -34,6 +35,7 @@ struct State {
     /// Frame ids last registered on `page`, to unregister detached ones.
     synced: HashSet<String>,
     contexts: ContextCache,
+    overlay: Option<Overlay>,
 }
 
 /// A `Browser` for one page target. Holds the page behind a lock so actions and snapshots run
@@ -132,6 +134,7 @@ impl CdpBrowser {
                 page: Page::new(cdp.clone(), top.clone()),
                 synced: HashSet::new(),
                 contexts: ContextCache::new(),
+                overlay: None,
             }),
             cdp,
             top,
@@ -142,6 +145,17 @@ impl CdpBrowser {
 
     pub fn session(&self) -> &str {
         &self.top
+    }
+
+    /// Shows or hides the activity overlay on this page and every document it loads next.
+    pub async fn set_overlay(&self, on: bool) -> Result<()> {
+        let mut st = self.state.lock().await;
+        match (on, st.overlay.take()) {
+            (true, None) => st.overlay = Some(Overlay::enable(self.cdp.as_ref(), &self.top).await?),
+            (false, Some(o)) => o.disable(self.cdp.as_ref(), &self.top).await?,
+            (_, o) => st.overlay = o,
+        }
+        Ok(())
     }
 
     /// Current frames; also registers new and drops detached OOPIF sessions on the page.
@@ -189,7 +203,12 @@ impl CdpBrowser {
             None => None,
         };
         let node = || target.as_ref().expect("action has a target");
-        match action {
+        if let Some(o) = &st.overlay {
+            let name = overlay::target_name(st.page.refs(), action.target());
+            let caption = overlay::caption(action, name.as_deref());
+            o.before(cdp, &self.top, target.as_ref(), &caption).await;
+        }
+        let r = match action {
             Action::Navigate { url } => act::navigate(cdp, &self.top, url).await,
             Action::Click { .. } => act::click(cdp, frames, node()).await,
             Action::Fill { value, .. } => act::fill(cdp, frames, node(), value).await,
@@ -202,7 +221,11 @@ impl CdpBrowser {
                 act::scroll(cdp, frames, target.as_ref(), *dx, *dy).await
             }
             Action::Wait { cond } => self.wait(st, frames, cond).await,
+        };
+        if let (Some(o), Action::Click { .. }, Ok(())) = (&st.overlay, action, &r) {
+            o.clicked(cdp, &self.top).await;
         }
+        r
     }
 
     async fn wait(&self, st: &mut State, frames: &Frames, cond: &WaitCond) -> Result<()> {
