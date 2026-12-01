@@ -1,0 +1,752 @@
+//! `bagent run`: the standalone agent inside the daemon, on the daemon's Chrome connection
+//! and confirmation chain. Providers come from the config (`env:` keys) or, with none
+//! configured, from the usual API key variables. Each tier's provider and the browser are
+//! wrapped in meters so every action streams with the tier, model, tokens and $ behind it.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use bagent_agent::{Agent, AgentOpts, Guard, Model, Router, RunReport, RunStatus, Task};
+use bagent_core::{
+    ActOutcome, Action, Browser, Postcondition, Snapshot, SnapshotOpts, Target, Tier,
+};
+use bagent_guard::{AuditLog, OriginAllowlist, Vault};
+use bagent_llm::{
+    Anthropic, ChatRequest, ChatResponse, EventStream, Gemini, LlmError, LlmProvider, OpenAiCompat,
+    Part, StopReason, StreamEvent, ToolCall, Usage,
+};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::api::{Command, RunArgs};
+use crate::config::{Config, Paths, ProviderConfig, resolve_secret};
+use crate::daemon::Client;
+use crate::service::{Events, Service};
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Key variables used when the config has no `[providers]`, in order of preference.
+const ENV_PROVIDERS: &[(&str, &str)] = &[
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("openai", "OPENAI_API_KEY"),
+    ("gemini", "GEMINI_API_KEY"),
+    ("openrouter", "OPENROUTER_API_KEY"),
+];
+
+/// Top and cheap model per provider kind when `[tiers]` is empty.
+fn default_tiers(kind: &str) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        "anthropic" => ("claude-sonnet-5-5", "claude-haiku-5-5"),
+        "openai" => ("gpt-6.2-astra", "gpt-6.2-sol"),
+        "gemini" => ("gemini-4-neon", "gemini-3.8-flash"),
+        "openrouter" => ("anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5"),
+        _ => return None,
+    })
+}
+
+/// The configured providers, else one per API key variable that is set.
+fn providers(config: &Config) -> BTreeMap<String, ProviderConfig> {
+    if !config.providers.is_empty() {
+        return config.providers.clone();
+    }
+    ENV_PROVIDERS
+        .iter()
+        .filter(|(_, var)| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+        .map(|(kind, var)| {
+            let p = ProviderConfig {
+                kind: (*kind).into(),
+                api_key: Some(format!("env:{var}")),
+                base_url: None,
+                script: None,
+            };
+            ((*kind).to_string(), p)
+        })
+        .collect()
+}
+
+fn build_provider(name: &str, p: &ProviderConfig) -> Result<Arc<dyn LlmProvider>> {
+    let key = || -> Result<String> {
+        let k = p
+            .api_key
+            .as_deref()
+            .ok_or_else(|| anyhow!("provider {name} has no api_key"))?;
+        resolve_secret(k).with_context(|| format!("provider {name} (in the daemon's environment)"))
+    };
+    let base = p.base_url.clone();
+    Ok(match p.kind.as_str() {
+        "anthropic" => {
+            let a = Anthropic::new(key()?);
+            Arc::new(match base {
+                Some(b) => a.with_base_url(b),
+                None => a,
+            })
+        }
+        "gemini" => {
+            let g = Gemini::new(key()?);
+            Arc::new(match base {
+                Some(b) => g.with_base_url(b),
+                None => g,
+            })
+        }
+        "openrouter" => Arc::new(OpenAiCompat::openrouter(key()?)),
+        "openai" => {
+            let o = match &p.api_key {
+                Some(_) => OpenAiCompat::openai(key()?),
+                None => OpenAiCompat::ollama(),
+            };
+            Arc::new(match base {
+                Some(b) => o.with_base_url(b),
+                None => o,
+            })
+        }
+        "script" => {
+            let path = p
+                .script
+                .as_deref()
+                .ok_or_else(|| anyhow!("provider {name}: kind \"script\" needs `script`"))?;
+            Arc::new(ScriptProvider::load(path)?)
+        }
+        other => bail!("provider {name}: unknown kind {other:?}"),
+    })
+}
+
+/// Top and cheap `provider/model` specs: CLI flags, then `[tiers]`, then the defaults of the
+/// first provider. A tier left unset uses the other one.
+fn tier_specs(
+    config: &Config,
+    args: &RunArgs,
+    providers: &BTreeMap<String, ProviderConfig>,
+) -> Result<(String, String)> {
+    let top = args.tier_top.clone().or(config.tiers.top.clone());
+    let cheap = args.tier_cheap.clone().or(config.tiers.cheap.clone());
+    match (top, cheap) {
+        (Some(t), Some(c)) => Ok((t, c)),
+        (Some(t), None) => Ok((t.clone(), t)),
+        (None, Some(c)) => Ok((c.clone(), c)),
+        (None, None) => {
+            let first = ENV_PROVIDERS
+                .iter()
+                .find_map(|(k, _)| providers.get_key_value(*k))
+                .or_else(|| providers.iter().next());
+            let (name, p) = first.ok_or_else(|| {
+                anyhow!(
+                    "no model provider: set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY or \
+                     OPENROUTER_API_KEY for the daemon, or add [providers] to config.toml"
+                )
+            })?;
+            let (t, c) = default_tiers(&p.kind)
+                .ok_or_else(|| anyhow!("set [tiers] top and cheap for provider {name}"))?;
+            Ok((format!("{name}/{t}"), format!("{name}/{c}")))
+        }
+    }
+}
+
+/// Pins top, cheap and (if set) vision to their models, each behind a meter.
+fn router(config: &Config, args: &RunArgs, meter: &Arc<Mutex<Meter>>) -> Result<Router> {
+    let providers = providers(config);
+    let (top, cheap) = tier_specs(config, args, &providers)?;
+    let mut tiers = vec![(Tier::Top, top), (Tier::Cheap, cheap)];
+    if let Some(v) = &config.tiers.vision {
+        tiers.push((Tier::Vision, v.clone()));
+    }
+    let mut built: BTreeMap<String, Arc<dyn LlmProvider>> = BTreeMap::new();
+    let mut router = Router::new(Vec::new());
+    for (tier, spec) in tiers {
+        let (name, model) = spec
+            .split_once('/')
+            .ok_or_else(|| anyhow!("tier model {spec:?} is not provider/model"))?;
+        let p = providers
+            .get(name)
+            .ok_or_else(|| anyhow!("tier model {spec:?}: no provider named {name:?}"))?;
+        let inner = match built.get(name) {
+            Some(i) => i.clone(),
+            None => {
+                let i = build_provider(name, p)?;
+                built.insert(name.into(), i.clone());
+                i
+            }
+        };
+        let tap: Arc<dyn LlmProvider> = Arc::new(MeteredLlm {
+            inner,
+            tier,
+            meter: meter.clone(),
+        });
+        let mut m = Model::new(tap, model);
+        if let Some(b) = &p.base_url {
+            m = m.with_base_url(b);
+        }
+        router = router.fixed(tier, m);
+    }
+    Ok(router)
+}
+
+fn tier_name(t: Tier) -> &'static str {
+    match t {
+        Tier::Replay => "replay",
+        Tier::Cheap => "cheap",
+        Tier::Top => "top",
+        Tier::Vision => "vision",
+    }
+}
+
+/// Model calls since the last action, and the step counts so far.
+#[derive(Default)]
+struct Meter {
+    calls: u32,
+    tokens: u64,
+    usd: f64,
+    /// Distinct tiers and models of those calls, in call order.
+    used: Vec<(Tier, String)>,
+    acts: u32,
+    model_steps: u32,
+    replay_steps: u32,
+}
+
+struct MeteredLlm {
+    inner: Arc<dyn LlmProvider>,
+    tier: Tier,
+    meter: Arc<Mutex<Meter>>,
+}
+
+#[async_trait]
+impl LlmProvider for MeteredLlm {
+    async fn stream(&self, req: &ChatRequest) -> bagent_llm::Result<EventStream> {
+        let (tier, model, meter) = (self.tier, req.model.clone(), self.meter.clone());
+        let s = self.inner.stream(req).await?;
+        Ok(s.inspect(move |ev| {
+            if let Ok(StreamEvent::Done(resp)) = ev {
+                let u = &resp.usage;
+                let mut m = lock(&meter);
+                m.calls += 1;
+                m.tokens +=
+                    u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens;
+                m.usd += u.cost(&model).unwrap_or(0.0);
+                if !m.used.iter().any(|(t, md)| *t == tier && *md == model) {
+                    m.used.push((tier, model.clone()));
+                }
+            }
+        })
+        .boxed())
+    }
+}
+
+/// Streams each action as a `step` event. An action preceded by model calls is a model step;
+/// one with none is a replayed step, except the navigation to the task's start URL.
+struct MeteredBrowser {
+    inner: Arc<dyn Browser>,
+    meter: Arc<Mutex<Meter>>,
+    events: Option<Events>,
+}
+
+#[async_trait]
+impl Browser for MeteredBrowser {
+    async fn snapshot(&self, opts: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
+        self.inner.snapshot(opts).await
+    }
+
+    async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
+        let out = self.inner.act(action).await?;
+        let event = {
+            let mut m = lock(&self.meter);
+            m.acts += 1;
+            let (tier, model) = if m.calls > 0 {
+                m.model_steps += 1;
+                let join = |f: fn(&(Tier, String)) -> &str| {
+                    let mut v: Vec<&str> = m.used.iter().map(f).collect();
+                    v.dedup();
+                    v.join("+")
+                };
+                (join(|u| tier_name(u.0)), join(|u| &u.1))
+            } else if m.acts == 1 && matches!(action, Action::Navigate { .. }) {
+                ("start".into(), String::new())
+            } else {
+                m.replay_steps += 1;
+                ("replay".into(), String::new())
+            };
+            let e = json!({
+                "kind": "step",
+                "tier": tier,
+                "model": model,
+                "action": describe(action),
+                "llm_calls": m.calls,
+                "tokens": m.tokens,
+                "cost_usd": m.usd,
+            });
+            (m.calls, m.tokens, m.usd) = (0, 0, 0.0);
+            m.used.clear();
+            e
+        };
+        if let Some(tx) = &self.events {
+            let _ = tx.send(event);
+        }
+        Ok(out)
+    }
+
+    async fn read_text(&self, scope: Option<&Target>) -> bagent_core::Result<String> {
+        self.inner.read_text(scope).await
+    }
+
+    async fn url(&self) -> bagent_core::Result<String> {
+        self.inner.url().await
+    }
+
+    async fn check(&self, cond: &Postcondition) -> bagent_core::Result<bool> {
+        self.inner.check(cond).await
+    }
+}
+
+/// The verb and target of an action, never its values: by now the guard has put profile
+/// data into them.
+fn describe(a: &Action) -> String {
+    let verb = serde_json::to_value(a)
+        .ok()
+        .and_then(|v| v["action"].as_str().map(String::from))
+        .unwrap_or_else(|| "act".into());
+    let target = match a {
+        Action::Navigate { url } => Some(url.split(['?', '#']).next().unwrap_or("").to_string()),
+        Action::Press { key } => Some(key.clone()),
+        Action::Click { target }
+        | Action::Fill { target, .. }
+        | Action::Type { target, .. }
+        | Action::Select { target, .. }
+        | Action::Check { target, .. }
+        | Action::Upload { target, .. } => Some(describe_target(target)),
+        Action::Scroll {
+            target: Some(target),
+            ..
+        } => Some(describe_target(target)),
+        _ => None,
+    };
+    match target {
+        Some(t) => format!("{verb} {t}"),
+        None => verb,
+    }
+}
+
+fn describe_target(t: &Target) -> String {
+    match t {
+        Target::Ref(r) => r.to_string(),
+        Target::Locator(l) => match (&l.role, &l.name, &l.label, &l.css) {
+            (Some(role), Some(name), _, _) => format!("{role} {name:?}"),
+            (_, _, Some(label), _) => format!("{label:?}"),
+            (_, _, _, Some(css)) => css.clone(),
+            _ => "element".into(),
+        },
+    }
+}
+
+/// Flow name for a task: a readable slug plus a hash of the full text, so long tasks that
+/// share a prefix don't replay each other's flows.
+pub fn task_slug(task: &str) -> String {
+    let mut slug = String::new();
+    for c in task.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_end_matches('-').chars().take(48).collect();
+    let hash = task.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{}-{:08x}", slug.trim_end_matches('-'), hash as u32)
+}
+
+/// The first http(s) URL in the task text, without trailing punctuation.
+pub fn start_url(task: &str) -> Option<String> {
+    task.split_whitespace()
+        .find(|w| w.starts_with("http://") || w.starts_with("https://"))
+        .map(|w| {
+            w.trim_end_matches(['.', ',', ';', ')', '"', '\''])
+                .to_string()
+        })
+}
+
+/// `profile.toml` keys as `a.b` paths; names only, values stay in the vault.
+fn profile_keys(t: &toml::Table, prefix: &str, out: &mut Vec<String>) {
+    for (k, v) in t {
+        let key = format!("{prefix}{k}");
+        match v {
+            toml::Value::Table(t) => profile_keys(t, &format!("{key}."), out),
+            _ => out.push(key),
+        }
+    }
+}
+
+fn load_profile(paths: &Paths) -> Result<(Vault, Vec<String>)> {
+    let path = paths.config_dir.join("profile.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| path.display().to_string()),
+    };
+    let vault = Vault::from_toml(&text).with_context(|| path.display().to_string())?;
+    let mut keys = Vec::new();
+    if let Ok(t) = text.parse::<toml::Table>() {
+        profile_keys(&t, "", &mut keys);
+    }
+    Ok((vault, keys))
+}
+
+/// Runs one task in the daemon; the response is the run summary.
+pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result<Value> {
+    let meter = Arc::new(Mutex::new(Meter::default()));
+    let router = router(&svc.config, &args, &meter)?;
+    let (vault, keys) = load_profile(&svc.paths)?;
+    let patterns = if args.allow.is_empty() {
+        &svc.config.guard.allowlist
+    } else {
+        &args.allow
+    };
+    let guard = Guard::new(svc.confirm())
+        .allowlist(OriginAllowlist::new(patterns)?)
+        .vault(vault)
+        .audit(AuditLog::open(&svc.paths.audit_log())?);
+    let agent = Agent::new(router, guard, svc.store().clone()).opts(AgentOpts {
+        profile_keys: keys,
+        ..AgentOpts::default()
+    });
+
+    let name = args.flow.clone().unwrap_or_else(|| task_slug(&args.task));
+    let mut task = Task::new(&name, &args.task);
+    if args.flow.is_some() {
+        task = task.flow(&name);
+    }
+    if let Some(url) = start_url(&args.task) {
+        task = task.start_url(&url);
+    }
+    task.params = args.vars.clone();
+    let existed = svc.store().by_name(&name).await?.is_some();
+
+    let browser: Arc<dyn Browser> = Arc::new(MeteredBrowser {
+        inner: svc.browser().await?,
+        meter: meter.clone(),
+        events,
+    });
+    let page = if args.no_overlay {
+        None
+    } else {
+        svc.page().await
+    };
+    if let Some(p) = &page
+        && let Err(e) = p.set_overlay(true).await
+    {
+        tracing::warn!("overlay: {e}");
+    }
+    // As with flow replay in the service: the agent future is not provably `Send`, so it
+    // runs on a blocking thread.
+    let rt = tokio::runtime::Handle::current();
+    let report = tokio::task::spawn_blocking(move || rt.block_on(agent.run(&*browser, &task)))
+        .await
+        .context("agent task")?;
+    if let Some(p) = &page
+        && let Err(e) = p.set_overlay(false).await
+    {
+        tracing::warn!("overlay: {e}");
+    }
+    let report = report?;
+    let m = lock(&meter);
+    Ok(summary(
+        &name,
+        existed,
+        &report,
+        m.model_steps,
+        m.replay_steps,
+    ))
+}
+
+fn summary(name: &str, existed: bool, r: &RunReport, model_steps: u32, replay: u32) -> Value {
+    let (status, reason) = match &r.status {
+        RunStatus::Done => ("done", None),
+        RunStatus::Denied { step } => ("denied", Some(format!("denied at step {step}"))),
+        RunStatus::Handover { reason } => ("handover", Some(reason.clone())),
+        RunStatus::Blocked { reason } => ("blocked", Some(reason.clone())),
+        RunStatus::Failed { reason } => ("failed", Some(reason.clone())),
+    };
+    let flow_action = match (&r.flow_id, r.replayed, existed) {
+        (Some(_), true, _) => "replayed",
+        (Some(_), false, true) => "patched",
+        (Some(_), false, false) => "saved",
+        (None, ..) => "none",
+    };
+    let u = &r.metrics.usage;
+    json!({
+        "ok": r.status == RunStatus::Done,
+        "status": status,
+        "reason": reason,
+        "flow": name,
+        "flow_id": r.flow_id,
+        "flow_action": flow_action,
+        "replayed": r.replayed,
+        "llm_calls": r.metrics.llm_calls,
+        "input_tokens": u.input_tokens,
+        "output_tokens": u.output_tokens,
+        "cache_read_tokens": u.cache_read_tokens,
+        "cache_write_tokens": u.cache_write_tokens,
+        "tokens": r.metrics.tokens(),
+        "cost_usd": r.metrics.cost_usd,
+        "model_steps": model_steps,
+        "replay_steps": replay,
+    })
+}
+
+/// `bagent run` in the terminal: prints steps as they stream, then the summary.
+pub async fn cli(paths: &Paths, args: RunArgs, record: bool, json: bool) -> Result<i32> {
+    if record {
+        eprintln!("recording arrives with V2; running without it");
+    }
+    let mut client = Client::connect_or_spawn(paths).await?;
+    let resp = client
+        .call_streaming(Command::Run(args), |e| {
+            if json {
+                println!("{}", json!({ "event": e }));
+            } else {
+                print_step(&e);
+            }
+        })
+        .await?;
+    if json {
+        println!("{}", serde_json::to_string(&resp)?);
+        return Ok(if resp.success { 0 } else { 1 });
+    }
+    if !resp.success {
+        bail!("{}", resp.error.as_deref().unwrap_or("run failed"));
+    }
+    let d = resp.data.unwrap_or_default();
+    print_summary(&d);
+    Ok(if d["ok"] == true { 0 } else { 1 })
+}
+
+fn print_step(e: &Value) {
+    if e["kind"] != "step" {
+        return;
+    }
+    let tier = e["tier"].as_str().unwrap_or("?");
+    let action = e["action"].as_str().unwrap_or_default();
+    match e["model"].as_str().filter(|m| !m.is_empty()) {
+        Some(model) => println!(
+            "  [{tier} {model}] {action}  ({} calls, {} tok, ${:.4})",
+            e["llm_calls"],
+            e["tokens"],
+            e["cost_usd"].as_f64().unwrap_or(0.0)
+        ),
+        None => println!("  [{tier}] {action}"),
+    }
+}
+
+fn print_summary(d: &Value) {
+    let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
+    match d["reason"].as_str() {
+        Some(r) => println!("{}: {r}", s("status")),
+        None => println!("{}", s("status")),
+    }
+    println!(
+        "llm calls {}  tokens {} (in {} / out {} / cache read {} / cache write {})  ${:.4}",
+        d["llm_calls"],
+        d["tokens"],
+        d["input_tokens"],
+        d["output_tokens"],
+        d["cache_read_tokens"],
+        d["cache_write_tokens"],
+        d["cost_usd"].as_f64().unwrap_or(0.0)
+    );
+    println!(
+        "steps: {} by model, {} replayed  flow {}: {}",
+        d["model_steps"],
+        d["replay_steps"],
+        s("flow"),
+        s("flow_action")
+    );
+}
+
+/// One scripted reply. `args.ref = "@Name"` becomes the ref of the first snapshot line that
+/// mentions `"Name`, so a script survives ref renumbering.
+#[derive(Debug, Clone, Deserialize)]
+struct Scripted {
+    tool: String,
+    #[serde(default)]
+    args: Value,
+    #[serde(default)]
+    usage: ScriptUsage,
+}
+
+/// `Usage` with every count optional.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+struct ScriptUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+}
+
+/// `kind = "script"`: answers with canned tool calls in order, for tests and demos without an
+/// API key. A verifier request gets `ok` unless the next reply is a `verdict`.
+pub struct ScriptProvider {
+    replies: Mutex<VecDeque<Scripted>>,
+}
+
+impl ScriptProvider {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
+        let replies: Vec<Scripted> =
+            serde_json::from_str(&text).with_context(|| path.display().to_string())?;
+        Ok(Self {
+            replies: Mutex::new(replies.into()),
+        })
+    }
+
+    fn next(&self, req: &ChatRequest) -> bagent_llm::Result<Scripted> {
+        let mut q = lock(&self.replies);
+        let verifying = req.tools.iter().any(|t| t.name == "verdict");
+        if verifying && q.front().is_none_or(|r| r.tool != "verdict") {
+            return Ok(Scripted {
+                tool: "verdict".into(),
+                args: json!({"ok": true}),
+                usage: ScriptUsage::default(),
+            });
+        }
+        let mut r = q
+            .pop_front()
+            .ok_or_else(|| LlmError::Stream("script ran out of replies".into()))?;
+        if let Some(name) = r.args["ref"].as_str().and_then(|s| s.strip_prefix('@')) {
+            let page = request_text(req);
+            r.args["ref"] = json!(ref_for(&page, name).ok_or_else(|| {
+                LlmError::Stream(format!("script: no element {name:?} on the page"))
+            })?);
+        }
+        Ok(r)
+    }
+}
+
+fn request_text(req: &ChatRequest) -> String {
+    req.messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|p| match p {
+            Part::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn ref_for(page: &str, name: &str) -> Option<String> {
+    let line = page
+        .lines()
+        .find(|l| l.contains(&format!("\"{name}")) && l.contains("ref=e"))?;
+    let at = line.find("ref=e")? + 4;
+    Some(
+        line[at..]
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect(),
+    )
+}
+
+#[async_trait]
+impl LlmProvider for ScriptProvider {
+    async fn stream(&self, req: &ChatRequest) -> bagent_llm::Result<EventStream> {
+        let r = self.next(req)?;
+        let resp = ChatResponse {
+            content: vec![Part::ToolCall(ToolCall {
+                id: "script".into(),
+                name: r.tool,
+                arguments: r.args,
+                signature: None,
+            })],
+            stop: StopReason::ToolUse,
+            usage: Usage {
+                input_tokens: r.usage.input_tokens,
+                output_tokens: r.usage.output_tokens,
+                cache_read_tokens: r.usage.cache_read_tokens,
+                cache_write_tokens: r.usage.cache_write_tokens,
+            },
+        };
+        Ok(futures_util::stream::iter([Ok(StreamEvent::Done(resp))]).boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_is_readable_and_distinct() {
+        let a = task_slug("Fill the application at https://x.test/ats/ using my profile");
+        assert!(
+            a.starts_with("fill-the-application-at-https-x-test-ats-using"),
+            "{a}"
+        );
+        assert_ne!(
+            a,
+            task_slug("Fill the application at https://x.test/ats/ using my CV")
+        );
+        assert_eq!(
+            a,
+            task_slug("Fill the application at https://x.test/ats/ using my profile")
+        );
+    }
+
+    #[test]
+    fn start_url_is_the_first_url() {
+        assert_eq!(
+            start_url("fill the form at http://127.0.0.1:8000/ats/, then stop").as_deref(),
+            Some("http://127.0.0.1:8000/ats/")
+        );
+        assert_eq!(start_url("search for cats"), None);
+    }
+
+    #[test]
+    fn describe_hides_values() {
+        let a = Action::Fill {
+            target: bagent_core::Ref(3).into(),
+            value: "secret@me.test".into(),
+        };
+        assert_eq!(describe(&a), "fill @e3");
+        let n = Action::Navigate {
+            url: "https://x.test/p?token=abc".into(),
+        };
+        assert_eq!(describe(&n), "navigate https://x.test/p");
+    }
+
+    #[test]
+    fn default_tiers_follow_the_first_env_provider() {
+        let mut c = Config::default();
+        c.providers.insert(
+            "openai".into(),
+            ProviderConfig {
+                kind: "openai".into(),
+                api_key: Some("env:X".into()),
+                base_url: None,
+                script: None,
+            },
+        );
+        let (t, ch) = tier_specs(&c, &RunArgs::default(), &c.providers).unwrap();
+        assert_eq!(
+            (t.as_str(), ch.as_str()),
+            ("openai/gpt-6.2-astra", "openai/gpt-6.2-sol")
+        );
+        let args = RunArgs {
+            tier_top: Some("openai/gpt-6.2-sol".into()),
+            ..RunArgs::default()
+        };
+        let (t, ch) = tier_specs(&c, &args, &c.providers).unwrap();
+        assert_eq!(t, ch);
+    }
+
+    #[test]
+    fn profile_keys_are_dotted_names() {
+        let t: toml::Table = "a = 1\n[addr]\ncity = \"x\"".parse().unwrap();
+        let mut keys = Vec::new();
+        profile_keys(&t, "", &mut keys);
+        assert_eq!(keys, ["a", "addr.city"]);
+    }
+}

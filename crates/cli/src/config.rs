@@ -120,6 +120,8 @@ pub struct GuardConfig {
     pub allowlist: Vec<String>,
     /// How long a confirmation waits before it counts as a deny.
     pub confirm_timeout_secs: u64,
+    /// Directories `upload` may read files from; empty refuses every upload.
+    pub upload_dirs: Vec<PathBuf>,
 }
 
 impl Default for GuardConfig {
@@ -127,6 +129,7 @@ impl Default for GuardConfig {
         Self {
             allowlist: Vec::new(),
             confirm_timeout_secs: 300,
+            upload_dirs: Vec::new(),
         }
     }
 }
@@ -149,13 +152,17 @@ impl Default for DaemonConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
-    /// `anthropic`, `openai` (any OpenAI-compatible API) or `gemini`.
+    /// `anthropic`, `openai` (any OpenAI-compatible API), `openrouter`, `gemini`, or
+    /// `script` (replays canned tool calls from `script`, for tests and demos).
     pub kind: String,
     /// `env:VAR` or a literal key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// JSON script for `kind = "script"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<PathBuf>,
 }
 
 /// Model per tier as `provider/model`, e.g. `anthropic/claude-sonnet-5-5`.
@@ -230,6 +237,7 @@ mod tests {
 
         [guard]
         allowlist = ["example.com"]
+        upload_dirs = ["/home/me/cv"]
 
         [providers.anthropic]
         kind = "anthropic"
@@ -259,6 +267,7 @@ mod tests {
         assert_eq!(c.chrome.mode, ChromeMode::Extension);
         assert_eq!(c.relay.port, 50000);
         assert_eq!(c.guard.allowlist, ["example.com"]);
+        assert_eq!(c.guard.upload_dirs, [PathBuf::from("/home/me/cv")]);
         assert_eq!(c.providers["local"].kind, "openai");
         assert_eq!(c.tiers.top.as_deref(), Some("anthropic/claude-opus-5-5"));
     }

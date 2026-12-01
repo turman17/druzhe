@@ -9,7 +9,7 @@ use bagent_core::{Action, Locator, Ref, SnapshotOpts, Target, WaitCond};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
-use crate::api::{Command, Response};
+use crate::api::{Command, Response, RunArgs};
 use crate::config::{Config, Paths};
 use crate::daemon::{self, Client};
 
@@ -86,6 +86,57 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Do a task with the standalone agent (your API keys); replays a saved flow when one fits.
+    Run(RunOpts),
+    /// Run each task in a TOML file N times (learn, then replay) and write a cost report.
+    Bench {
+        file: PathBuf,
+        /// Report directory.
+        #[arg(long, default_value = "docs/bench")]
+        out: PathBuf,
+    },
+    /// Forget the extension pairing so a new one can pair.
+    Unpair,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RunOpts {
+    pub task: String,
+    /// Flow to replay, or to save the run as.
+    #[arg(long)]
+    pub flow: Option<String>,
+    /// `key=value`, repeatable.
+    #[arg(long = "var", value_parser = parse_var)]
+    pub vars: Vec<(String, String)>,
+    /// Allowed origin, repeatable; default from config.
+    #[arg(long, value_delimiter = ',')]
+    pub allow: Vec<String>,
+    /// `provider/model` for the top tier.
+    #[arg(long)]
+    pub tier_top: Option<String>,
+    /// `provider/model` for the cheap tier.
+    #[arg(long)]
+    pub tier_cheap: Option<String>,
+    /// Hide the activity overlay in the page.
+    #[arg(long)]
+    pub no_overlay: bool,
+    /// Record the run (arrives with V2).
+    #[arg(long)]
+    pub record: bool,
+}
+
+impl RunOpts {
+    pub fn args(&self) -> RunArgs {
+        RunArgs {
+            task: self.task.clone(),
+            flow: self.flow.clone(),
+            vars: self.vars.iter().cloned().collect(),
+            allow: self.allow.clone(),
+            tier_top: self.tier_top.clone(),
+            tier_cheap: self.tier_cheap.clone(),
+            no_overlay: self.no_overlay,
+        }
+    }
 }
 
 /// Targets are refs (`@e3`) or CSS selectors.
@@ -247,7 +298,10 @@ impl Cmd {
     /// The API command for commands that go to the daemon.
     pub fn to_command(&self) -> Result<Option<Command>> {
         Ok(Some(match self {
-            Cmd::Daemon | Cmd::Config { .. } | Cmd::Pair => return Ok(None),
+            Cmd::Daemon | Cmd::Config { .. } | Cmd::Pair | Cmd::Run(_) | Cmd::Bench { .. } => {
+                return Ok(None);
+            }
+            Cmd::Unpair => Command::Unpair,
             Cmd::Status => Command::Status,
             Cmd::Stop => Command::Shutdown,
             Cmd::Attach {
@@ -337,6 +391,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
         Cmd::Pair => return pair(&paths, cli.json).await,
+        Cmd::Run(o) => return crate::run::cli(&paths, o.args(), o.record, cli.json).await,
+        Cmd::Bench { file, out } => return crate::bench::cli(&paths, file, out, cli.json).await,
         _ => {}
     }
     let cmd = cli
@@ -585,6 +641,46 @@ mod tests {
     fn local_commands_skip_the_daemon() {
         assert!(parse(&["config", "path"]).to_command().unwrap().is_none());
         assert!(parse(&["daemon"]).to_command().unwrap().is_none());
+    }
+
+    #[test]
+    fn run_flags() {
+        let Cmd::Run(opts) = parse(&[
+            "run",
+            "fill the form",
+            "--flow",
+            "f",
+            "--var",
+            "k=v",
+            "--allow",
+            "a.test",
+            "--allow",
+            "b.test",
+            "--tier-top",
+            "anthropic/claude-opus-5-5",
+            "--no-overlay",
+            "--record",
+        ]) else {
+            panic!()
+        };
+        assert!(opts.record);
+        let args = opts.args();
+        assert_eq!(args.task, "fill the form");
+        assert_eq!(args.flow.as_deref(), Some("f"));
+        assert_eq!(args.vars["k"], "v");
+        assert_eq!(args.allow, ["a.test", "b.test"]);
+        assert_eq!(args.tier_top.as_deref(), Some("anthropic/claude-opus-5-5"));
+        assert!(args.no_overlay);
+        assert!(parse(&["run", "x"]).to_command().unwrap().is_none());
+    }
+
+    #[test]
+    fn bench_and_unpair() {
+        let Cmd::Bench { file, out } = parse(&["bench", "tasks.toml"]) else {
+            panic!()
+        };
+        assert_eq!((file, out), ("tasks.toml".into(), "docs/bench".into()));
+        assert_eq!(cmd(&["unpair"]), Command::Unpair);
     }
 
     #[test]

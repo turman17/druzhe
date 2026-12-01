@@ -2,10 +2,12 @@
 //! socket server (and the MCP server and dashboard) call.
 
 pub mod api;
+pub mod bench;
 pub mod commands;
 pub mod config;
 pub mod confirm;
 pub mod connect;
 pub mod daemon;
 pub mod guarded;
+pub mod run;
 pub mod service;
