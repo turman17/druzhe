@@ -1,0 +1,888 @@
+{
+  "url": "file:///fixtures/form.html",
+  "title": "Apply",
+  "page_session": "B81643D5539E07611D94886AEBC570F3",
+  "frame": {
+    "session": "B81643D5539E07611D94886AEBC570F3",
+    "loader": "61B73A9528EEC3A2BCE9239CB310D848",
+    "loader_after": "61B73A9528EEC3A2BCE9239CB310D848",
+    "nodes": [
+      {
+        "nodeId": "7",
+        "role": {
+          "value": "RootWebArea"
+        },
+        "name": {
+          "value": "Apply"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "url",
+            "value": {
+              "value": "file:///Users/yuriy/Documents/Github/Personal/browser-agent.worktrees/v1-a/crates/page/tests/fixtures/form.html"
+            }
+          }
+        ],
+        "childIds": [
+          "8"
+        ],
+        "backendDOMNodeId": 7
+      },
+      {
+        "nodeId": "8",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "childIds": [
+          "12"
+        ],
+        "backendDOMNodeId": 8
+      },
+      {
+        "nodeId": "12",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "childIds": [
+          "13"
+        ],
+        "backendDOMNodeId": 12
+      },
+      {
+        "nodeId": "13",
+        "role": {
+          "value": "main"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "14",
+          "2"
+        ],
+        "backendDOMNodeId": 13
+      },
+      {
+        "nodeId": "14",
+        "role": {
+          "value": "heading"
+        },
+        "name": {
+          "value": "Job application"
+        },
+        "properties": [
+          {
+            "name": "level",
+            "value": {
+              "value": 1
+            }
+          }
+        ],
+        "childIds": [
+          "46"
+        ],
+        "backendDOMNodeId": 14
+      },
+      {
+        "nodeId": "2",
+        "role": {
+          "value": "form"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "15",
+          "3",
+          "17",
+          "4",
+          "19",
+          "5",
+          "35",
+          "36",
+          "39",
+          "53",
+          "41",
+          "42",
+          "45"
+        ],
+        "backendDOMNodeId": 2
+      },
+      {
+        "nodeId": "46",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Job application"
+        },
+        "childIds": [
+          "-1000000002"
+        ],
+        "backendDOMNodeId": 46
+      },
+      {
+        "nodeId": "15",
+        "role": {
+          "value": "LabelText"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "47"
+        ],
+        "backendDOMNodeId": 15
+      },
+      {
+        "nodeId": "3",
+        "role": {
+          "value": "textbox"
+        },
+        "name": {
+          "value": "Full name"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          },
+          {
+            "name": "settable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "multiline",
+            "value": {
+              "value": false
+            }
+          },
+          {
+            "name": "readonly",
+            "value": {
+              "value": false
+            }
+          },
+          {
+            "name": "required",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "labelledby",
+            "value": {}
+          }
+        ],
+        "childIds": [
+          "16"
+        ],
+        "backendDOMNodeId": 3
+      },
+      {
+        "nodeId": "17",
+        "role": {
+          "value": "LabelText"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "48"
+        ],
+        "backendDOMNodeId": 17
+      },
+      {
+        "nodeId": "4",
+        "role": {
+          "value": "textbox"
+        },
+        "name": {
+          "value": "Email"
+        },
+        "value": {
+          "value": "a@b.test"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          },
+          {
+            "name": "settable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "multiline",
+            "value": {
+              "value": false
+            }
+          },
+          {
+            "name": "readonly",
+            "value": {
+              "value": false
+            }
+          },
+          {
+            "name": "required",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "labelledby",
+            "value": {}
+          }
+        ],
+        "childIds": [
+          "18"
+        ],
+        "backendDOMNodeId": 4
+      },
+      {
+        "nodeId": "19",
+        "role": {
+          "value": "LabelText"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "50"
+        ],
+        "backendDOMNodeId": 19
+      },
+      {
+        "nodeId": "5",
+        "role": {
+          "value": "combobox"
+        },
+        "name": {
+          "value": "Country"
+        },
+        "value": {
+          "value": "Germany"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "hasPopup",
+            "value": {
+              "value": "menu"
+            }
+          },
+          {
+            "name": "expanded",
+            "value": {
+              "value": false
+            }
+          },
+          {
+            "name": "labelledby",
+            "value": {}
+          }
+        ],
+        "childIds": [
+          "22"
+        ],
+        "backendDOMNodeId": 5
+      },
+      {
+        "nodeId": "35",
+        "role": {
+          "value": "LabelText"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "51"
+        ],
+        "backendDOMNodeId": 35
+      },
+      {
+        "nodeId": "36",
+        "role": {
+          "value": "button"
+        },
+        "name": {
+          "value": "Resume"
+        },
+        "value": {
+          "value": "No file chosen"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "labelledby",
+            "value": {}
+          }
+        ],
+        "backendDOMNodeId": 36
+      },
+      {
+        "nodeId": "39",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "childIds": [
+          "40",
+          "52"
+        ],
+        "backendDOMNodeId": 39
+      },
+      {
+        "nodeId": "40",
+        "role": {
+          "value": "checkbox"
+        },
+        "name": {
+          "value": " I accept the terms"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "checked",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "labelledby",
+            "value": {}
+          }
+        ],
+        "backendDOMNodeId": 40
+      },
+      {
+        "nodeId": "52",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "backendDOMNodeId": 52
+      },
+      {
+        "nodeId": "53",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": " "
+        },
+        "childIds": [
+          "-1000000009"
+        ],
+        "backendDOMNodeId": 53
+      },
+      {
+        "nodeId": "41",
+        "role": {
+          "value": "LabelText"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "54"
+        ],
+        "backendDOMNodeId": 41
+      },
+      {
+        "nodeId": "42",
+        "role": {
+          "value": "textbox"
+        },
+        "name": {
+          "value": "Cover note"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          },
+          {
+            "name": "settable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "multiline",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "readonly",
+            "value": {
+              "value": false
+            }
+          },
+          {
+            "name": "required",
+            "value": {
+              "value": false
+            }
+          },
+          {
+            "name": "labelledby",
+            "value": {}
+          }
+        ],
+        "childIds": [
+          "43"
+        ],
+        "backendDOMNodeId": 42
+      },
+      {
+        "nodeId": "45",
+        "role": {
+          "value": "button"
+        },
+        "name": {
+          "value": "Submit application"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          }
+        ],
+        "childIds": [
+          "55"
+        ],
+        "backendDOMNodeId": 45
+      },
+      {
+        "nodeId": "-1000000002",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Job application"
+        }
+      },
+      {
+        "nodeId": "47",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Full name"
+        },
+        "childIds": [
+          "-1000000003"
+        ],
+        "backendDOMNodeId": 47
+      },
+      {
+        "nodeId": "16",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "properties": [
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          }
+        ],
+        "backendDOMNodeId": 16
+      },
+      {
+        "nodeId": "48",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Email"
+        },
+        "childIds": [
+          "-1000000004"
+        ],
+        "backendDOMNodeId": 48
+      },
+      {
+        "nodeId": "18",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "properties": [
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          }
+        ],
+        "childIds": [
+          "49"
+        ],
+        "backendDOMNodeId": 18
+      },
+      {
+        "nodeId": "50",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Country"
+        },
+        "childIds": [
+          "-1000000006"
+        ],
+        "backendDOMNodeId": 50
+      },
+      {
+        "nodeId": "22",
+        "role": {
+          "value": "MenuListPopup"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "26",
+          "29",
+          "32"
+        ],
+        "backendDOMNodeId": 22
+      },
+      {
+        "nodeId": "51",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Resume"
+        },
+        "childIds": [
+          "-1000000007"
+        ],
+        "backendDOMNodeId": 51
+      },
+      {
+        "nodeId": "-1000000009",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": " "
+        }
+      },
+      {
+        "nodeId": "54",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Cover note"
+        },
+        "childIds": [
+          "-1000000010"
+        ],
+        "backendDOMNodeId": 54
+      },
+      {
+        "nodeId": "43",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "properties": [
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          }
+        ],
+        "backendDOMNodeId": 43
+      },
+      {
+        "nodeId": "55",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Submit application"
+        },
+        "childIds": [
+          "-1000000011"
+        ],
+        "backendDOMNodeId": 55
+      },
+      {
+        "nodeId": "-1000000003",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Full name"
+        }
+      },
+      {
+        "nodeId": "-1000000004",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Email"
+        }
+      },
+      {
+        "nodeId": "49",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "a@b.test"
+        },
+        "properties": [
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          }
+        ],
+        "childIds": [
+          "-1000000005"
+        ],
+        "backendDOMNodeId": 49
+      },
+      {
+        "nodeId": "-1000000006",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Country"
+        }
+      },
+      {
+        "nodeId": "26",
+        "role": {
+          "value": "option"
+        },
+        "name": {
+          "value": "Canada"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "selected",
+            "value": {
+              "value": false
+            }
+          }
+        ],
+        "backendDOMNodeId": 26
+      },
+      {
+        "nodeId": "29",
+        "role": {
+          "value": "option"
+        },
+        "name": {
+          "value": "Germany"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "selected",
+            "value": {
+              "value": true
+            }
+          }
+        ],
+        "backendDOMNodeId": 29
+      },
+      {
+        "nodeId": "32",
+        "role": {
+          "value": "option"
+        },
+        "name": {
+          "value": "Japan"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "selected",
+            "value": {
+              "value": false
+            }
+          }
+        ],
+        "backendDOMNodeId": 32
+      },
+      {
+        "nodeId": "-1000000007",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Resume"
+        }
+      },
+      {
+        "nodeId": "-1000000010",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Cover note"
+        }
+      },
+      {
+        "nodeId": "-1000000011",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Submit application"
+        }
+      },
+      {
+        "nodeId": "-1000000005",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "a@b.test"
+        },
+        "properties": [
+          {
+            "name": "editable",
+            "value": {
+              "value": "plaintext"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

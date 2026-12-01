@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply</title></head>
+<body>
+<main>
+  <h1>Job application</h1>
+  <form action="#" onsubmit="return false">
+    <label for="name">Full name</label>
+    <input id="name" name="name" required>
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" required value="a@b.test">
+    <label for="country">Country</label>
+    <select id="country" name="country">
+      <option>Canada</option>
+      <option selected>Germany</option>
+      <option>Japan</option>
+    </select>
+    <label for="cv">Resume</label>
+    <input id="cv" name="cv" type="file">
+    <label><input type="checkbox" name="terms"> I accept the terms</label>
+    <label for="note">Cover note</label>
+    <textarea id="note" name="note"></textarea>
+    <button type="submit">Submit application</button>
+  </form>
+</main>
+</body>
+</html>

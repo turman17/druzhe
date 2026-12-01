@@ -1,0 +1,5 @@
+- heading "Outer page" [level=1, ref=e1]
+- link "Home" [ref=e2]
+- Iframe "Payment" [ref=e3]
+  - textbox "Card number" [ref=e4]
+  - button "Pay" [ref=e5]

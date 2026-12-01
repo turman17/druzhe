@@ -1,0 +1,11 @@
+- heading "Job application" [level=1, ref=e1]
+- textbox "Full name" [required, ref=e2]
+- textbox "Email" [required, ref=e3]: a@b.test
+- combobox "Country" [expanded=false, ref=e4]: Germany
+  - option "Canada" [ref=e5]
+  - option "Germany" [selected, ref=e6]
+  - option "Japan" [ref=e7]
+- button "Resume" [ref=e8]: No file chosen
+- checkbox "I accept the terms" [checked=false, ref=e9]
+- textbox "Cover note" [ref=e10]
+- button "Submit application" [ref=e11]

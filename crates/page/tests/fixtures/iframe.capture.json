@@ -1,0 +1,395 @@
+{
+  "url": "file:///fixtures/iframe.html",
+  "title": "Frames",
+  "page_session": "B81643D5539E07611D94886AEBC570F3",
+  "frame": {
+    "session": "B81643D5539E07611D94886AEBC570F3",
+    "loader": "A61581BDC79592A557B0DDB17C4C1DEA",
+    "loader_after": "A61581BDC79592A557B0DDB17C4C1DEA",
+    "nodes": [
+      {
+        "nodeId": "60",
+        "role": {
+          "value": "RootWebArea"
+        },
+        "name": {
+          "value": "Frames"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "url",
+            "value": {
+              "value": "file:///Users/yuriy/Documents/Github/Personal/browser-agent.worktrees/v1-a/crates/page/tests/fixtures/iframe.html"
+            }
+          }
+        ],
+        "childIds": [
+          "62"
+        ],
+        "backendDOMNodeId": 60
+      },
+      {
+        "nodeId": "62",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "childIds": [
+          "66"
+        ],
+        "backendDOMNodeId": 62
+      },
+      {
+        "nodeId": "66",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "childIds": [
+          "67",
+          "68",
+          "69"
+        ],
+        "backendDOMNodeId": 66
+      },
+      {
+        "nodeId": "67",
+        "role": {
+          "value": "heading"
+        },
+        "name": {
+          "value": "Outer page"
+        },
+        "properties": [
+          {
+            "name": "level",
+            "value": {
+              "value": 1
+            }
+          }
+        ],
+        "childIds": [
+          "57"
+        ],
+        "backendDOMNodeId": 67
+      },
+      {
+        "nodeId": "68",
+        "role": {
+          "value": "link"
+        },
+        "name": {
+          "value": "Home"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "url",
+            "value": {
+              "value": "file:///Users/yuriy/Documents/Github/Personal/browser-agent.worktrees/v1-a/crates/page/tests/fixtures/iframe.html#top"
+            }
+          }
+        ],
+        "childIds": [
+          "58"
+        ],
+        "backendDOMNodeId": 68
+      },
+      {
+        "nodeId": "69",
+        "role": {
+          "value": "Iframe"
+        },
+        "name": {
+          "value": "Payment"
+        },
+        "backendDOMNodeId": 69
+      },
+      {
+        "nodeId": "57",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Outer page"
+        },
+        "childIds": [
+          "-1000000014"
+        ],
+        "backendDOMNodeId": 57
+      },
+      {
+        "nodeId": "58",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Home"
+        },
+        "childIds": [
+          "-1000000015"
+        ],
+        "backendDOMNodeId": 58
+      },
+      {
+        "nodeId": "-1000000014",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Outer page"
+        }
+      },
+      {
+        "nodeId": "-1000000015",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Home"
+        }
+      }
+    ],
+    "children": [
+      {
+        "backend_node_id": 69,
+        "name": "Payment",
+        "frame": {
+          "frame_id": "7AE3FB9CF25C56BDEF2FD7C40BF88169",
+          "session": "B81643D5539E07611D94886AEBC570F3",
+          "loader": "B9934DBE649A4581DF4E80ECC9F58827",
+          "loader_after": "B9934DBE649A4581DF4E80ECC9F58827",
+          "nodes": [
+            {
+              "nodeId": "61",
+              "role": {
+                "value": "RootWebArea"
+              },
+              "name": {
+                "value": ""
+              },
+              "properties": [
+                {
+                  "name": "focusable",
+                  "value": {
+                    "value": true
+                  }
+                },
+                {
+                  "name": "url",
+                  "value": {
+                    "value": "about:srcdoc"
+                  }
+                }
+              ],
+              "childIds": [
+                "70"
+              ],
+              "backendDOMNodeId": 61
+            },
+            {
+              "nodeId": "70",
+              "ignored": true,
+              "role": {
+                "value": "none"
+              },
+              "childIds": [
+                "72"
+              ],
+              "backendDOMNodeId": 70
+            },
+            {
+              "nodeId": "72",
+              "role": {
+                "value": "generic"
+              },
+              "name": {
+                "value": ""
+              },
+              "childIds": [
+                "73",
+                "75"
+              ],
+              "backendDOMNodeId": 72
+            },
+            {
+              "nodeId": "73",
+              "role": {
+                "value": "LabelText"
+              },
+              "name": {
+                "value": ""
+              },
+              "childIds": [
+                "76",
+                "56"
+              ],
+              "backendDOMNodeId": 73
+            },
+            {
+              "nodeId": "75",
+              "role": {
+                "value": "button"
+              },
+              "name": {
+                "value": "Pay"
+              },
+              "properties": [
+                {
+                  "name": "invalid",
+                  "value": {
+                    "value": "false"
+                  }
+                },
+                {
+                  "name": "focusable",
+                  "value": {
+                    "value": true
+                  }
+                }
+              ],
+              "childIds": [
+                "77"
+              ],
+              "backendDOMNodeId": 75
+            },
+            {
+              "nodeId": "76",
+              "role": {
+                "value": "StaticText"
+              },
+              "name": {
+                "value": "Card number "
+              },
+              "childIds": [
+                "-1000000016"
+              ],
+              "backendDOMNodeId": 76
+            },
+            {
+              "nodeId": "56",
+              "role": {
+                "value": "textbox"
+              },
+              "name": {
+                "value": "Card number "
+              },
+              "properties": [
+                {
+                  "name": "invalid",
+                  "value": {
+                    "value": "false"
+                  }
+                },
+                {
+                  "name": "focusable",
+                  "value": {
+                    "value": true
+                  }
+                },
+                {
+                  "name": "editable",
+                  "value": {
+                    "value": "plaintext"
+                  }
+                },
+                {
+                  "name": "settable",
+                  "value": {
+                    "value": true
+                  }
+                },
+                {
+                  "name": "multiline",
+                  "value": {
+                    "value": false
+                  }
+                },
+                {
+                  "name": "readonly",
+                  "value": {
+                    "value": false
+                  }
+                },
+                {
+                  "name": "required",
+                  "value": {
+                    "value": false
+                  }
+                },
+                {
+                  "name": "labelledby",
+                  "value": {}
+                }
+              ],
+              "childIds": [
+                "74"
+              ],
+              "backendDOMNodeId": 56
+            },
+            {
+              "nodeId": "77",
+              "role": {
+                "value": "StaticText"
+              },
+              "name": {
+                "value": "Pay"
+              },
+              "childIds": [
+                "-1000000017"
+              ],
+              "backendDOMNodeId": 77
+            },
+            {
+              "nodeId": "-1000000016",
+              "role": {
+                "value": "InlineTextBox"
+              },
+              "name": {
+                "value": "Card number "
+              }
+            },
+            {
+              "nodeId": "74",
+              "role": {
+                "value": "generic"
+              },
+              "name": {
+                "value": ""
+              },
+              "properties": [
+                {
+                  "name": "editable",
+                  "value": {
+                    "value": "plaintext"
+                  }
+                }
+              ],
+              "backendDOMNodeId": 74
+            },
+            {
+              "nodeId": "-1000000017",
+              "role": {
+                "value": "InlineTextBox"
+              },
+              "name": {
+                "value": "Pay"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

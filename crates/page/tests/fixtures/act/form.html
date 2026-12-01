@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Act form</title>
+<style>
+  body { font: 14px sans-serif; margin: 20px; }
+  .wrap { position: relative; display: inline-block; }
+  #overlay { position: absolute; inset: -4px; background: rgba(0,0,0,.3); }
+  .card { display: inline-block; padding: 8px; border: 1px solid #888; cursor: pointer; }
+  .card input { display: none; }
+  #spacer { height: 2500px; }
+</style>
+</head>
+<body>
+  <h1>Act form</h1>
+  <p><label for="name">Full name</label> <input id="name"> <output id="name-state"></output></p>
+  <p><label>Email <input id="email" type="email"></label></p>
+  <p><textarea id="bio" aria-label="Bio"></textarea></p>
+  <p><label for="country">Country</label>
+    <select id="country"><option value="">Choose</option><option value="us">United States</option>
+      <option value="ca">Canada</option></select>
+    <select id="langs" multiple aria-label="Languages"><option value="en">English</option>
+      <option value="fr">French</option><option value="de">German</option></select></p>
+  <p><label><input id="terms" type="checkbox"> I agree</label>
+     <label class="card"><input id="news" type="checkbox"> Newsletter</label>
+     <label><input type="radio" name="size" value="s" checked> Small</label>
+     <label><input type="radio" name="size" value="l"> Large</label></p>
+  <p><label>Resume <input id="cv" type="file" multiple></label> <span id="files"></span></p>
+  <p><button id="count" type="button">Count</button> <span id="clicks">clicks: 0</span></p>
+  <p><span class="wrap"><button id="covered" type="button">Covered</button><span id="overlay"></span></span></p>
+  <p><input id="keys" aria-label="Keys"> <span id="keylog"></span></p>
+  <p><a href="next.html">Next page</a></p>
+  <div id="spacer"></div>
+  <button id="bottom" type="button">Bottom</button>
+<script>
+  // Controlled input with a React-style value tracker: the instance `value` property records
+  // what the app last saw; an input event only counts when the DOM value differs from it.
+  const name = document.getElementById('name');
+  const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  let tracked = '', state = '';
+  Object.defineProperty(name, 'value', {
+    configurable: true,
+    get() { return proto.get.call(this); },
+    set(v) { tracked = String(v); proto.set.call(this, v); },
+  });
+  name.addEventListener('input', () => {
+    const v = proto.get.call(name);
+    if (v === tracked) return;
+    state = v; tracked = v;
+    document.getElementById('name-state').textContent = 'state: ' + state;
+  });
+  let n = 0;
+  document.getElementById('count').onclick = () => {
+    document.getElementById('clicks').textContent = 'clicks: ' + (++n);
+  };
+  document.getElementById('covered').onclick = () => { document.title = 'covered clicked'; };
+  document.getElementById('cv').onchange = (e) => {
+    document.getElementById('files').textContent = Array.from(e.target.files).map((f) => f.name).join(',');
+  };
+  document.getElementById('keys').addEventListener('keydown', (e) => {
+    const mods = ['ctrlKey', 'metaKey', 'altKey', 'shiftKey'].filter((m) => e[m]).map((m) => m.slice(0, -3));
+    if (!['Control', 'Meta', 'Alt', 'Shift'].includes(e.key))
+      document.getElementById('keylog').textContent += [...mods, e.key].join('+') + ' ';
+  });
+</script>
+</body>
+</html>

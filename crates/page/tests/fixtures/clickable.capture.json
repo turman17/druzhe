@@ -1,0 +1,531 @@
+{
+  "url": "file:///fixtures/clickable.html",
+  "title": "Cards",
+  "page_session": "B81643D5539E07611D94886AEBC570F3",
+  "frame": {
+    "session": "B81643D5539E07611D94886AEBC570F3",
+    "loader": "AAEC18B4C6C558A4E4315FA4F62D3DD2",
+    "loader_after": "AAEC18B4C6C558A4E4315FA4F62D3DD2",
+    "nodes": [
+      {
+        "nodeId": "88",
+        "role": {
+          "value": "RootWebArea"
+        },
+        "name": {
+          "value": "Cards"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "url",
+            "value": {
+              "value": "file:///Users/yuriy/Documents/Github/Personal/browser-agent.worktrees/v1-a/crates/page/tests/fixtures/clickable.html"
+            }
+          }
+        ],
+        "childIds": [
+          "89"
+        ],
+        "backendDOMNodeId": 88
+      },
+      {
+        "nodeId": "89",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "childIds": [
+          "94"
+        ],
+        "backendDOMNodeId": 89
+      },
+      {
+        "nodeId": "94",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "childIds": [
+          "95",
+          "96",
+          "97",
+          "99",
+          "100",
+          "101",
+          "103",
+          "104"
+        ],
+        "backendDOMNodeId": 94
+      },
+      {
+        "nodeId": "95",
+        "role": {
+          "value": "heading"
+        },
+        "name": {
+          "value": "Pick one"
+        },
+        "properties": [
+          {
+            "name": "level",
+            "value": {
+              "value": 2
+            }
+          }
+        ],
+        "childIds": [
+          "78"
+        ],
+        "backendDOMNodeId": 95
+      },
+      {
+        "nodeId": "96",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "79"
+        ],
+        "backendDOMNodeId": 96
+      },
+      {
+        "nodeId": "97",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "80"
+        ],
+        "backendDOMNodeId": 97
+      },
+      {
+        "nodeId": "99",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          }
+        ],
+        "childIds": [
+          "81"
+        ],
+        "backendDOMNodeId": 99
+      },
+      {
+        "nodeId": "100",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "value": {
+          "value": "Edit me"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "editable",
+            "value": {
+              "value": "richtext"
+            }
+          }
+        ],
+        "childIds": [
+          "82"
+        ],
+        "backendDOMNodeId": 100
+      },
+      {
+        "nodeId": "101",
+        "role": {
+          "value": "LabelText"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "102",
+          "84"
+        ],
+        "backendDOMNodeId": 101
+      },
+      {
+        "nodeId": "103",
+        "role": {
+          "value": "button"
+        },
+        "name": {
+          "value": "Real button"
+        },
+        "properties": [
+          {
+            "name": "invalid",
+            "value": {
+              "value": "false"
+            }
+          },
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          }
+        ],
+        "childIds": [
+          "83"
+        ],
+        "backendDOMNodeId": 103
+      },
+      {
+        "nodeId": "104",
+        "role": {
+          "value": "generic"
+        },
+        "name": {
+          "value": ""
+        },
+        "childIds": [
+          "105",
+          "106"
+        ],
+        "backendDOMNodeId": 104
+      },
+      {
+        "nodeId": "78",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Pick one"
+        },
+        "childIds": [
+          "-1000000027"
+        ],
+        "backendDOMNodeId": 78
+      },
+      {
+        "nodeId": "79",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Open settings"
+        },
+        "childIds": [
+          "-1000000028"
+        ],
+        "backendDOMNodeId": 79
+      },
+      {
+        "nodeId": "80",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Nested text inherits pointer"
+        },
+        "childIds": [
+          "-1000000029"
+        ],
+        "backendDOMNodeId": 80
+      },
+      {
+        "nodeId": "81",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Focusable panel"
+        },
+        "childIds": [
+          "-1000000030"
+        ],
+        "backendDOMNodeId": 81
+      },
+      {
+        "nodeId": "82",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Edit me"
+        },
+        "properties": [
+          {
+            "name": "editable",
+            "value": {
+              "value": "richtext"
+            }
+          }
+        ],
+        "childIds": [
+          "-1000000031"
+        ],
+        "backendDOMNodeId": 82
+      },
+      {
+        "nodeId": "102",
+        "ignored": true,
+        "role": {
+          "value": "none"
+        },
+        "backendDOMNodeId": 102
+      },
+      {
+        "nodeId": "84",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Pro plan"
+        },
+        "childIds": [
+          "-1000000033"
+        ],
+        "backendDOMNodeId": 84
+      },
+      {
+        "nodeId": "83",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Real button"
+        },
+        "childIds": [
+          "-1000000032"
+        ],
+        "backendDOMNodeId": 83
+      },
+      {
+        "nodeId": "105",
+        "role": {
+          "value": "heading"
+        },
+        "name": {
+          "value": "Sidebar"
+        },
+        "properties": [
+          {
+            "name": "level",
+            "value": {
+              "value": 3
+            }
+          }
+        ],
+        "childIds": [
+          "86"
+        ],
+        "backendDOMNodeId": 105
+      },
+      {
+        "nodeId": "106",
+        "role": {
+          "value": "link"
+        },
+        "name": {
+          "value": "Side link"
+        },
+        "properties": [
+          {
+            "name": "focusable",
+            "value": {
+              "value": true
+            }
+          },
+          {
+            "name": "url",
+            "value": {
+              "value": "file:///Users/yuriy/Documents/Github/Personal/browser-agent.worktrees/v1-a/crates/page/tests/fixtures/clickable.html#x"
+            }
+          }
+        ],
+        "childIds": [
+          "87"
+        ],
+        "backendDOMNodeId": 106
+      },
+      {
+        "nodeId": "-1000000027",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Pick one"
+        }
+      },
+      {
+        "nodeId": "-1000000028",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Open settings"
+        }
+      },
+      {
+        "nodeId": "-1000000029",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Nested text inherits pointer"
+        }
+      },
+      {
+        "nodeId": "-1000000030",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Focusable panel"
+        }
+      },
+      {
+        "nodeId": "-1000000031",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Edit me"
+        },
+        "properties": [
+          {
+            "name": "editable",
+            "value": {
+              "value": "richtext"
+            }
+          }
+        ]
+      },
+      {
+        "nodeId": "-1000000033",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Pro plan"
+        }
+      },
+      {
+        "nodeId": "-1000000032",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Real button"
+        }
+      },
+      {
+        "nodeId": "86",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Sidebar"
+        },
+        "childIds": [
+          "-1000000034"
+        ],
+        "backendDOMNodeId": 86
+      },
+      {
+        "nodeId": "87",
+        "role": {
+          "value": "StaticText"
+        },
+        "name": {
+          "value": "Side link"
+        },
+        "childIds": [
+          "-1000000035"
+        ],
+        "backendDOMNodeId": 87
+      },
+      {
+        "nodeId": "-1000000034",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Sidebar"
+        }
+      },
+      {
+        "nodeId": "-1000000035",
+        "role": {
+          "value": "InlineTextBox"
+        },
+        "name": {
+          "value": "Side link"
+        }
+      }
+    ],
+    "cursor": {
+      "96": {
+        "kind": "clickable",
+        "hints": [
+          "cursor:pointer",
+          "onclick"
+        ],
+        "text": "Open settings"
+      },
+      "97": {
+        "kind": "clickable",
+        "hints": [
+          "cursor:pointer"
+        ],
+        "text": "Nested text inherits pointer"
+      },
+      "99": {
+        "kind": "focusable",
+        "hints": [
+          "tabindex"
+        ],
+        "text": "Focusable panel"
+      },
+      "100": {
+        "kind": "editable",
+        "hints": [
+          "contenteditable"
+        ],
+        "text": "Edit me"
+      },
+      "101": {
+        "kind": "clickable",
+        "hints": [
+          "cursor:pointer"
+        ],
+        "text": "Pro plan",
+        "hidden_input": "radio",
+        "hidden_checked": "true"
+      }
+    }
+  }
+}

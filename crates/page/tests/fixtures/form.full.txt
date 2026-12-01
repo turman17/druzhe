@@ -1,0 +1,25 @@
+- main
+  - heading "Job application" [level=1, ref=e1]
+  - form
+    - LabelText
+      - StaticText "Full name"
+    - textbox "Full name" [required, ref=e2]
+    - LabelText
+      - StaticText "Email"
+    - textbox "Email" [required, ref=e3]: a@b.test
+      - StaticText "a@b.test"
+    - LabelText
+      - StaticText "Country"
+    - combobox "Country" [expanded=false, ref=e4]: Germany
+      - MenuListPopup
+        - option "Canada" [ref=e5]
+        - option "Germany" [selected, ref=e6]
+        - option "Japan" [ref=e7]
+    - LabelText
+      - StaticText "Resume"
+    - button "Resume" [ref=e8]: No file chosen
+    - checkbox "I accept the terms" [checked=false, ref=e9]
+    - LabelText
+      - StaticText "Cover note"
+    - textbox "Cover note" [ref=e10]
+    - button "Submit application" [ref=e11]

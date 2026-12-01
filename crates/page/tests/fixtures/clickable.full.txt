@@ -1,0 +1,15 @@
+- heading "Pick one" [level=2, ref=e1]
+- generic [ref=e2] clickable [cursor:pointer, onclick]
+  - StaticText "Open settings"
+- generic [ref=e3] clickable [cursor:pointer]
+  - StaticText "Nested text inherits pointer"
+- generic [ref=e4] focusable [tabindex]
+  - StaticText "Focusable panel"
+- generic [ref=e5] editable [contenteditable]: Edit me
+  - StaticText "Edit me"
+- radio "Pro plan" [checked=true, ref=e6] clickable [cursor:pointer]
+  - StaticText "Pro plan"
+- button "Real button" [ref=e7]
+- generic
+  - heading "Sidebar" [level=3, ref=e8]
+  - link "Side link" [ref=e9]

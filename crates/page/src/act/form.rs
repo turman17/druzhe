@@ -1,0 +1,384 @@
+//! Form controls: fill, type, select, check and file upload.
+
+use std::path::Path;
+
+use bagent_cdp::CdpTransport;
+use bagent_core::{Error, Result};
+use serde_json::{Value, json};
+
+use super::{Frames, call, call_node, click, keys};
+use crate::resolve::ResolvedNode;
+
+/// Sets an input/textarea value through the prototype setter, so frameworks that wrap the
+/// instance `value` property (React's value tracker) still see a change, then fires
+/// input + change. Returns "editable" for contenteditable elements, which take real input.
+const FILL_JS: &str = r#"function(value) {
+    const el = this, win = el.ownerDocument.defaultView;
+    if (el.isContentEditable) return 'editable';
+    const isArea = el instanceof win.HTMLTextAreaElement;
+    if (!isArea && !(el instanceof win.HTMLInputElement)) {
+        if (el instanceof win.HTMLSelectElement) throw new Error('element is a <select>; use select');
+        throw new Error('element is not fillable: <' + el.tagName.toLowerCase() + '>; target an input, textarea or contenteditable');
+    }
+    const use = {checkbox: 'check', radio: 'check', file: 'upload', submit: 'click', button: 'click',
+                 reset: 'click', image: 'click', hidden: null}[el.type];
+    if (!isArea && use !== undefined)
+        throw new Error('input type=' + el.type + ' is not fillable' + (use ? '; use ' + use : ''));
+    if (el.disabled) throw new Error('element is disabled');
+    if (el.readOnly) throw new Error('element is read-only');
+    el.focus();
+    const proto = isArea ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    if (el.value !== value && value !== '')
+        throw new Error('input type=' + el.type + ' rejected the value ' + JSON.stringify(value));
+    el.dispatchEvent(new win.InputEvent('input', {bubbles: true, inputType: 'insertReplacementText', data: value}));
+    el.dispatchEvent(new win.Event('change', {bubbles: true}));
+    return 'done';
+}"#;
+
+/// Selects all content of a contenteditable element.
+const SELECT_CONTENTS_JS: &str = r#"function() {
+    this.focus();
+    const sel = this.ownerDocument.getSelection(), r = this.ownerDocument.createRange();
+    r.selectNodeContents(this);
+    sel.removeAllRanges();
+    sel.addRange(r);
+}"#;
+
+/// Focuses the element and puts the caret at its end. Returns whether it holds focus in a
+/// focused document (programmatic focus inside a cross-site frame may not move page focus).
+const FOCUS_END_JS: &str = r#"function(focus) {
+    const el = this, doc = el.ownerDocument;
+    if (el.disabled) throw new Error('element is disabled');
+    if (el.readOnly) throw new Error('element is read-only');
+    if (focus) el.focus();
+    if (el.isContentEditable) {
+        const sel = doc.getSelection(), r = doc.createRange();
+        r.selectNodeContents(el);
+        r.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(r);
+    } else {
+        try { const n = el.value.length; el.setSelectionRange(n, n); } catch (e) {}
+    }
+    let a = doc.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return doc.hasFocus() && (a === el || el.contains(a));
+}"#;
+
+const SELECT_JS: &str = r#"function(values) {
+    const el = this, win = el.ownerDocument.defaultView;
+    if (!(el instanceof win.HTMLSelectElement))
+        throw new Error('element is not a <select> but <' + el.tagName.toLowerCase() +
+            (el.getAttribute('role') ? ' role=' + el.getAttribute('role') : '') +
+            '>; click it, then click the option');
+    if (el.disabled) throw new Error('element is disabled');
+    if (!el.multiple && values.length !== 1)
+        throw new Error('this <select> takes exactly one value, got ' + values.length);
+    const norm = (s) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+    const opts = Array.from(el.options);
+    const picked = values.map((v) => opts.find((o) => o.value === v) ||
+        opts.find((o) => norm(o.label) === norm(v)));
+    const missing = values.find((v, i) => !picked[i]);
+    if (missing !== undefined)
+        throw new Error('no option ' + JSON.stringify(missing) + '; options: ' +
+            opts.slice(0, 20).map((o) => JSON.stringify(o.label.trim())).join(', '));
+    const off = picked.find((o) => o.disabled);
+    if (off) throw new Error('option ' + JSON.stringify(off.label.trim()) + ' is disabled');
+    for (const o of opts) o.selected = picked.includes(o);
+    el.dispatchEvent(new win.Event('input', {bubbles: true}));
+    el.dispatchEvent(new win.Event('change', {bubbles: true}));
+    return picked.map((o) => o.value);
+}"#;
+
+/// `{kind, checked, disabled}` of a checkbox/radio input or an ARIA checkable, or null.
+const CHECK_STATE_JS: &str = r#"function() {
+    const el = this, win = el.ownerDocument.defaultView;
+    const input = (n) => n instanceof win.HTMLInputElement && (n.type === 'checkbox' || n.type === 'radio') ? n : null;
+    const i = input(el) || input(el.control) ||
+        (el.querySelector && input(el.querySelector('input[type=checkbox], input[type=radio]')));
+    if (i) return {kind: i.type, checked: i.checked, disabled: i.disabled};
+    const role = el.getAttribute('role');
+    if (['checkbox', 'switch', 'radio', 'menuitemcheckbox', 'menuitemradio'].includes(role))
+        return {kind: role, checked: el.getAttribute('aria-checked') === 'true',
+                disabled: el.getAttribute('aria-disabled') === 'true'};
+    return null;
+}"#;
+
+/// The first label of a checkbox/radio input (for inputs hidden behind a styled label).
+const LABEL_JS: &str = "function() { return (this.labels && this.labels[0]) || null; }";
+
+/// The file input behind the element: itself, its label's control, or a descendant.
+const FILE_INPUT_JS: &str = r#"function() {
+    const win = this.ownerDocument.defaultView;
+    const f = (n) => n instanceof win.HTMLInputElement && n.type === 'file' ? n : null;
+    return f(this) || f(this.control) || (this.querySelector && this.querySelector('input[type=file]')) || null;
+}"#;
+
+/// Replaces the element's value: inputs and textareas via the native setter plus
+/// input/change events; contenteditable by selecting its content and inserting text.
+pub async fn fill(
+    cdp: &dyn CdpTransport,
+    frames: &Frames,
+    node: &ResolvedNode,
+    value: &str,
+) -> Result<()> {
+    let r = call(cdp, node, FILL_JS, json!([{ "value": value }])).await?;
+    if r == "editable" {
+        call(cdp, node, SELECT_CONTENTS_JS, json!([])).await?;
+        if value.is_empty() {
+            keys::press(cdp, &frames.top, "Delete").await?;
+        } else {
+            cdp.send(
+                Some(&frames.top),
+                "Input.insertText",
+                json!({ "text": value }),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Types `text` at the end of the element's content with keyboard events. Focuses by script
+/// first and falls back to a real click when that doesn't give the element page focus.
+pub async fn type_into(
+    cdp: &dyn CdpTransport,
+    frames: &Frames,
+    node: &ResolvedNode,
+    text: &str,
+) -> Result<()> {
+    let focused = call(cdp, node, FOCUS_END_JS, json!([{ "value": true }])).await?;
+    if focused != Value::Bool(true) {
+        click(cdp, frames, node).await?;
+        let focused = call(cdp, node, FOCUS_END_JS, json!([{ "value": false }])).await?;
+        if focused != Value::Bool(true) {
+            return Err(Error::Other(
+                "element did not take keyboard focus; target an input, textarea or contenteditable"
+                    .into(),
+            ));
+        }
+    }
+    keys::type_text(cdp, &frames.top, text).await
+}
+
+/// Selects options of a native `<select>` by value or visible label.
+pub async fn select(cdp: &dyn CdpTransport, node: &ResolvedNode, values: &[String]) -> Result<()> {
+    call(cdp, node, SELECT_JS, json!([{ "value": values }])).await?;
+    Ok(())
+}
+
+/// Sets a checkbox, radio or switch to `checked` by clicking it (or its label when the input
+/// itself is hidden); a no-op when it already is. Verifies the new state.
+pub async fn check(
+    cdp: &dyn CdpTransport,
+    frames: &Frames,
+    node: &ResolvedNode,
+    checked: bool,
+) -> Result<()> {
+    let state = call(cdp, node, CHECK_STATE_JS, json!([])).await?;
+    if state.is_null() {
+        return Err(Error::Other(
+            "element is not a checkbox, radio or switch; use click".into(),
+        ));
+    }
+    if state["disabled"] == true {
+        return Err(Error::Other("element is disabled".into()));
+    }
+    if state["checked"] == checked {
+        return Ok(());
+    }
+    let kind = state["kind"].as_str().unwrap_or_default();
+    if !checked && kind.ends_with("radio") {
+        return Err(Error::Other(
+            "a radio button can't be unchecked; check another option instead".into(),
+        ));
+    }
+    if let Err(e) = click(cdp, frames, node).await {
+        // A hidden input styled through its label: click the label instead.
+        match call_node(cdp, node, LABEL_JS).await? {
+            Some(label) => click(cdp, frames, &label).await?,
+            None => return Err(e),
+        }
+    }
+    let now = call(cdp, node, CHECK_STATE_JS, json!([])).await?;
+    if now["checked"] != checked {
+        return Err(Error::Other(format!(
+            "clicking the {kind} did not change it to checked={checked}; the page may handle it differently"
+        )));
+    }
+    Ok(())
+}
+
+/// Puts local files into a file input (the element, its label's control, or a descendant).
+pub async fn upload(cdp: &dyn CdpTransport, node: &ResolvedNode, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Err(Error::Other("upload needs at least one file path".into()));
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for p in paths {
+        let abs = Path::new(p)
+            .canonicalize()
+            .map_err(|e| Error::NotFound(format!("file {p:?}: {e}")))?;
+        if !abs.is_file() {
+            return Err(Error::NotFound(format!("{p:?} is not a file")));
+        }
+        files.push(abs.to_string_lossy().into_owned());
+    }
+    let input = call_node(cdp, node, FILE_INPUT_JS).await?.ok_or_else(|| {
+        Error::Other(
+            "element is not a file input and contains none; target the <input type=file>".into(),
+        )
+    })?;
+    if files.len() > 1 {
+        let multiple = call(
+            cdp,
+            &input,
+            "function() { return this.multiple; }",
+            json!([]),
+        )
+        .await?;
+        if multiple != Value::Bool(true) {
+            return Err(Error::Other(format!(
+                "the file input takes one file, got {}",
+                files.len()
+            )));
+        }
+    }
+    cdp.send(
+        Some(&input.session),
+        "DOM.setFileInputFiles",
+        json!({"files": files, "backendNodeId": input.backend_node_id}),
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::act::fake::Fake;
+    use std::sync::Mutex;
+
+    fn node() -> ResolvedNode {
+        ResolvedNode {
+            session: "S".into(),
+            backend_node_id: 5,
+            object_id: "obj5".into(),
+        }
+    }
+
+    fn thrown(msg: &str) -> Value {
+        json!({"exceptionDetails": {"text": "Uncaught", "exception": {"description": format!("Error: {msg}\n    at <anonymous>:1:1")}}})
+    }
+
+    #[tokio::test]
+    async fn js_errors_surface_without_stack() {
+        let f = Fake::new(|_, _, _| Ok(thrown("element is a <select>; use select")));
+        let e = fill(&f, &Frames::new("T"), &node(), "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "element is a <select>; use select");
+    }
+
+    #[tokio::test]
+    async fn fill_input_passes_value_and_sends_no_keys() {
+        let f = Fake::new(|_, _, _| Ok(json!({"result": {"value": "done"}})));
+        fill(&f, &Frames::new("T"), &node(), "Ada").await.unwrap();
+        let c = f.calls("Runtime.callFunctionOn");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].1["arguments"], json!([{"value": "Ada"}]));
+        assert!(f.calls("Input.insertText").is_empty());
+    }
+
+    #[tokio::test]
+    async fn fill_contenteditable_selects_then_inserts_on_top() {
+        let f = Fake::new(|_, _, p| {
+            Ok(if p["functionDeclaration"].as_str() == Some(FILL_JS) {
+                json!({"result": {"value": "editable"}})
+            } else {
+                json!({"result": {}})
+            })
+        });
+        fill(&f, &Frames::new("T"), &node(), "Hello").await.unwrap();
+        let ins = f.calls("Input.insertText");
+        assert_eq!(ins, vec![(Some("T".to_string()), json!({"text": "Hello"}))]);
+    }
+
+    #[tokio::test]
+    async fn check_is_noop_when_already_in_state() {
+        let f = Fake::new(|_, _, _| {
+            Ok(
+                json!({"result": {"value": {"kind": "checkbox", "checked": true, "disabled": false}}}),
+            )
+        });
+        check(&f, &Frames::new("T"), &node(), true).await.unwrap();
+        assert!(f.calls("Input.dispatchMouseEvent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn radio_cannot_be_unchecked() {
+        let f = Fake::new(|_, _, _| {
+            Ok(json!({"result": {"value": {"kind": "radio", "checked": true, "disabled": false}}}))
+        });
+        let e = check(&f, &Frames::new("T"), &node(), false)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("can't be unchecked"));
+    }
+
+    #[tokio::test]
+    async fn check_clicks_and_verifies() {
+        let clicked = Mutex::new(false);
+        let f = Fake::new(move |_, m, _| match m {
+            "DOM.getContentQuads" => Ok(json!({"quads": [[0, 0, 10, 0, 10, 10, 0, 10]]})),
+            "DOM.getNodeForLocation" => Ok(json!({"backendNodeId": 5})),
+            "Input.dispatchMouseEvent" => {
+                *clicked.lock().unwrap() = true;
+                Ok(json!({}))
+            }
+            "Runtime.callFunctionOn" => {
+                let c = *clicked.lock().unwrap();
+                Ok(
+                    json!({"result": {"value": {"kind": "checkbox", "checked": c, "disabled": false}}}),
+                )
+            }
+            _ => Ok(json!({})),
+        });
+        check(&f, &Frames::new("S"), &node(), true).await.unwrap();
+        assert_eq!(f.calls("Input.dispatchMouseEvent").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_missing_files_before_touching_the_page() {
+        let f = Fake::new(|_, _, _| Ok(json!({})));
+        let e = upload(&f, &node(), &["/no/such/file.pdf".into()])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("/no/such/file.pdf"));
+        assert!(f.log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_sets_files_on_the_found_input() {
+        let file = std::env::temp_dir().join("bagent-upload-unit.txt");
+        std::fs::write(&file, "x").unwrap();
+        let f = Fake::new(|_, m, _| match m {
+            "Runtime.callFunctionOn" => Ok(json!({"result": {"objectId": "input1"}})),
+            "DOM.describeNode" => Ok(json!({"node": {"backendNodeId": 42}})),
+            _ => Ok(json!({})),
+        });
+        upload(&f, &node(), &[file.to_string_lossy().into()])
+            .await
+            .unwrap();
+        let set = f.calls("DOM.setFileInputFiles");
+        assert_eq!(set[0].1["backendNodeId"], 42);
+        assert!(
+            set[0].1["files"][0]
+                .as_str()
+                .unwrap()
+                .ends_with("bagent-upload-unit.txt")
+        );
+    }
+}
