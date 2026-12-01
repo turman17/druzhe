@@ -1,0 +1,294 @@
+//! Activity overlay against a real Chrome on the mock ATS form (`fixtures/sites/ats`).
+//! Run: `CHROME_PATH=... cargo test -p bagent-page --test overlay_chrome -- --ignored`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bagent_cdp::{CdpTransport, Chrome, WsTransport, find_chrome, wait_for_event};
+use bagent_core::{Action, Browser, Locator, SnapshotOpts, Target};
+use bagent_page::CdpBrowser;
+use bagent_page::overlay::WORLD;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn sites() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sites")
+}
+
+/// Serves `fixtures/sites` on 127.0.0.1 and returns the port.
+async fn serve() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let file = path.split('?').next().unwrap().trim_start_matches('/');
+                let kind = match file.rsplit('.').next() {
+                    Some("css") => "text/css",
+                    Some("js") => "text/javascript",
+                    _ => "text/html; charset=utf-8",
+                };
+                let (status, body) = match std::fs::read(sites().join(file)) {
+                    Ok(b) if !file.contains("..") => ("200 OK", b),
+                    _ => ("404 Not Found", b"not found".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+    port
+}
+
+struct Env {
+    _chrome: Chrome,
+    t: Arc<dyn CdpTransport>,
+    session: String,
+    b: CdpBrowser,
+    base: String,
+}
+
+async fn open() -> Env {
+    let base = format!("http://127.0.0.1:{}", serve().await);
+    let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
+    let chrome = Chrome::launch(&bin, true).await.unwrap();
+    let t: Arc<dyn CdpTransport> = Arc::new(WsTransport::connect(chrome.ws_url()).await.unwrap());
+    let mut events = t.events();
+    t.send(
+        None,
+        "Target.setAutoAttach",
+        json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+    )
+    .await
+    .unwrap();
+    let attached = wait_for_event(&mut events, WAIT, |e| {
+        e.method == "Target.attachedToTarget" && e.params["targetInfo"]["type"] == "page"
+    })
+    .await
+    .unwrap();
+    let session = attached.params["sessionId"].as_str().unwrap().to_string();
+    let b = CdpBrowser::attach(t.clone(), session.clone())
+        .await
+        .unwrap();
+    Env {
+        _chrome: chrome,
+        t,
+        session,
+        b,
+        base,
+    }
+}
+
+impl Env {
+    async fn go(&self, page: &str) {
+        self.act(Action::Navigate {
+            url: format!("{}/{page}", self.base),
+        })
+        .await;
+    }
+
+    async fn act(&self, a: Action) {
+        self.b.act(&a).await.unwrap();
+    }
+
+    async fn send(&self, method: &str, params: Value) -> Value {
+        self.t
+            .send(Some(&self.session), method, params)
+            .await
+            .unwrap()
+    }
+
+    /// Evaluates `expr` in the page's main world.
+    async fn eval(&self, expr: &str) -> Value {
+        let r = self
+            .send(
+                "Runtime.evaluate",
+                json!({"expression": expr, "returnByValue": true}),
+            )
+            .await;
+        r["result"]["value"].clone()
+    }
+
+    /// The overlay's state from its own world, or null when it is not installed.
+    async fn overlay(&self) -> Value {
+        let tree = self.send("Page.getFrameTree", json!({})).await;
+        let w = self
+            .send(
+                "Page.createIsolatedWorld",
+                json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": WORLD}),
+            )
+            .await;
+        let r = self
+            .send(
+                "Runtime.evaluate",
+                json!({"expression": "globalThis.__bagentOverlay?.state() ?? null",
+                       "contextId": w["executionContextId"], "returnByValue": true}),
+            )
+            .await;
+        r["result"]["value"].clone()
+    }
+
+    /// Main-world bounding rect of `sel`.
+    async fn rect(&self, sel: &str) -> (f64, f64, f64, f64) {
+        let r = self
+            .eval(&format!(
+                "(r => [r.x, r.y, r.width, r.height])(document.querySelector({}).getBoundingClientRect())",
+                json!(sel)
+            ))
+            .await;
+        let n = |i: usize| r[i].as_f64().unwrap();
+        (n(0), n(1), n(2), n(3))
+    }
+
+    async fn host(&self) -> Value {
+        self.eval(
+            "(h => h && {shadow: h.shadowRoot !== null, hidden: h.getAttribute('aria-hidden'), \
+             role: h.getAttribute('role'), events: getComputedStyle(h).pointerEvents, \
+             parent: h.parentNode === document.documentElement})\
+             (document.querySelector('bagent-overlay'))",
+        )
+        .await
+    }
+
+    async fn snapshots(&self) -> (String, String, String) {
+        let full = self.b.snapshot(&SnapshotOpts::default()).await.unwrap();
+        let inter = self
+            .b
+            .snapshot(&SnapshotOpts {
+                interactive: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        (full.text, inter.text, self.b.read_text(None).await.unwrap())
+    }
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1.0
+}
+
+fn assert_box(state: &Value, (x, y, w, h): (f64, f64, f64, f64)) {
+    let b = &state["box"];
+    let got = |k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        close(got("x"), x) && close(got("y"), y) && close(got("w"), w) && close(got("h"), h),
+        "box {b} vs target ({x}, {y}, {w}, {h})"
+    );
+}
+
+fn css(s: &str) -> Target {
+    Locator::css(s).into()
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn overlay_on_ats_form() {
+    let e = open().await;
+    e.go("ats/index.html").await;
+    let off = e.snapshots().await;
+
+    e.b.set_overlay(true).await.unwrap();
+    assert_eq!(
+        e.host().await,
+        json!({"shadow": false, "hidden": "true", "role": "presentation", "events": "none",
+               "parent": true})
+    );
+    assert_eq!(e.eval("typeof __bagentOverlay").await, "undefined");
+    assert_eq!(e.snapshots().await, off, "overlay leaked into the snapshot");
+
+    // fill: highlight on the field, caption names the field, never the value.
+    let first = Locator {
+        label: Some("First Name *".into()),
+        ..Default::default()
+    };
+    e.act(Action::Fill {
+        target: first.into(),
+        value: "Ada".into(),
+    })
+    .await;
+    let st = e.overlay().await;
+    assert_eq!(st["caption"], "Typing in First Name *");
+    assert_box(&st, e.rect("#first_name").await);
+    e.act(Action::Fill {
+        target: css("#email"),
+        value: "ada@example.com".into(),
+    })
+    .await;
+    let st = e.overlay().await;
+    assert_eq!(st["caption"], "Typing");
+    assert!(!st.to_string().contains("ada@"));
+    assert_box(&st, e.rect("#email").await);
+
+    // click: the drawn cursor is at the target center at mousedown, and the click lands.
+    e.act(Action::Click {
+        target: css("input[name=visa_sponsorship][value=no]"),
+    })
+    .await;
+    let st = e.overlay().await;
+    let (x, y, w, h) = e.rect("input[name=visa_sponsorship][value=no]").await;
+    assert_box(&st, (x, y, w, h));
+    let down = &st["down"];
+    assert!(
+        close(down["x"].as_f64().unwrap(), (x + w / 2.0).round())
+            && close(down["y"].as_f64().unwrap(), (y + h / 2.0).round()),
+        "cursor at mousedown {down} vs target center"
+    );
+    assert_eq!(
+        e.eval("document.querySelector('input[name=visa_sponsorship][value=no]').checked")
+            .await,
+        true
+    );
+    assert_eq!(
+        e.eval("document.getElementById('first_name').value").await,
+        "Ada"
+    );
+
+    // reduced motion: the cursor jumps, so there is no glide to wait for.
+    e.send(
+        "Emulation.setEmulatedMedia",
+        json!({"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}),
+    )
+    .await;
+    let t = std::time::Instant::now();
+    e.act(Action::Click {
+        target: css("#phone"),
+    })
+    .await;
+    assert!(
+        t.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_box(&e.overlay().await, e.rect("#phone").await);
+
+    // survives navigation, and the new document's snapshot is unaffected.
+    e.go("ats/confirmation.html").await;
+    assert_eq!(e.host().await["parent"], true);
+    assert_eq!(e.overlay().await["attached"], true);
+    let on = e.snapshots().await;
+
+    // turned off: gone now and on the next document.
+    e.b.set_overlay(false).await.unwrap();
+    assert_eq!(e.host().await, Value::Null);
+    assert_eq!(e.snapshots().await, on);
+    e.go("ats/index.html").await;
+    assert_eq!(e.host().await, Value::Null);
+    assert_eq!(e.overlay().await, Value::Null);
+}
