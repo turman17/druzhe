@@ -67,6 +67,26 @@ pub fn recording_path(dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{id}.gif")))
 }
 
+/// A recording id for run `name`: its file-safe form plus the start time, so runs of the same
+/// task do not overwrite each other.
+pub fn file_id(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect();
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("{}-{secs}", safe.trim_matches('-'))
+}
+
 struct Users {
     count: usize,
     stop: Option<oneshot::Sender<()>>,
@@ -582,6 +602,13 @@ mod tests {
         assert!(err.to_string().contains("no frames"), "{err}");
         assert!(!dir.join("r.gif").exists());
         assert!(!dir.join("r.gif.part").exists());
+    }
+
+    #[test]
+    fn file_ids_are_valid_recording_names() {
+        let id = file_id("../Apply to ACME: senior/eng");
+        assert!(id.starts_with("Apply-to-ACME--senior-eng-"), "{id}");
+        assert!(recording_path(Path::new("/rec"), &id).is_ok());
     }
 
     #[test]

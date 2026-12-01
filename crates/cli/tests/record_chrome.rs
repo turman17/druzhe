@@ -1,4 +1,5 @@
-//! Screencast and GIF recording against a real Chrome on the mock ATS form (`fixtures/sites/ats`).
+//! Screencast, GIF recording and the host overlay against a real Chrome on the mock ATS form
+//! (`fixtures/sites/ats`).
 //! Run: `CHROME_PATH=... cargo test -p bagent --test record_chrome -- --ignored`.
 
 use std::fs::File;
@@ -7,9 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bagent::config::{Config, Paths};
 use bagent::record::{Live, PageTarget, RECORD_MAX_WIDTH, Source};
+use bagent::service::{AttachArgs, Parts, Service};
 use bagent_cdp::{CdpTransport, Chrome, WsTransport, find_chrome, wait_for_event};
-use bagent_core::{Action, Browser, Locator, Target};
+use bagent_core::{Action, Browser, Confirm, ConfirmRequest, Decision, Locator, Target};
+use bagent_flow::FlowStore;
+use bagent_guard::{AuditLog, Vault};
 use bagent_page::CdpBrowser;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -163,4 +168,92 @@ async fn recording_the_ats_form_while_filling_makes_a_gif() {
         frames,
         std::fs::metadata(&path).unwrap().len()
     );
+}
+
+struct Deny;
+
+#[async_trait]
+impl Confirm for Deny {
+    async fn confirm(&self, _: &ConfirmRequest) -> bagent_core::Result<Decision> {
+        Ok(Decision::Deny)
+    }
+}
+
+/// Whether the overlay host element is in the page's main document.
+async fn overlay_present(t: &dyn CdpTransport, session: &str) -> bool {
+    let r = t
+        .send(
+            Some(session),
+            "Runtime.evaluate",
+            json!({"expression": "!!document.querySelector('bagent-overlay')", "returnByValue": true}),
+        )
+        .await
+        .unwrap();
+    r["result"]["value"] == true
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome (CHROME_PATH)"]
+async fn host_overlay_follows_the_service_setting() {
+    let base = base_url().await;
+    let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
+    let chrome = Chrome::launch(&bin, true).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("bagent-host-overlay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let paths = Paths {
+        config_dir: dir.join("c"),
+        data_dir: dir.join("d"),
+        runtime_dir: dir.join("r"),
+    };
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    let svc = Service::from_parts(Parts {
+        paths: paths.clone(),
+        config: Config::default(),
+        store: FlowStore::in_memory().await.unwrap(),
+        audit: AuditLog::open(&paths.audit_log()).unwrap(),
+        vault: Vault::from_toml("").unwrap(),
+        confirm: Arc::new(Deny),
+    });
+    // As `bagent mcp` does at start, before any tab is attached.
+    svc.set_host_overlay(true).await;
+    svc.attach(AttachArgs {
+        ws_url: Some(chrome.ws_url().to_string()),
+        ..AttachArgs::default()
+    })
+    .await
+    .unwrap();
+    svc.browser()
+        .await
+        .unwrap()
+        .act(&Action::Navigate {
+            url: format!("{base}/ats/"),
+        })
+        .await
+        .unwrap();
+
+    // A second connection looks at the same tab.
+    let t: Arc<dyn CdpTransport> = Arc::new(WsTransport::connect(chrome.ws_url()).await.unwrap());
+    let targets = t.send(None, "Target.getTargets", json!({})).await.unwrap();
+    let page = targets["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "page" && i["url"].as_str().unwrap().contains("/ats/"))
+        .unwrap()["targetId"]
+        .clone();
+    let a = t
+        .send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": page, "flatten": true}),
+        )
+        .await
+        .unwrap();
+    let session = a["sessionId"].as_str().unwrap();
+    assert!(
+        overlay_present(t.as_ref(), session).await,
+        "overlay on after attach"
+    );
+    svc.set_host_overlay(false).await;
+    assert!(!overlay_present(t.as_ref(), session).await, "overlay off");
 }

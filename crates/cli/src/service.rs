@@ -109,6 +109,8 @@ pub struct Service {
     /// Cancel flags of the replays in flight, by run id.
     runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     next_run: AtomicU64,
+    /// Overlay on the attached tab outside `bagent run`: set while an MCP host drives.
+    host_overlay: AtomicBool,
 }
 
 impl Service {
@@ -136,6 +138,7 @@ impl Service {
             live,
             runs: Mutex::default(),
             next_run: AtomicU64::new(1),
+            host_overlay: AtomicBool::new(false),
         }
     }
 
@@ -453,6 +456,11 @@ impl Service {
         };
         page.set_upload_dirs(self.config.guard.upload_dirs.clone())
             .await;
+        if self.host_overlay()
+            && let Err(e) = page.set_overlay(true).await
+        {
+            tracing::warn!("overlay: {e}");
+        }
         let chrome_version = match (&source, known_version) {
             (Source::Direct(_), None) => chrome_version(cdp.as_ref()).await,
             (_, v) => v,
@@ -518,6 +526,21 @@ impl Service {
     }
 
     /// The screencast of the attached tab (created on first use).
+    pub fn host_overlay(&self) -> bool {
+        self.host_overlay.load(Ordering::SeqCst)
+    }
+
+    /// Turns the activity overlay on or off for host-driven actions, on the attached tab now
+    /// and on every tab attached later.
+    pub async fn set_host_overlay(&self, on: bool) {
+        self.host_overlay.store(on, Ordering::SeqCst);
+        if let Some(p) = self.page().await
+            && let Err(e) = p.set_overlay(on).await
+        {
+            tracing::warn!("overlay: {e}");
+        }
+    }
+
     pub fn live(&self) -> Arc<Live> {
         self.live.clone()
     }

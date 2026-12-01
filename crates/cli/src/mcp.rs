@@ -98,6 +98,8 @@ pub struct AttachArgs {
     /// Use the paired extension.
     #[serde(default)]
     pub extension: bool,
+    /// Show the activity overlay (cursor, highlight, caption) in the tab; default from config.
+    pub overlay: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -345,6 +347,9 @@ impl Mcp {
     }
 
     async fn do_attach(&self, a: AttachArgs) -> Result<String> {
+        if let Some(on) = a.overlay {
+            self.svc.set_host_overlay(on).await;
+        }
         let v = self
             .svc
             .attach(SvcAttach {
@@ -913,7 +918,9 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
 
     let listener = claim_socket(&paths).await?;
     let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
+    let overlay = config.chrome.overlay;
     let svc = Arc::new(Service::open(paths.clone(), config).await?);
+    svc.set_host_overlay(overlay).await;
     let confirms = svc.take_confirm_queue();
     let sock = tokio::spawn(daemon::serve(listener, svc.clone(), Duration::MAX));
     let result = async {
