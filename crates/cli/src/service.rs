@@ -172,6 +172,11 @@ impl Service {
         *lock(&self.last) = None;
     }
 
+    /// The flow store, shared with in-process callers (MCP `flow_save` / `flow_heal`).
+    pub fn store(&self) -> FlowStore {
+        self.store.clone()
+    }
+
     pub fn idle_for(&self) -> Duration {
         lock(&self.active).elapsed()
     }
@@ -458,9 +463,36 @@ impl Service {
         ))
     }
 
-    async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Value> {
-        let s = self.browser().await?.snapshot(opts).await?;
+    /// A snapshot of the attached tab, kept for naming refs in later confirmations. A dropped
+    /// connection is reset so the next call reconnects.
+    pub async fn take_snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
+        let res = async { Ok(self.browser().await?.snapshot(opts).await?) }.await;
+        let s = self.reset_on_disconnect(res).await?;
         *lock(&self.last) = Some(s.clone());
+        Ok(s)
+    }
+
+    /// The page URL and its visible text (or of `target`), not yet fenced.
+    pub async fn read_raw(&self, target: Option<&Target>) -> Result<(String, String)> {
+        let res = async {
+            let b = self.browser().await?;
+            Ok((b.url().await?, b.read_text(target).await?))
+        }
+        .await;
+        self.reset_on_disconnect(res).await
+    }
+
+    async fn reset_on_disconnect<T>(&self, res: Result<T>) -> Result<T> {
+        if let Err(e) = &res
+            && is_disconnect(e)
+        {
+            *self.conn.lock().await = None;
+        }
+        res
+    }
+
+    async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Value> {
+        let s = self.take_snapshot(opts).await?;
         let mut v = json!({
             "url": s.url,
             "title": s.title,
@@ -475,9 +507,7 @@ impl Service {
     }
 
     async fn read(&self, target: Option<&Target>) -> Result<Value> {
-        let b = self.browser().await?;
-        let url = b.url().await?;
-        let text = b.read_text(target).await?;
+        let (url, text) = self.read_raw(target).await?;
         Ok(json!({"url": url, "text": wrap_untrusted(&url, &text)}))
     }
 

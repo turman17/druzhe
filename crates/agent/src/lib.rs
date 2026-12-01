@@ -13,5 +13,7 @@ mod router;
 pub use agent::{Agent, AgentError, AgentOpts, RunReport, RunStatus, Screenshot, Task};
 pub use guard::{Guard, Guarded};
 pub use metrics::Metrics;
-pub use record::{derive_postcondition, locators_for, url_pattern};
+pub use record::{
+    derive_postcondition, fill_params, locators_for, template, url_pattern, vars_used, with_target,
+};
 pub use router::{Caps, Model, Router};
