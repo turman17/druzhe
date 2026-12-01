@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Story published</title></head>
+<body style="font: 16px/1.5 system-ui, sans-serif; max-width: 740px; margin: 2rem auto; padding: 0 1rem">
+<h1>Your story is published</h1>
+<p>Share it: <a id="post-url"></a></p>
+<pre id="post"></pre>
+<script>
+  const p = JSON.parse(sessionStorage.getItem('published') || 'null');
+  const a = document.getElementById('post-url');
+  if (p) { a.href = a.textContent = p.url; document.getElementById('post').textContent = JSON.stringify(p, null, 2); }
+  else a.textContent = 'nothing published';
+</script>
+</body></html>

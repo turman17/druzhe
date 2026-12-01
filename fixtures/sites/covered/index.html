@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Checkout</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 600px; margin: 2rem auto; padding: 0 1rem; min-height: 100vh; }
+  #continue { position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%); font: inherit; padding: .6rem 2rem; }
+  .cookie-banner { position: fixed; left: 0; right: 0; bottom: 0; height: 140px; z-index: 1000; background: #222; color: #fff;
+                   display: flex; align-items: center; justify-content: center; gap: 1rem; padding: 0 1rem; }
+</style></head>
+<body>
+<h1>Your cart</h1>
+<p>1 × Fixture widget - $10.00</p>
+<p id="status">Not continued yet.</p>
+<!-- The cookie banner sits on top of this button until it is dismissed. -->
+<button id="continue" type="button">Continue</button>
+<div class="cookie-banner" id="cookie-banner" role="region" aria-label="Cookie consent">
+  <span>We use cookies to improve your experience.</span>
+  <button id="accept-cookies" type="button">Accept all</button>
+  <button id="reject-cookies" type="button">Reject</button>
+</div>
+<script>
+  document.getElementById('continue').onclick = () => { document.getElementById('status').textContent = 'Continued!'; };
+  const dismiss = () => document.getElementById('cookie-banner').remove();
+  document.getElementById('accept-cookies').onclick = dismiss;
+  document.getElementById('reject-cookies').onclick = dismiss;
+</script>
+</body></html>

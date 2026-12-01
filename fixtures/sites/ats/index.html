@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Senior Software Engineer - Acme Robotics</title>
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<header class="job-header">
+  <h1 class="app-title">Senior Software Engineer</h1>
+  <p class="company-name">Acme Robotics · Remote</p>
+</header>
+<form id="application_form" class="application-form" novalidate>
+  <h2>Submit your application</h2>
+  <div class="field"><label for="first_name">First Name *</label>
+    <input id="first_name" name="first_name" type="text" autocomplete="given-name" required></div>
+  <div class="field"><label for="last_name">Last Name *</label>
+    <input id="last_name" name="last_name" type="text" autocomplete="family-name" required></div>
+  <div class="field"><label for="email">Email *</label>
+    <input id="email" name="email" type="email" autocomplete="email" required></div>
+  <div class="field"><label for="phone">Phone *</label>
+    <input id="phone" name="phone" type="tel" autocomplete="tel" pattern="[+0-9 ()\-]{7,}" required></div>
+  <div class="field"><label for="candidate-location">Location (City) *</label>
+    <input id="candidate-location" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false"
+           aria-controls="location-options" autocomplete="off" required>
+    <input type="hidden" name="location">
+    <ul id="location-options" role="listbox" hidden>
+      <li role="option">Berlin, Germany</li><li role="option">Kyiv, Ukraine</li>
+      <li role="option">Lisbon, Portugal</li><li role="option">London, United Kingdom</li>
+      <li role="option">New York, NY, United States</li><li role="option">San Francisco, CA, United States</li>
+      <li role="option">Toronto, ON, Canada</li><li role="option">Warsaw, Poland</li>
+    </ul></div>
+  <div class="field"><label for="resume">Resume/CV *</label>
+    <input id="resume" name="resume" type="file" accept=".pdf,.doc,.docx,.txt" aria-describedby="resume_filename" required>
+    <span id="resume_filename">No file chosen</span></div>
+  <div class="field"><label for="linkedin">LinkedIn Profile</label>
+    <input id="linkedin" name="linkedin" type="url" placeholder="https://www.linkedin.com/in/..."></div>
+  <div class="field"><label for="question_heard">How did you hear about this job? *</label>
+    <select id="question_heard" name="question_heard" required>
+      <option value="">Select...</option><option>LinkedIn</option><option>Company website</option>
+      <option>Referral</option><option>Job board</option><option>Other</option>
+    </select></div>
+  <div class="field"><label for="question_why">Why do you want to work at Acme Robotics? *</label>
+    <textarea id="question_why" name="question_why" rows="4" required></textarea></div>
+  <fieldset class="field"><legend>Will you now or in the future require visa sponsorship? *</legend>
+    <label><input type="radio" name="visa_sponsorship" value="yes" required> Yes</label>
+    <label><input type="radio" name="visa_sponsorship" value="no"> No</label></fieldset>
+  <fieldset id="eeoc_fields"><legend>Voluntary Self-Identification</legend>
+    <div class="field"><label for="eeo_gender">Gender</label>
+      <select id="eeo_gender" name="eeo_gender"><option value="">Select...</option><option>Male</option>
+        <option>Female</option><option>Decline To Self Identify</option></select></div>
+    <div class="field"><label for="eeo_race">Race</label>
+      <select id="eeo_race" name="eeo_race"><option value="">Select...</option><option>Asian</option>
+        <option>Black or African American</option><option>Hispanic or Latino</option><option>White</option>
+        <option>Two or More Races</option><option>Decline To Self Identify</option></select></div>
+    <div class="field"><label for="eeo_veteran">Veteran Status</label>
+      <select id="eeo_veteran" name="eeo_veteran"><option value="">Select...</option>
+        <option>I am not a protected veteran</option><option>I identify as one or more of the classifications of protected veteran</option>
+        <option>I don't wish to answer</option></select></div>
+  </fieldset>
+  <p role="alert"></p>
+  <button type="submit" id="submit_app">Submit Application</button>
+</form>
+<script src="form.js"></script>
+</body></html>

@@ -1,0 +1,9 @@
+body { font: 15px/1.5 system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+.field, .app-field { margin: 0 0 1rem; display: flex; flex-direction: column; gap: .25rem; }
+input:not([type=radio]), select, textarea { font: inherit; padding: .4rem; border: 1px solid #bbb; border-radius: 4px; }
+fieldset { border: 1px solid #ddd; border-radius: 6px; margin: 0 0 1rem; }
+[role=listbox] { list-style: none; margin: 0; padding: 0; border: 1px solid #bbb; max-height: 10rem; overflow: auto; }
+[role=option] { padding: .3rem .5rem; cursor: pointer; }
+[role=option]:hover { background: #eef; }
+[role=alert] { color: #b00; }
+button[type=submit] { font: inherit; padding: .6rem 1.4rem; background: #2a7; color: #fff; border: 0; border-radius: 4px; }
