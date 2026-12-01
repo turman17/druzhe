@@ -91,13 +91,25 @@ pub enum ChromeMode {
     Extension,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChromeConfig {
     pub mode: ChromeMode,
     /// Profile dir holding `DevToolsActivePort`; default: the usual Chrome dirs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_data_dir: Option<PathBuf>,
+    /// Activity overlay (cursor, highlight, caption) in the tab while an MCP host acts.
+    pub overlay: bool,
+}
+
+impl Default for ChromeConfig {
+    fn default() -> Self {
+        Self {
+            mode: ChromeMode::default(),
+            user_data_dir: None,
+            overlay: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +276,17 @@ mod tests {
         assert_eq!(c.relay.port, bagent_relay::DEFAULT_PORT);
         assert_eq!(c.daemon.idle_timeout_secs, 3600);
         assert_eq!(c.chrome.mode, ChromeMode::Auto);
+        assert!(c.chrome.overlay, "overlay is on by default");
+    }
+
+    #[test]
+    fn overlay_can_be_turned_off() {
+        assert!(
+            !Config::parse("[chrome]\noverlay = false")
+                .unwrap()
+                .chrome
+                .overlay
+        );
     }
 
     #[test]

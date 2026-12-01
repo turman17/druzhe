@@ -82,6 +82,8 @@ async fn initialize_list_tools_and_call() {
             "flow_save",
             "navigate",
             "read",
+            "record_start",
+            "record_stop",
             "snapshot",
             "tabs",
             "wait",

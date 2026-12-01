@@ -24,7 +24,7 @@ constraints: cheaper and faster than Claude in Chrome, and never act irreversibl
 - Secrets live only in `.env*`; add new names to `.env.example` without values.
 
 ## Gotchas
-- (add as they are discovered)
+- Each worktree builds its own `target/` (~11 GB); `wt rm` merged worktrees promptly or the disk fills and builds fail with os error 28.
 
 ## Docs
 Specs `docs/specs/` · Plans `docs/plans/` · Decisions `docs/adr/` · Solved problems `docs/solutions/` · Agents and models `docs/agents.md`

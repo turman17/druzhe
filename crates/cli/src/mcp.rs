@@ -44,6 +44,7 @@ use crate::commands::parse_target;
 use crate::config::{Config, Paths};
 use crate::daemon::{self, Client};
 use crate::fetchira::Fetchira;
+use crate::record::{Live, Recording};
 use crate::service::{AttachArgs as SvcAttach, Service};
 
 /// Default cap for `read`, to keep host context small.
@@ -81,6 +82,8 @@ pub struct Mcp {
     web: Arc<Fetchira>,
     session: Arc<Mutex<Session>>,
     seq: Arc<AtomicU64>,
+    live: Arc<Live>,
+    recording: Arc<tokio::sync::Mutex<Option<Recording>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -95,6 +98,8 @@ pub struct AttachArgs {
     /// Use the paired extension.
     #[serde(default)]
     pub extension: bool,
+    /// Show the activity overlay (cursor, highlight, caption) in the tab; default from config.
+    pub overlay: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -192,6 +197,12 @@ pub struct SearchArgs {
     pub query: String,
     /// Default 5, max 20.
     pub max_results: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RecordArgs {
+    /// File name for the GIF ([A-Za-z0-9_.-]); default mcp-<unix time>.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -309,12 +320,15 @@ fn page_block(s: &Snapshot, body: &str) -> String {
 
 impl Mcp {
     pub fn new(svc: Arc<Service>, web: Fetchira) -> Self {
+        let live = svc.live();
         Self {
             store: svc.store(),
             svc,
             web: Arc::new(web),
             session: Arc::default(),
             seq: Arc::default(),
+            live,
+            recording: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -333,6 +347,9 @@ impl Mcp {
     }
 
     async fn do_attach(&self, a: AttachArgs) -> Result<String> {
+        if let Some(on) = a.overlay {
+            self.svc.set_host_overlay(on).await;
+        }
         let v = self
             .svc
             .attach(SvcAttach {
@@ -488,6 +505,34 @@ impl Mcp {
             out.push_str(&s);
         }
         Ok(out)
+    }
+
+    async fn do_record_start(&self, a: RecordArgs) -> Result<String> {
+        let mut cur = self.recording.lock().await;
+        if let Some(r) = cur.as_ref() {
+            bail!("already recording to {}", r.path().display());
+        }
+        let name = a.name.unwrap_or_else(|| {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            format!("mcp-{secs}")
+        });
+        let r = self.live.record(&name)?;
+        let out = json!({"recording": true, "path": r.path()}).to_string();
+        *cur = Some(r);
+        Ok(out)
+    }
+
+    async fn do_record_stop(&self) -> Result<String> {
+        let r = self
+            .recording
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow!("not recording; call record_start first"))?;
+        let path = r.stop().await?;
+        Ok(json!({"path": path}).to_string())
     }
 
     async fn find_flow(&self, name: &str) -> Result<Flow> {
@@ -675,6 +720,18 @@ impl Mcp {
     #[tool(description = "Save the acts recorded this session as a flow.")]
     async fn flow_save(&self, Parameters(a): Parameters<FlowSaveArgs>) -> Result<String, String> {
         to_tool(self.do_flow_save(a).await)
+    }
+
+    #[tool(
+        description = "Record the attached tab to a GIF (max 90s) until record_stop; returns the path."
+    )]
+    async fn record_start(&self, Parameters(a): Parameters<RecordArgs>) -> Result<String, String> {
+        to_tool(self.do_record_start(a).await)
+    }
+
+    #[tool(description = "Stop recording; returns the GIF path.")]
+    async fn record_stop(&self) -> Result<String, String> {
+        to_tool(self.do_record_stop().await)
     }
 
     #[tool(description = "Web search (via fetchira).")]
@@ -869,7 +926,9 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
 
     let listener = claim_socket(&paths).await?;
     let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
+    let overlay = config.chrome.overlay;
     let svc = Arc::new(Service::open(paths.clone(), config).await?);
+    svc.set_host_overlay(overlay).await;
     let confirms = svc.take_confirm_queue();
     let sock = tokio::spawn(daemon::serve(listener, svc.clone(), Duration::MAX));
     let result = async {
@@ -1165,6 +1224,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.contains("fetchira is not installed"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn record_start_and_stop_write_a_gif() {
+        use crate::record::fake::{self, jpeg, until};
+        let (m, _) = mcp("mcp-rec", Decision::Deny).await;
+        let (cdp, _, live) = fake::live(&temp_dir("mcp-rec-gifs"));
+        let m = Mcp { live, ..m };
+        let e = m.record_stop().await.unwrap_err();
+        assert!(e.contains("not recording"), "{e}");
+        let named = || {
+            Parameters(RecordArgs {
+                name: Some("demo".into()),
+            })
+        };
+        let started = m.record_start(named()).await.unwrap();
+        assert!(started.contains("demo.gif"), "{started}");
+        let e = m.record_start(named()).await.unwrap_err();
+        assert!(e.contains("already recording"), "{e}");
+        until(|| cdp.count("Page.startScreencast") == 1).await;
+        cdp.frame(1, &jpeg(16, 16, 10));
+        until(|| m.live.latest().is_some()).await;
+        let v: Value = serde_json::from_str(&m.record_stop().await.unwrap()).unwrap();
+        let path = std::path::PathBuf::from(v["path"].as_str().unwrap());
+        assert!(std::fs::read(&path).unwrap().starts_with(b"GIF89a"));
     }
 
     #[test]

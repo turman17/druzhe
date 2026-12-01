@@ -112,3 +112,31 @@ test('events() streams parsed events with the Bearer header and stops on 401', a
   assert.equal(calls.length, 2);
   assert.ok(calls.every((c) => c.headers.authorization === 'Bearer tok'));
 });
+
+test('screencast() streams frame events from the current run with the Bearer header', async () => {
+  const enc = new TextEncoder();
+  const body = new ReadableStream({
+    start(c) {
+      c.enqueue(enc.encode(': ping\n\nevent: frame\ndata: {"jpeg":"/9j/","width":800,"height":600,"at":1}\n\n'));
+      c.close();
+    },
+  });
+  const calls = [];
+  const replies = [new Response(body, { status: 200 }), new Response('', { status: 401 })];
+  const f = async (url, init) => { calls.push([url, init]); return replies.shift(); };
+  const frames = [];
+  await new Promise((resolve) => {
+    createClient({ token: 'tok', fetch: f, retryMs: 1 }).screencast(
+      (fr) => frames.push(fr),
+      (e) => { if (e) resolve(); },
+    );
+  });
+  assert.deepEqual(frames, [{ jpeg: '/9j/', width: 800, height: 600, at: 1 }]);
+  assert.equal(calls[0][0], '/api/runs/current/screencast');
+  assert.equal(calls[0][1].headers.authorization, 'Bearer tok');
+});
+
+test('recordingUrl is null when the run has no recording', async () => {
+  const api = createClient({ fetch: fakeFetch([[404, { error: 'no recording' }]]) });
+  assert.equal(await api.recordingUrl('r 1'), null);
+});

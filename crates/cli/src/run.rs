@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use crate::api::{Command, RunArgs};
 use crate::config::{Config, Paths, ProviderConfig, resolve_secret};
 use crate::daemon::Client;
+use crate::record;
 use crate::service::{Events, Service};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -458,6 +459,11 @@ pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result
         meter: meter.clone(),
         events,
     });
+    let rec = if args.record {
+        Some(svc.live().record(&record::file_id(&name))?)
+    } else {
+        None
+    };
     let page = if args.no_overlay {
         None
     } else {
@@ -474,20 +480,26 @@ pub async fn run(svc: &Service, args: RunArgs, events: Option<Events>) -> Result
     let report = tokio::task::spawn_blocking(move || rt.block_on(agent.run(browser, &task)))
         .await
         .context("agent task")?;
+    // Before the overlay goes: the last frames show where the run ended.
+    let recording = match rec {
+        Some(r) => Some(r.stop().await),
+        None => None,
+    };
+    // Back to what an MCP host left it at (off outside host mode).
     if let Some(p) = &page
-        && let Err(e) = p.set_overlay(false).await
+        && let Err(e) = p.set_overlay(svc.host_overlay()).await
     {
         tracing::warn!("overlay: {e}");
     }
     let report = report?;
     let m = lock(&meter);
-    Ok(summary(
-        &name,
-        existed,
-        &report,
-        m.model_steps,
-        m.replay_steps,
-    ))
+    let mut v = summary(&name, existed, &report, m.model_steps, m.replay_steps);
+    match recording {
+        Some(Ok(path)) => v["recording"] = json!(path),
+        Some(Err(e)) => v["recording_error"] = json!(format!("{e:#}")),
+        None => {}
+    }
+    Ok(v)
 }
 
 fn summary(name: &str, existed: bool, r: &RunReport, model_steps: u32, replay: u32) -> Value {
@@ -526,10 +538,7 @@ fn summary(name: &str, existed: bool, r: &RunReport, model_steps: u32, replay: u
 }
 
 /// `bagent run` in the terminal: prints steps as they stream, then the summary.
-pub async fn cli(paths: &Paths, args: RunArgs, record: bool, json: bool) -> Result<i32> {
-    if record {
-        eprintln!("recording arrives with V2; running without it");
-    }
+pub async fn cli(paths: &Paths, args: RunArgs, json: bool) -> Result<i32> {
     let mut client = Client::connect_or_spawn(paths).await?;
     let resp = client
         .call_streaming(Command::Run(args), |e| {
@@ -592,6 +601,12 @@ fn print_summary(d: &Value) {
         s("flow"),
         s("flow_action")
     );
+    if let Some(p) = d["recording"].as_str() {
+        println!("recording {p}");
+    }
+    if let Some(e) = d["recording_error"].as_str() {
+        println!("recording failed: {e}");
+    }
 }
 
 /// One scripted reply. `args.ref = "@Name"` becomes the ref of the first snapshot line that

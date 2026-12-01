@@ -103,6 +103,9 @@ pub struct RunArgs {
     pub tier_cheap: Option<String>,
     #[serde(default)]
     pub no_overlay: bool,
+    /// Record the run as a GIF under `data_dir/recordings`.
+    #[serde(default)]
+    pub record: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,7 +200,11 @@ mod tests {
         let Command::Run(a) = &r.cmd else { panic!() };
         assert_eq!((a.task.as_str(), a.flow.as_deref()), ("do it", Some("f")));
         assert!(!a.no_overlay);
+        assert!(!a.record);
         assert_eq!(serde_json::to_value(&r).unwrap()["action"], "run");
+        let rec: Request =
+            serde_json::from_value(json!({"action": "run", "task": "t", "record": true})).unwrap();
+        assert!(matches!(rec.cmd, Command::Run(a) if a.record));
     }
 
     #[test]

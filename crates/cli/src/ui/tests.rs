@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
+use crate::record::fake::{self as cast, FakeCdp, jpeg, until};
 use crate::service::Parts;
 use crate::testkit::{FakeBrowser, temp_dir};
 
@@ -25,6 +26,8 @@ struct Env {
     app: Router,
     fake: Arc<FakeBrowser>,
     paths: Paths,
+    /// The tab the screencast runs on.
+    cdp: Arc<FakeCdp>,
 }
 
 async fn env(name: &str) -> Env {
@@ -47,7 +50,8 @@ async fn env(name: &str) -> Env {
     });
     let fake = Arc::new(FakeBrowser::new("https://shop.test/form"));
     svc.set_browser(fake.clone()).await;
-    let ui = Ui::new(Arc::new(svc), store, TOKEN.into(), PORT);
+    let (cdp, _, live) = cast::live(&dir.join("rec"));
+    let ui = Ui::with_live(Arc::new(svc), store, TOKEN.into(), PORT, live);
     ui.spawn_workers(Some(rx));
     let app = ui.router();
     Env {
@@ -55,6 +59,7 @@ async fn env(name: &str) -> Env {
         app,
         fake,
         paths,
+        cdp,
     }
 }
 
@@ -663,4 +668,119 @@ async fn host_actions_from_other_clients_show_as_runs() {
     assert_eq!(list[0]["status"], "running");
     let cur = get_ok(&e.app, "/api/runs/current").await;
     assert_eq!(cur["run"]["steps"][0]["action"]["key"], "Tab");
+}
+
+/// Reads `path` as an event stream in the background.
+async fn stream(app: &Router, path: &str) -> EventLog {
+    let r = req("GET", path).body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = log.clone();
+    let mut body = resp.into_body();
+    tokio::spawn(async move {
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Some(d) = frame.data_ref() {
+                sink.lock().unwrap().push_str(&String::from_utf8_lossy(d));
+            }
+        }
+    });
+    EventLog(log)
+}
+
+/// Makes a live host run so `/api/runs/current` has one.
+async fn start_run(e: &Env) -> String {
+    let r =
+        e.ui.svc
+            .handle(
+                serde_json::from_value(json!({"id": "88-1", "action": "act",
+            "step": {"action": "press", "key": "Tab"}}))
+                .unwrap(),
+            )
+            .await;
+    assert!(r.success, "{r:?}");
+    let cur = wait_for(&e.app, "/api/runs/current", |v| !v["run"].is_null()).await;
+    cur["run"]["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn screencast_streams_frames_only_while_watched() {
+    let e = env("ui-cast").await;
+    let no_token = HttpRequest::builder()
+        .uri("/api/runs/current/screencast")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send_raw(&e.app, no_token).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(e.cdp.count("Page.startScreencast"), 0);
+
+    let r = req("GET", "/api/runs/current/screencast")
+        .body(Body::empty())
+        .unwrap();
+    let resp = e.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    until(|| e.cdp.count("Page.startScreencast") == 1).await;
+    let data = jpeg(8, 8, 50);
+    e.cdp.frame(1, &data);
+    let mut text = String::new();
+    while !text.contains("\n\n") {
+        let f = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(d) = f.data_ref() {
+            text.push_str(&String::from_utf8_lossy(d));
+        }
+    }
+    assert!(text.starts_with("event: frame\n"), "{text}");
+    let line = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+    let v: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(v["jpeg"], data);
+    drop(body);
+    until(|| e.cdp.count("Page.stopScreencast") == 1).await;
+}
+
+#[tokio::test]
+async fn screenshot_is_the_latest_frame_of_the_current_run() {
+    let e = env("ui-shot").await;
+    let id = start_run(&e).await;
+    let (s, _) = call(&e.app, "GET", &format!("/api/runs/{id}/screenshot"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let _log = stream(&e.app, "/api/runs/current/screencast").await;
+    until(|| e.cdp.count("Page.startScreencast") == 1).await;
+    let data = jpeg(8, 8, 90);
+    e.cdp.frame(1, &data);
+    until(|| e.ui.live.latest().is_some()).await;
+    let r = req("GET", &format!("/api/runs/{id}/screenshot"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, bytes) = send_raw(&e.app, r).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(
+        bytes,
+        crate::record::frame_jpeg(&e.ui.live.latest().unwrap().0).unwrap()
+    );
+    let run = get_ok(&e.app, "/api/runs/current").await;
+    assert_eq!(run["run"]["has_screenshot"], true);
+}
+
+#[tokio::test]
+async fn recordings_are_served_by_run_id() {
+    let e = env("ui-rec").await;
+    let (s, _) = call(&e.app, "GET", "/api/runs/r1/recording", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    std::fs::create_dir_all(e.ui.live.dir()).unwrap();
+    std::fs::write(e.ui.live.dir().join("r1.gif"), b"GIF89a-test").unwrap();
+    let r = req("GET", "/api/runs/r1/recording")
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, bytes) = send_raw(&e.app, r).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "image/gif");
+    assert_eq!(bytes, b"GIF89a-test");
+    let (s, _) = call(&e.app, "GET", "/api/runs/..%2Fx/recording", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }

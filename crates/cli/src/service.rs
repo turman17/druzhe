@@ -24,6 +24,7 @@ use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::{ConfirmChain, PairingSlot};
 use crate::connect::{self, Tab};
+use crate::record::{self, Live};
 
 /// Where a command streams progress events (`bagent run` steps) to the client.
 pub type Events = mpsc::UnboundedSender<Value>;
@@ -54,6 +55,48 @@ struct Conn {
     chrome_version: Option<String>,
 }
 
+/// Loopback ports of our own services, which the agent, the screencast and recordings never
+/// reach: the dashboard (this process's, or the one `bagent ui` announced) and the relay.
+#[derive(Default)]
+struct Fence {
+    ui_port: Mutex<Option<u16>>,
+    relay_port: Mutex<Option<u16>>,
+    /// Where `bagent ui` announces its port to other processes.
+    announced: PathBuf,
+}
+
+impl Fence {
+    fn ports(&self) -> Vec<u16> {
+        let announced = std::fs::read_to_string(&self.announced)
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok());
+        let mine = *lock(&self.ui_port);
+        let relay = *lock(&self.relay_port);
+        mine.into_iter().chain(announced).chain(relay).collect()
+    }
+}
+
+/// The screencast runs on the attached tab: its transport and flat session (`None`: the
+/// transport is rooted at the tab). Never connects. A tab showing the dashboard or relay
+/// (navigated there after attach) is no target, so it is never cast or recorded.
+struct ConnSource {
+    conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
+    fence: Arc<Fence>,
+}
+
+#[async_trait::async_trait]
+impl record::Source for ConnSource {
+    async fn target(&self) -> Option<record::PageTarget> {
+        let (target, browser) = {
+            let conn = self.conn.lock().await;
+            let c = conn.as_ref()?;
+            ((c.cdp.clone()?, c.session.clone()), c.browser.clone())
+        };
+        let url = browser.url().await.ok()?;
+        (!bagent_guard::is_local_service(&url, &self.fence.ports())).then_some(target)
+    }
+}
+
 /// Everything the service needs that tests swap out.
 pub struct Parts {
     pub paths: Paths,
@@ -82,23 +125,40 @@ pub struct Service {
     confirm: Arc<dyn Confirm>,
     relay: Option<Arc<ExtRelay>>,
     pairing: Arc<PairingSlot>,
-    conn: tokio::sync::Mutex<Option<Conn>>,
+    /// Shared with the screencast source, which reads the attached tab from it.
+    conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
     last: Arc<Mutex<Option<Snapshot>>>,
     /// Approvals of profile keys on sites they are not bound to.
     grants: Arc<VaultGrants>,
-    /// The dashboard's port, when this process serves one; off limits to the agent.
-    ui_port: Mutex<Option<u16>>,
+    /// Our own services' ports: off limits to the agent and the screencast.
+    fence: Arc<Fence>,
     confirm_queue: Mutex<Option<mpsc::Receiver<PendingConfirm>>>,
     listening: Arc<AtomicBool>,
     active: Mutex<Instant>,
     shutdown: Notify,
+    /// The one screencast of this process, shared by the dashboard and recordings.
+    live: Arc<Live>,
     /// Cancel flags of the replays in flight, by run id.
     runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     next_run: AtomicU64,
+    /// Overlay on the attached tab outside `bagent run`: set while an MCP host drives.
+    host_overlay: AtomicBool,
 }
 
 impl Service {
     pub fn from_parts(p: Parts) -> Self {
+        let conn = Arc::new(tokio::sync::Mutex::new(None));
+        let fence = Arc::new(Fence {
+            announced: p.paths.ui_port_file(),
+            ..Fence::default()
+        });
+        let live = Live::new(
+            Arc::new(ConnSource {
+                conn: conn.clone(),
+                fence: fence.clone(),
+            }),
+            record::recordings_dir(&p.paths),
+        );
         Self {
             paths: p.paths,
             config: p.config,
@@ -108,16 +168,18 @@ impl Service {
             confirm: p.confirm,
             relay: None,
             pairing: Arc::new(PairingSlot::new(PAIR_WAIT)),
-            conn: tokio::sync::Mutex::new(None),
+            conn: conn.clone(),
             last: Arc::default(),
             grants: Arc::new(VaultGrants::in_memory()),
-            ui_port: Mutex::new(None),
+            fence,
             confirm_queue: Mutex::new(None),
             listening: Arc::default(),
             active: Mutex::new(Instant::now()),
             shutdown: Notify::new(),
+            live,
             runs: Mutex::default(),
             next_run: AtomicU64::new(1),
+            host_overlay: AtomicBool::new(false),
         }
     }
 
@@ -163,7 +225,10 @@ impl Service {
             rc.port = svc.config.relay.port;
             rc.extension_id = svc.config.relay.extension_id.clone();
             match ExtRelay::bind(rc, svc.pairing.clone()).await {
-                Ok(r) => svc.relay = Some(Arc::new(r)),
+                Ok(r) => {
+                    *lock(&svc.fence.relay_port) = Some(r.local_addr().port());
+                    svc.relay = Some(Arc::new(r));
+                }
                 Err(e) => tracing::warn!("extension relay disabled: {e}"),
             }
         }
@@ -441,6 +506,11 @@ impl Service {
         };
         page.set_upload_dirs(self.config.guard.upload_dirs.clone())
             .await;
+        if self.host_overlay()
+            && let Err(e) = page.set_overlay(true).await
+        {
+            tracing::warn!("overlay: {e}");
+        }
         let chrome_version = match (&source, known_version) {
             (Source::Direct(_), None) => chrome_version(cdp.as_ref()).await,
             (_, v) => v,
@@ -505,6 +575,26 @@ impl Service {
             .ok_or_else(|| anyhow!("not connected"))
     }
 
+    /// The screencast of the attached tab (created on first use).
+    pub fn host_overlay(&self) -> bool {
+        self.host_overlay.load(Ordering::SeqCst)
+    }
+
+    /// Turns the activity overlay on or off for host-driven actions, on the attached tab now
+    /// and on every tab attached later.
+    pub async fn set_host_overlay(&self, on: bool) {
+        self.host_overlay.store(on, Ordering::SeqCst);
+        if let Some(p) = self.page().await
+            && let Err(e) = p.set_overlay(on).await
+        {
+            tracing::warn!("overlay: {e}");
+        }
+    }
+
+    pub fn live(&self) -> Arc<Live> {
+        self.live.clone()
+    }
+
     /// The attached tab as a Chrome page, when it is one (not a test fake).
     pub async fn page(&self) -> Option<Arc<CdpBrowser>> {
         self.conn.lock().await.as_ref().and_then(|c| c.page.clone())
@@ -516,18 +606,13 @@ impl Service {
 
     /// Tells the guard which port the dashboard serves on, so the agent never reaches it.
     pub fn set_ui_port(&self, port: u16) {
-        *lock(&self.ui_port) = Some(port);
+        *lock(&self.fence.ui_port) = Some(port);
     }
 
     /// Loopback ports of our own services: the dashboard (this process's, or the one
     /// `bagent ui` announced) and the extension relay.
     fn off_limits(&self) -> Vec<u16> {
-        let relay = self.relay.as_ref().map(|r| r.local_addr().port());
-        let announced = std::fs::read_to_string(self.paths.ui_port_file())
-            .ok()
-            .and_then(|s| s.trim().parse::<u16>().ok());
-        let mine = *lock(&self.ui_port);
-        mine.into_iter().chain(announced).chain(relay).collect()
+        self.fence.ports()
     }
 
     /// `tabs` without our own dashboard and relay pages.
@@ -826,6 +911,29 @@ mod tests {
             updated_at: 1,
         };
         serde_json::to_string(&f).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_screencast_never_targets_the_dashboard() {
+        // A tab navigated to the dashboard after attach is neither cast nor recorded.
+        use crate::record::Source as _;
+        let fake = Arc::new(FakeBrowser::new("https://shop.test/"));
+        let cdp: Arc<dyn CdpTransport> = crate::record::fake::cdp();
+        let conn = Arc::new(tokio::sync::Mutex::new(Some(Conn {
+            source: None,
+            cdp: Some(cdp),
+            session: Some("S".into()),
+            tab: None,
+            browser: fake.clone(),
+            page: None,
+            chrome_version: None,
+        })));
+        let fence = Arc::new(Fence::default());
+        *lock(&fence.ui_port) = Some(48125);
+        let src = ConnSource { conn, fence };
+        assert!(src.target().await.is_some());
+        *fake.url.lock().unwrap() = "http://localhost:48125/#token=t".into();
+        assert!(src.target().await.is_none());
     }
 
     #[tokio::test]

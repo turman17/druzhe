@@ -10,6 +10,7 @@ pub mod connect;
 pub mod daemon;
 pub mod fetchira;
 pub mod mcp;
+pub mod record;
 pub mod run;
 pub mod service;
 pub mod ui;

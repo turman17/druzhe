@@ -1,4 +1,5 @@
-/* Live run: the current task, its steps (tier/model/tokens/$), latest snapshot text, screenshot, stop. */
+/* Live run: the current task, its steps (tier/model/tokens/$), latest snapshot text, the live
+   screencast (screenshot or recording once it ends), stop. */
 (function () {
   const { Button, Badge, StatusBadge, Tier, Card, Empty, ErrorLine, PageHead, Stat, Totals, useAsync } = window.BA.ui;
   const { fmtUsd, fmtTokens, fmtMs, fmtAgo, actionLabel, tone } = window.BA.view;
@@ -34,10 +35,52 @@
       return () => { alive = false; if (made && made.startsWith('blob:')) URL.revokeObjectURL(made); };
     }, [api, run.id, run.has_screenshot, lastStep]);
     return (
-      <Card title="Screenshot" meta={run.has_screenshot ? `after step ${lastStep}` : null} pad={false}>
+      <Card title="Last frame" meta={run.has_screenshot ? `after step ${lastStep}` : null} pad={false}>
         {err ? <ErrorLine error={err} /> : url
           ? <img src={url} alt="Latest page screenshot" style={{ display: 'block', width: '100%', borderRadius: '0 0 var(--r-md) var(--r-md)' }} />
-          : <Empty>no screenshot — taken only when the vision tier runs</Empty>}
+          : <Empty>no screenshot — kept only while the live view was open</Empty>}
+      </Card>
+    );
+  }
+
+  // The tab as the agent sees it, overlay cursor included. The stream is open only while this is
+  // mounted for an active run: the server screencasts only while someone watches.
+  function LiveView({ api, run }) {
+    const img = React.useRef(null);
+    const [size, setSize] = React.useState(null);
+    const [err, setErr] = React.useState(null);
+    React.useEffect(() => {
+      let shown = null;
+      const s = api.screencast((f) => {
+        if (img.current) img.current.src = 'data:image/jpeg;base64,' + f.jpeg;
+        const next = `${f.width}×${f.height}`;
+        if (next !== shown) { shown = next; setSize(next); }
+      }, setErr);
+      return () => s.close();
+    }, [api, run.id]);
+    return (
+      <Card title="Live view" meta={size ? <span className="mono">{size}</span> : null} pad={false} style={{ gridColumn: '1 / -1' }}>
+        {err && !size && <ErrorLine error={err} />}
+        <img ref={img} alt="Live view of the attached tab"
+          style={{ display: size ? 'block' : 'none', width: '100%', borderRadius: '0 0 var(--r-md) var(--r-md)' }} />
+        {!size && !err && <Empty>waiting for the first frame — needs an attached Chrome tab</Empty>}
+      </Card>
+    );
+  }
+
+  // A finished run: its recording when one was made, else the last frame seen during it.
+  function AfterRun({ api, run }) {
+    const [gif, setGif] = React.useState(null);
+    React.useEffect(() => {
+      let alive = true;
+      let made = null;
+      api.recordingUrl(run.id).then((u) => { made = u; if (alive) setGif(u); }, () => {});
+      return () => { alive = false; if (made && made.startsWith('blob:')) URL.revokeObjectURL(made); };
+    }, [api, run.id]);
+    if (!gif) return <Screenshot api={api} run={run} />;
+    return (
+      <Card title="Recording" pad={false}>
+        <img src={gif} alt="Recording of the run" style={{ display: 'block', width: '100%', borderRadius: '0 0 var(--r-md) var(--r-md)' }} />
       </Card>
     );
   }
@@ -114,6 +157,7 @@
         </Card>
 
         <div className="ba-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))', alignItems: 'start' }}>
+          {active && <LiveView api={api} run={run} />}
           <Card title="Steps" meta={<Totals totals={run.totals} />} pad={false} style={{ gridColumn: '1 / -1' }}>
             <div className="ba-table-wrap"><table className="ba-table">
               <thead><tr><th className="num">#</th><th>Tier</th><th>Step</th><th>Model</th><th className="num">Tokens in/out</th><th className="num">$</th><th className="num">Time</th><th>Status</th></tr></thead>
@@ -129,7 +173,7 @@
               </React.Fragment>
             ) : <Empty>no snapshot yet</Empty>}
           </Card>
-          <Screenshot api={api} run={run} />
+          {!active && <AfterRun api={api} run={run} />}
         </div>
       </div>
     );
