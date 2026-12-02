@@ -1371,10 +1371,22 @@ impl Service {
         let snap = page.snapshot(&SnapshotOpts::default()).await;
         let captcha = matches!(&snap, Ok(s) if detect_captcha(s).is_some());
         let tab_id = front_current(&self.conn, &self.relay).await;
-        Ok(self
+        // The cursor breathes in the tab while the user is on it.
+        let overlay = self.page().await;
+        if let Some(p) = &overlay {
+            p.overlay_waiting(Some(
+                "Waiting for you: solve the check, then Druzhe continues",
+            ))
+            .await;
+        }
+        let solved = self
             .attention
             .wait(page.as_ref(), tab_id, captcha, reason, task_id, timeout)
-            .await)
+            .await;
+        if let Some(p) = &overlay {
+            p.overlay_waiting(None).await;
+        }
+        Ok(solved)
     }
 
     /// `handover` for a standalone run's guard, which already holds the tab.
