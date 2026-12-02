@@ -182,13 +182,16 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1.0
 }
 
-fn assert_box(state: &Value, (x, y, w, h): (f64, f64, f64, f64)) {
-    let b = &state["box"];
-    let got = |k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+/// The cursor points at the target's center, and no box marks the element.
+fn assert_points_at(state: &Value, (x, y, w, h): (f64, f64, f64, f64)) {
+    let c = &state["cursor"];
+    let got = |k: &str| c[k].as_f64().unwrap_or(f64::NAN);
     assert!(
-        close(got("x"), x) && close(got("y"), y) && close(got("w"), w) && close(got("h"), h),
-        "box {b} vs target ({x}, {y}, {w}, {h})"
+        close(got("x"), (x + w / 2.0).round()) && close(got("y"), (y + h / 2.0).round()),
+        "cursor {c} vs target center of ({x}, {y}, {w}, {h})"
     );
+    assert!(state.get("box").is_none(), "{state}");
+    assert_eq!(state["working"], true, "{state}");
 }
 
 fn css(s: &str) -> Target {
@@ -223,7 +226,7 @@ async fn overlay_on_ats_form() {
     .await;
     let st = e.overlay().await;
     assert_eq!(st["caption"], "Typing in First Name *");
-    assert_box(&st, e.rect("#first_name").await);
+    assert_points_at(&st, e.rect("#first_name").await);
     e.act(Action::Fill {
         target: css("#email"),
         value: "ada@example.com".into(),
@@ -232,7 +235,7 @@ async fn overlay_on_ats_form() {
     let st = e.overlay().await;
     assert_eq!(st["caption"], "Typing");
     assert!(!st.to_string().contains("ada@"));
-    assert_box(&st, e.rect("#email").await);
+    assert_points_at(&st, e.rect("#email").await);
 
     // click: the drawn cursor is at the target center at mousedown, and the click lands.
     e.act(Action::Click {
@@ -241,7 +244,7 @@ async fn overlay_on_ats_form() {
     .await;
     let st = e.overlay().await;
     let (x, y, w, h) = e.rect("input[name=visa_sponsorship][value=no]").await;
-    assert_box(&st, (x, y, w, h));
+    assert_points_at(&st, (x, y, w, h));
     let down = &st["down"];
     assert!(
         close(down["x"].as_f64().unwrap(), (x + w / 2.0).round())
@@ -274,7 +277,13 @@ async fn overlay_on_ats_form() {
         "{:?}",
         t.elapsed()
     );
-    assert_box(&e.overlay().await, e.rect("#phone").await);
+    assert_points_at(&e.overlay().await, e.rect("#phone").await);
+
+    // idle: the glow and the caption fade out on their own.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let st = e.overlay().await;
+    assert_eq!(st["working"], false, "{st}");
+    assert_eq!(st["caption"], "", "{st}");
 
     // survives navigation, and the new document's snapshot is unaffected.
     e.go("ats/confirmation.html").await;
