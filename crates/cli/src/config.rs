@@ -73,6 +73,26 @@ impl Paths {
         self.data_dir.join("relay-token.json")
     }
 
+    /// The vault: profile values the agent fills by `{{profile.key}}`.
+    pub fn profile(&self) -> PathBuf {
+        self.config_dir.join("profile.toml")
+    }
+
+    /// Approvals of profile keys on sites they are not bound to.
+    pub fn vault_grants(&self) -> PathBuf {
+        self.data_dir.join("vault-grants.json")
+    }
+
+    /// The dashboard's saved flow variable defaults.
+    pub fn flow_vars(&self) -> PathBuf {
+        self.data_dir.join("flow-vars.json")
+    }
+
+    /// The ref generation of this CLI's last snapshot.
+    pub fn snapshot_generation(&self) -> PathBuf {
+        self.runtime_dir.join("cli-snapshot.generation")
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.runtime_dir.join("bagent.sock")
     }

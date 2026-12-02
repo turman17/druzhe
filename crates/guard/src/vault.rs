@@ -17,6 +17,8 @@ use crate::OriginAllowlist;
 /// key with no `origins`, needs the user's approval once per site ([`VaultGrants`]).
 pub struct Vault {
     table: toml::Table,
+    /// `(value, key)` for every non-blank value, longest first: what `mask` scans for.
+    masks: Vec<(String, String)>,
 }
 
 impl fmt::Debug for Vault {
@@ -44,36 +46,41 @@ impl<T> fmt::Debug for Resolved<T> {
 }
 
 impl Vault {
-    /// `$XDG_CONFIG_HOME/browser-agent/profile.toml`, else `~/.config/browser-agent/profile.toml`.
-    pub fn default_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("browser-agent").join("profile.toml"))
-    }
-
     pub fn load(path: &Path) -> Result<Self> {
         let s = std::fs::read_to_string(path)?;
         // The toml error can quote the offending line, which may hold a secret.
         let table = s
             .parse::<toml::Table>()
             .map_err(|_| Error::Parse(format!("invalid TOML in {}", path.display())))?;
-        Ok(Self { table })
+        Ok(Self::new(table))
     }
 
     /// No profile: every placeholder is a missing key.
     pub fn empty() -> Self {
-        Self {
-            table: toml::Table::new(),
-        }
+        Self::new(toml::Table::new())
     }
 
     pub fn from_toml(s: &str) -> Result<Self> {
         let table = s
             .parse::<toml::Table>()
             .map_err(|_| Error::Parse("invalid profile TOML".into()))?;
-        Ok(Self { table })
+        Ok(Self::new(table))
+    }
+
+    fn new(table: toml::Table) -> Self {
+        let mut v = Self {
+            table,
+            masks: Vec::new(),
+        };
+        let mut masks: Vec<(String, String)> = v
+            .keys()
+            .into_iter()
+            .filter_map(|k| v.lookup(&k).ok().map(|val| (val, k)))
+            .filter(|(val, _)| !val.trim().is_empty())
+            .collect();
+        masks.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        v.masks = masks;
+        v
     }
 
     /// The value at `key` (a scalar, or a `{ value, origins }` table) and its origins.
@@ -137,20 +144,13 @@ impl Vault {
     /// [`MASK_ANYWHERE`] chars is masked only where it is not part of a longer word or
     /// number (a 3-digit CVV must not eat ref `e123`).
     pub fn mask(&self, s: &str) -> String {
-        let mut values: Vec<(String, String)> = self
-            .keys()
-            .into_iter()
-            .filter_map(|k| self.lookup(&k).ok().map(|v| (v, k)))
-            .filter(|(v, _)| !v.trim().is_empty())
-            .collect();
-        if values.is_empty() {
+        if self.masks.is_empty() {
             return s.to_string();
         }
-        values.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
         'scan: while !rest.is_empty() {
-            for (v, k) in &values {
+            for (v, k) in &self.masks {
                 if rest.starts_with(v.as_str())
                     && (v.chars().count() >= MASK_ANYWHERE || {
                         let before = out.chars().next_back();
@@ -242,7 +242,7 @@ fn parts(s: &str) -> Vec<Part<'_>> {
 }
 
 /// The profile keys `s` names, in order, deduplicated.
-pub fn placeholders(s: &str) -> Vec<String> {
+pub(crate) fn placeholders(s: &str) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for p in parts(s) {
         if let Part::Key(k) = p
@@ -255,7 +255,7 @@ pub fn placeholders(s: &str) -> Vec<String> {
 }
 
 /// The profile keys an action's values name.
-pub fn action_placeholders(action: &Action) -> Vec<String> {
+pub(crate) fn action_placeholders(action: &Action) -> Vec<String> {
     let strings: Vec<&String> = match action {
         Action::Navigate { url } => vec![url],
         Action::Fill { value, .. } => vec![value],
@@ -337,7 +337,7 @@ impl VaultGrants {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<(String, String)>> {
-        self.set.lock().unwrap_or_else(|p| p.into_inner())
+        crate::lock(&self.set)
     }
 }
 

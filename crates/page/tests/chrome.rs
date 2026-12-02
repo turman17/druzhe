@@ -1,5 +1,6 @@
 //! Needs a real Chrome: `CHROME_PATH=... cargo test -p bagent-page -- --ignored`.
-//! `record_fixtures` rewrites `tests/fixtures/*.capture.json`; review the golden diff after.
+//! `record_fixtures` rewrites `tests/fixtures/*.capture.json` only with `UPDATE_FIXTURES=1`;
+//! review the golden diff after.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +59,10 @@ async fn goto(t: &Arc<dyn CdpTransport>, session: &str, name: &str) {
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn record_fixtures() {
+    if std::env::var("UPDATE_FIXTURES").as_deref() != Ok("1") {
+        eprintln!("skipped: set UPDATE_FIXTURES=1 to rewrite tests/fixtures/*.capture.json");
+        return;
+    }
     let (_chrome, t, session) = open().await;
     for name in FIXTURES {
         goto(&t, &session, name).await;

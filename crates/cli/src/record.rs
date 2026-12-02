@@ -5,8 +5,8 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::Paths;
+use crate::{lock, now_ms};
 
 /// How often `Live` checks whether the attached tab changed (or a failed start can be retried).
 const FOLLOW: Duration = Duration::from_secs(1);
@@ -29,16 +30,6 @@ pub const RECORD_MAX: Duration = Duration::from_secs(90);
 pub const RECORD_MAX_WIDTH: u32 = 960;
 /// How long the last GIF frame shows, in centiseconds.
 const LAST_FRAME_CS: u16 = 100;
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
 
 pub type PageTarget = (Arc<dyn CdpTransport>, Option<String>);
 

@@ -13,7 +13,7 @@ use bagent_core::{
 use bagent_flow::{
     FlowStore, HealHook, HealRequest, Healed, Outcome, ReplayError, Replayer, StoreError,
 };
-use bagent_guard::{Guard, Guarded, irreversible_reason};
+use bagent_guard::{Guard, Guarded, action_reason, irreversible_reason};
 use bagent_llm::{ChatRequest, ChatResponse, Message, Part, Role, ToolSpec};
 
 use crate::prompt::{self, Choice};
@@ -628,7 +628,7 @@ impl Brain {
             )
             .await
         {
-            Ok(resp) => prompt::parse_verdict(&resp).0,
+            Ok(resp) => prompt::parse_verdict(&resp),
             Err(_) => false,
         }
     }
@@ -700,19 +700,14 @@ impl HealHook for AgentHeal {
                         .map(|p| retarget(p, &own_locators(&req.step), to)),
                     None => req.step.postcondition.clone(),
                 };
-                let mut step = Step {
+                let named = action_reason(&action, &locators, None, Some(&req.snapshot)).is_some();
+                healed = Some(Step {
                     action: new_action,
                     locators,
                     postcondition,
-                    ..req.step.clone()
-                };
-                let probe = Step {
-                    action: action.clone(),
-                    ..step.clone()
-                };
-                step.irreversible |=
-                    irreversible_reason(&probe, None, Some(&req.snapshot)).is_some();
-                healed = Some(step);
+                    irreversible: req.step.irreversible || named,
+                    note: req.step.note.clone(),
+                });
                 break 'tiers;
             }
         }
@@ -774,7 +769,8 @@ fn stop_for(g: &Guarded, e: Error) -> Result<RunStatus, AgentError> {
     }
 }
 
-fn interactive() -> SnapshotOpts {
+/// Snapshot options for interactive elements only.
+pub fn interactive() -> SnapshotOpts {
     SnapshotOpts {
         interactive: true,
         ..SnapshotOpts::default()

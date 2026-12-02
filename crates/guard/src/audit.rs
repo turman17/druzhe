@@ -93,7 +93,7 @@ impl AuditLog {
     pub fn record(&self, entry: &AuditEntry) -> Result<()> {
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
-        let mut f = self.file.lock().unwrap_or_else(|p| p.into_inner());
+        let mut f = crate::lock(&self.file);
         f.write_all(&line)?;
         f.sync_data()?;
         Ok(())

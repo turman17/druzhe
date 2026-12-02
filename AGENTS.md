@@ -11,13 +11,26 @@ and per-step model routing. Successful runs are saved as flows and replayed with
 constraints: cheaper and faster than Claude in Chrome, and never act irreversibly without confirmation.
 
 ## Map
-- Not built yet. Plan in `docs/plans/`, research in `docs/research.md`.
+- `crates/core`: shared types (refs, actions, flows, snapshots), `Browser` and `Confirm` traits, relay protocol.
+- `crates/cdp`: CDP client behind `CdpTransport` (direct WebSocket), Chrome discovery and launch.
+- `crates/page`: accessibility snapshots with durable refs, actions, text read, diffs, activity overlay.
+- `crates/relay`: daemon side of the extension relay (local WS, pairing, CDP over `chrome.debugger`).
+- `crates/llm`: standalone providers (Anthropic, OpenAI-compatible, Gemini), streaming, usage, pricing.
+- `crates/guard`: the one `Guarded` browser: allowlist, irreversible classifier, confirmations, vault, audit.
+- `crates/flow`: SQLite flow store, zero-LLM replay, heals.
+- `crates/agent`: standalone agent: planner, executor, verifier, tier routing, recording.
+- `crates/cli`: the `bagent` binary: daemon, socket API, CLI, `mcp.rs` (MCP host), `ui.rs` (dashboard).
+- `extension/`: MV3 extension in TypeScript, the Chrome side of the relay.
+- `webui/`: dashboard frontend; `tools/build_webui.js` builds `webui/dist`, which the CLI embeds.
+- `fixtures/`: offline test sites and an upload file, served by `scripts/e2e.sh`.
+- Plan `docs/plans/`, spec `docs/specs/v1.md`, research `docs/research.md`.
 
 ## Commands
-- Install: `cargo build` (Rust stable; extension sideloaded from `extension/`)
-- Dev daemon: TBD by the plan (in a worktree, use the PORT in `.worktree`)
-- Fast checks (lint + types + unit): `scripts/verify.sh`
-- Full / E2E tests: TBD by the plan (needs a real Chrome)
+- Install: `cargo install --path crates/cli --locked` (binary `bagent`). Extension: `npm --prefix extension ci && npm --prefix extension run build`, then load `extension/dist` unpacked.
+- Daemon: `bagent daemon` (foreground). Dashboard: `bagent ui --port 3100` (the PORT in `.worktree`); it runs its own daemon, so `bagent stop` a running one first.
+- Fast checks (fmt, clippy `-D warnings`, unit, webui and extension tests): `scripts/verify.sh`
+- E2E (needs Chrome: `CHROME_PATH`, else Chrome for Testing into `.cache/`): `scripts/e2e.sh`. `HOST_E2E=1` also runs a headless `claude -p` host with `bagent` on PATH; it spends subscription tokens and writes `docs/bench/<date>-host.md`.
+- Fixture goldens, rewritten only on purpose (review the diff): `UPDATE_FIXTURES=1 cargo test -p bagent-page --test chrome -- --ignored record_fixtures`
 
 ## Rules
 - Run `scripts/verify.sh` before saying done.

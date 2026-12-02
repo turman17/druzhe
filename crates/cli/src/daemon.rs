@@ -41,7 +41,7 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
     result
 }
 
-fn init_logging(path: &Path) -> Result<()> {
+pub(crate) fn init_logging(path: &Path) -> Result<()> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

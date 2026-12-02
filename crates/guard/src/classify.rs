@@ -115,7 +115,7 @@ fn phrase_at(t: &[String], start: usize, phrase: &[&str]) -> bool {
 }
 
 /// True when a button, link or form label reads like an irreversible commit.
-pub fn is_irreversible_text(s: &str) -> bool {
+pub(crate) fn is_irreversible_text(s: &str) -> bool {
     let t = tokens(s);
     t.iter().any(|w| WORDS.contains(&w.as_str()))
         || PHRASES
@@ -170,6 +170,24 @@ pub fn irreversible_reason(
     }
 }
 
+/// [`irreversible_reason`] for `action` about to run on `locators`, before it is a stored
+/// step.
+pub fn action_reason(
+    action: &Action,
+    locators: &[Locator],
+    prev: Option<&Step>,
+    snap: Option<&Snapshot>,
+) -> Option<String> {
+    let probe = Step {
+        action: action.clone(),
+        locators: locators.to_vec(),
+        postcondition: None,
+        irreversible: false,
+        note: None,
+    };
+    irreversible_reason(&probe, prev, snap)
+}
+
 fn has_newline(s: &str) -> bool {
     s.contains(['\n', '\r'])
 }
@@ -196,7 +214,7 @@ const ACTIVATE_ROLES: &[&str] = &[
 ///   may submit or send, nothing focused (body) does nothing.
 /// - Type: into a button or link it activates it (a click); a newline is Enter on the target.
 /// - Fill, Select, Navigate, Scroll, Wait never commit on their own.
-pub fn live_reason(
+pub(crate) fn live_reason(
     action: &Action,
     el: Option<&Element>,
     focus: Option<&Element>,
@@ -281,7 +299,7 @@ fn key_reason(key: &str, focus: Option<&Element>) -> Option<String> {
 }
 
 /// e.g. `button "Place order"`, or the tag when the role is empty.
-pub fn element_label(e: &Element) -> String {
+pub(crate) fn element_label(e: &Element) -> String {
     let kind = if e.role.is_empty() { &e.tag } else { &e.role };
     if e.name.trim().is_empty() {
         kind.clone()

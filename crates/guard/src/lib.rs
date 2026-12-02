@@ -15,10 +15,13 @@ mod vault;
 pub use allowlist::OriginAllowlist;
 pub use audit::{AuditDecision, AuditEntry, AuditLog};
 pub use captcha::{CaptchaKind, detect_captcha};
-pub use classify::{element_label, irreversible_reason, is_irreversible_text, live_reason};
-pub use confirm::{
-    ChannelConfirm, NativeDialogConfirm, PendingConfirm, TtyConfirm, clean, message,
-};
-pub use guarded::{Guard, Guarded, is_local_service, origin, summary};
+pub use classify::{action_reason, irreversible_reason};
+pub use confirm::{ChannelConfirm, NativeDialogConfirm, PendingConfirm, TtyConfirm, clean};
+pub use guarded::{Guard, Guarded, is_local_service};
 pub use untrusted::wrap_untrusted;
-pub use vault::{Resolved, Vault, VaultGrants, action_placeholders, placeholders};
+pub use vault::{Resolved, Vault, VaultGrants};
+
+/// Locks `m`, carrying on with the data if a holder panicked.
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
