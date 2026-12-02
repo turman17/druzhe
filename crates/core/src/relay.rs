@@ -101,6 +101,21 @@ pub enum RelayMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remember: Option<Remember>,
     },
+    /// Daemon -> extension: the user has to act in a tab (a CAPTCHA or another human check);
+    /// the popup and a notification say so. Druzhe waits and continues by itself.
+    Attention {
+        id: u64,
+        /// What needs the user, e.g. `captcha`.
+        kind: String,
+        tab_id: Option<i64>,
+        /// The site, e.g. `www.example.com` (no path).
+        site: String,
+        message: String,
+    },
+    /// Daemon -> extension: attention `id` is over (solved, timed out or withdrawn).
+    AttentionClear {
+        id: u64,
+    },
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
     Pong,
@@ -292,6 +307,21 @@ mod tests {
                 remember: Some(Remember::Allow),
             },
             json!({"type": "confirm_answer", "id": 4, "approve": true, "remember": "allow"}),
+        );
+        rt(
+            RelayMsg::Attention {
+                id: 9,
+                kind: "captcha".into(),
+                tab_id: Some(7),
+                site: "x.test".into(),
+                message: "Solve the check on x.test".into(),
+            },
+            json!({"type": "attention", "id": 9, "kind": "captcha", "tab_id": 7,
+                   "site": "x.test", "message": "Solve the check on x.test"}),
+        );
+        rt(
+            RelayMsg::AttentionClear { id: 9 },
+            json!({"type": "attention_clear", "id": 9}),
         );
         rt(RelayMsg::Ping, json!({"type": "ping"}));
         rt(RelayMsg::Pong, json!({"type": "pong"}));

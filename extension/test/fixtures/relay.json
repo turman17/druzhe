@@ -12,6 +12,8 @@
   {"type": "confirm_cancel", "id": 3},
   {"type": "confirm_answer", "id": 3, "approve": true},
   {"type": "confirm_answer", "id": 4, "approve": true, "remember": "allow"},
+  {"type": "attention", "id": 9, "kind": "captcha", "tab_id": 7, "site": "x.test", "message": "Solve the check on x.test"},
+  {"type": "attention_clear", "id": 9},
   {"type": "ping"},
   {"type": "pong"},
   {"type": "detach"},

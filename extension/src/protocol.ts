@@ -38,6 +38,8 @@ export type RelayMsg =
     }
   | { type: "confirm_cancel"; id: number }
   | { type: "confirm_answer"; id: number; approve: boolean; remember?: "allow" | "ask" }
+  | { type: "attention"; id: number; kind: string; tab_id: number | null; site: string; message: string }
+  | { type: "attention_clear"; id: number }
   | { type: "ping" }
   | { type: "pong" }
   | { type: "detach"; tab_id?: number }
@@ -157,6 +159,17 @@ export function parseObj(value: unknown): RelayMsg {
         ...(remember !== undefined && { remember }),
       };
     }
+    case "attention":
+      return {
+        type: "attention",
+        id: int(o, "id"),
+        kind: str(o, "kind"),
+        tab_id: o.tab_id == null ? null : int(o, "tab_id"),
+        site: str(o, "site"),
+        message: str(o, "message"),
+      };
+    case "attention_clear":
+      return { type: "attention_clear", id: int(o, "id") };
     case "ping":
       return { type: "ping" };
     case "pong":
