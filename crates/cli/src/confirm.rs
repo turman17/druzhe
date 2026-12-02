@@ -220,7 +220,11 @@ fn ask_msg(id: u64, req: &ConfirmRequest, expires_at: u64) -> RelayMsg {
         id,
         summary: clean(&req.summary),
         origin: clean(&req.origin),
-        reason: clean(&req.reason),
+        // The popup has one line for why: what Druzhe learned about the button goes with it.
+        reason: match &req.learned {
+            Some(l) => clean(&format!("{} · {l}", req.reason)),
+            None => clean(&req.reason),
+        },
         keys: profile_keys(&req.action),
         expires_at,
     }
@@ -276,6 +280,20 @@ mod tests {
             run_id: None,
             task_id: "act".into(),
         }
+    }
+
+    #[test]
+    fn the_popup_question_says_what_was_learned() {
+        let RelayMsg::ConfirmAsk { reason, .. } = ask_msg(1, &req(), 0) else {
+            unreachable!()
+        };
+        assert_eq!(reason, "submit");
+        let mut r = req();
+        r.learned = Some("last time it sent POST /stories".into());
+        let RelayMsg::ConfirmAsk { reason, .. } = ask_msg(1, &r, 0) else {
+            unreachable!()
+        };
+        assert_eq!(reason, "submit · last time it sent POST /stories");
     }
 
     struct Failing;

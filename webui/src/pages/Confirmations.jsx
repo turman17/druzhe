@@ -33,6 +33,7 @@
             <div className="mono" style={{ fontSize: 15, color: 'var(--text-hi)', marginBottom: 8, overflowWrap: 'anywhere' }}>{c.summary}</div>
             <Row label="origin"><span className="mono">{c.origin}</span></Row>
             <Row label="reason">{c.reason}</Row>
+            {c.learned && <Row label="learned">{c.learned}</Row>}
             <Row label="action"><span className="mono" style={{ fontSize: 'var(--fs-label)', color: 'var(--text-mid)' }}>{actionLabel(c.action)}</span></Row>
             <Row label="unresolved">
               {c.unresolved.length

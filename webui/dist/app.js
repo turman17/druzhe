@@ -1673,7 +1673,9 @@ window.BA.ui = {
       className: "mono"
     }, c.origin)), /*#__PURE__*/React.createElement(Row, {
       label: "reason"
-    }, c.reason), /*#__PURE__*/React.createElement(Row, {
+    }, c.reason), c.learned && /*#__PURE__*/React.createElement(Row, {
+      label: "learned"
+    }, c.learned), /*#__PURE__*/React.createElement(Row, {
       label: "action"
     }, /*#__PURE__*/React.createElement("span", {
       className: "mono",

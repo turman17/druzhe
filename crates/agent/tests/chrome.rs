@@ -182,7 +182,8 @@ async fn records_on_the_ats_form_then_replays_without_llm_and_gates_submit() {
     };
     assert!(b.check(&first).await.unwrap());
 
-    // Submitting is irreversible: a denial stops before the click.
+    // Submitting with required fields still empty (location, resume, ...) is refused before
+    // anyone is asked, and nothing is clicked: the agent must ask the user for them instead.
     let llm = ByName::new(vec![
         ("plan", json!({"steps": ["Submit the application"]})),
         ("click", json!({"ref": "@Submit Application"})),
@@ -194,6 +195,10 @@ async fn records_on_the_ats_form_then_replays_without_llm_and_gates_submit() {
         )
         .await
         .unwrap();
-    assert_eq!(r.status, RunStatus::Denied { step: 0 });
+    assert!(
+        matches!(&r.status, RunStatus::Blocked { reason } if reason.contains("required fields")),
+        "{:?}",
+        r.status
+    );
     assert_eq!(b.url().await.unwrap(), form);
 }
