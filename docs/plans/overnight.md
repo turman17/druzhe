@@ -35,19 +35,24 @@ In A Clockwork Orange, Nadsat takes Slavic words and spells them in Latin letter
 Process: figma-use + figma-generate-design skills, design tokens first (variables, light + dark),
 then components, then screens. It follows frontend best practice: 8 pt grid, WCAG AA contrast,
 visible focus states, reduced-motion variants, and consistent states (empty, loading, error).
-- [ ] Brand page: name, logotype, mark (droog eye / cursor), palette, type scale, motion principles.
-- [ ] Foundations: color/spacing/radius/type variables (light + dark), elevation, icon set rules.
-- [ ] Components: buttons, inputs, tabs, table rows, step row (tier/model/tokens/$), confirmation
+- [x] Brand page: name, logotype, mark (droog eye / cursor), palette, type scale, motion principles.
+- [x] Foundations: color/spacing/radius/type variables (light + dark), elevation, icon set rules.
+- [x] Components: buttons, inputs, tabs, table rows, step row (tier/model/tokens/$), confirmation
       card, status pill, code/snapshot block, toast, modal, live-view frame with agent cursor.
-- [ ] Dashboard screens (desktop 1440 + narrow 390): Live run (screencast + steps + caption),
+- [x] Dashboard screens (desktop 1440 + narrow 390): Live run (screencast + steps + caption),
       Confirmations, Flows list + detail, Audit, Usage, Settings, Connection/pairing. Empty and
       error states.
-- [ ] Extension: popup (paired / unpaired with code-match / attached tab / error), toolbar icon set
+- [x] Extension: popup (paired / unpaired with code-match / attached tab / error), toolbar icon set
       (16/32/48/128, idle/active/needs-approval), in-page overlay spec (border glow, cursor,
       highlight, caption) with motion timings.
-- [ ] Hand-off notes in the file: tokens map to webui CSS variables, and component names map to
+- [x] Hand-off notes in the file: tokens map to webui CSS variables, and component names map to
       webui components.
 
 ## 5. Morning report
 - [ ] Short summary for the user: what merged, audit results, Figma link, decisions needing approval
       (name/rename, H2 targets, push/PR).
+
+## Resume state (written when the usage limit hit)
+- Design is done (docs/plans/v1.status/design.md). Next: tell the `design` agent to rename Druh -> Druzhe (друже) in the Figma file.
+- X5 merged into feat/v1. verify passed on a rerun; the first run failed, likely the known flaky daemon test.
+- X6 is committed on feat/v1-f but not merged (expect a service.rs conflict with X5). Left in X6: L16 (needs service.rs) and L19 (e2e CLI block + irreversible-error test). Then merge, verify, the /simplify + docs pass, and the morning report.

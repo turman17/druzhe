@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, Element, Flow, Postcondition, Snapshot, SnapshotOpts,
     Target,
 };
-use bagent_flow::{FlowStore, NoHeal, Outcome, ReplayReport, Replayer};
+use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
     AuditLog, ChannelConfirm, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, PendingConfirm,
     TtyConfirm, Vault, VaultGrants, detect_captcha, irreversible_reason, wrap_untrusted,
@@ -512,7 +513,16 @@ impl Service {
         }))
     }
 
+    /// Where to connect. A direct connection goes only to a Chrome on this machine.
     async fn source(&self, a: &AttachArgs) -> Result<Source> {
+        let source = self.source_unchecked(a).await?;
+        if let Source::Direct(ws) = &source {
+            check_loopback_ws(ws)?;
+        }
+        Ok(source)
+    }
+
+    async fn source_unchecked(&self, a: &AttachArgs) -> Result<Source> {
         if let Some(ws) = &a.ws_url {
             return Ok(Source::Direct(ws.clone()));
         }
@@ -888,8 +898,10 @@ impl Service {
         lock(&self.runs).remove(run_id);
     }
 
-    /// Replays with zero LLM calls. A failed step is returned to the caller to heal (host
-    /// mode); `bagent run` heals with a model.
+    /// Replays with zero LLM calls. A failed step is healed with a model when tiers are
+    /// configured (`bagent flow run`, the dashboard), else returned to the caller to heal.
+    /// The MCP host (request ids from [`HOST_ID_PREFIX`]) always heals itself: it is the
+    /// brain there, and the daemon never spends the user's API keys on its behalf.
     async fn flow_run(
         &self,
         request_id: &str,
@@ -900,12 +912,26 @@ impl Service {
         // Replayer classifies each step against the live snapshot, so imported or hand-edited
         // flows that lack the irreversible flag still confirm before a submit.
         let flow = self.flow(name).await?;
+        let heal: Arc<dyn HealHook> = match request_id.starts_with(HOST_ID_PREFIX) {
+            true => Arc::new(NoHeal),
+            false => match crate::run::heal_router(&self.config) {
+                Ok(router) => {
+                    let mut task = Task::new(&flow.name, &flow.name).flow(&flow.name);
+                    task.params = vars.clone().into_iter().collect();
+                    Arc::new(Agent::new(router, self.guard(allow)?, self.store()).heal_hook(&task))
+                }
+                Err(e) => {
+                    tracing::debug!("flow run heals in the caller: {e:#}");
+                    Arc::new(NoHeal)
+                }
+            },
+        };
         let (run_id, cancel) = self.start_run(request_id);
         let res = async {
             let _busy = self.exclusive(&format!("flow {:?}", flow.name)).await?;
             let g = self.guarded(format!("flow:{}", flow.name), allow).await?;
             let g = Arc::new(g.for_run(run_id.clone(), cancel));
-            let r = replay(g.clone(), self.store.clone(), flow.clone(), vars).await;
+            let r = replay(g.clone(), heal, self.store.clone(), flow.clone(), vars).await;
             Ok::<_, anyhow::Error>((g, r))
         }
         .await;
@@ -972,19 +998,38 @@ fn fallbacks_for(timeout: Duration, interactive: bool) -> Vec<Arc<dyn Confirm>> 
 /// futures under the replayer's async closures), so awaiting it inline breaks `tokio::spawn`.
 async fn replay(
     g: Arc<Guarded>,
+    heal: Arc<dyn HealHook>,
     store: FlowStore,
     flow: Flow,
     vars: HashMap<String, String>,
 ) -> Result<ReplayReport> {
     let rt = tokio::runtime::Handle::current();
     let report = tokio::task::spawn_blocking(move || {
-        rt.block_on(
-            Replayer::new(&*g, &*g, &NoHeal, &store, &irreversible_reason).run(&flow, &vars),
-        )
+        rt.block_on(Replayer::new(&*g, &*g, &*heal, &store, &irreversible_reason).run(&flow, &vars))
     })
     .await
     .context("replay task")??;
     Ok(report)
+}
+
+/// Request ids of the MCP server's commands (its host model is the brain).
+pub const HOST_ID_PREFIX: &str = "mcp-";
+
+/// A CDP WebSocket on this machine. Any other host would get every filled value: it can
+/// report a bound origin (`https://bank.test`) for its fake page and the guard would trust it.
+fn check_loopback_ws(ws: &str) -> Result<()> {
+    let u = reqwest::Url::parse(ws).with_context(|| format!("bad WebSocket URL {ws:?}"))?;
+    let host = u.host_str().unwrap_or_default();
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if u.scheme() != "ws" || !local {
+        bail!("refusing to attach to {ws:?}: only ws://127.0.0.1, ws://[::1] or ws://localhost");
+    }
+    Ok(())
 }
 
 fn task_id(id: &str, kind: &str) -> String {
@@ -1494,6 +1539,41 @@ mod tests {
         // L16: a detached daemon or a host's stdio server has no terminal of its own.
         assert_eq!(fallbacks_for(Duration::from_secs(1), false).len(), 1);
         assert_eq!(fallbacks_for(Duration::from_secs(1), true).len(), 2);
+    }
+
+    #[test]
+    fn only_a_local_chrome_is_attached() {
+        // H1: `attach wss://evil.test/...` sent filled vault values to a fake CDP server.
+        for ok in [
+            "ws://127.0.0.1:9222/devtools/browser/x",
+            "ws://[::1]:9222/devtools/browser/x",
+            "ws://localhost:9222/devtools/browser/x",
+            "ws://127.9.9.9:1/x",
+        ] {
+            assert!(check_loopback_ws(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "wss://evil.test/devtools/browser/x",
+            "ws://evil.test:9222/x",
+            "ws://127.0.0.1.evil.test/x",
+            "ws://10.0.0.5:9222/x",
+            "http://127.0.0.1:9222/x",
+            "not a url",
+        ] {
+            assert!(check_loopback_ws(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_refuses_a_remote_ws_url() {
+        let (s, _, _) = svc("remote-ws", Decision::Approve).await;
+        let r = call(
+            &s,
+            json!({"action": "attach", "ws_url": "wss://evil.test/devtools/browser/x"}),
+        )
+        .await;
+        assert!(!r.success);
+        assert!(r.error.unwrap().contains("refusing"));
     }
 
     #[tokio::test]

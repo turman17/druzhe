@@ -20,7 +20,8 @@ const FACTS: &str = r#"function() {
   const form = this.form || (this.closest ? this.closest('form') : null);
   const submits = (t === 'button' && (type === '' || type === 'submit') && !!form)
     || (t === 'input' && (type === 'submit' || type === 'image'));
-  const search = type === 'search' || !!(this.closest && this.closest('[role=search],search'));
+  const search = type === 'search' || !!(this.closest && this.closest('[role=search],search'))
+    || !!(form && form.querySelector('input[type=search],[role=search],[role=searchbox]'));
   const label = ['submit', 'button', 'reset', 'image'].includes(type);
   const raw = t === 'input' ? (label ? this.value || '' : '')
     : (t === 'textarea' || t === 'select') ? '' : (this.innerText || this.textContent || '');
@@ -116,17 +117,95 @@ async fn frame_origin(
     top: Option<&str>,
     node: &ResolvedNode,
 ) -> Option<String> {
-    if node.session.as_deref() == top {
-        return None;
-    }
     let tree = cdp
         .send(node.session.as_deref(), "Page.getFrameTree", json!({}))
         .await
         .ok()?;
-    let url = tree["frameTree"]["frame"]["url"].as_str()?;
+    if node.session.as_deref() != top {
+        return frame_url_origin(&tree["frameTree"]["frame"]);
+    }
+    in_process_frame_origin(cdp, top, node, &tree["frameTree"]).await
+}
+
+/// `scheme://host[:port]` of a frame from `Page.getFrameTree`: its security origin (an
+/// `about:blank` frame has its parent's), else its URL.
+fn frame_url_origin(frame: &Value) -> Option<String> {
+    if let Some(o) = frame["securityOrigin"]
+        .as_str()
+        .filter(|o| o.contains("://"))
+    {
+        return Some(o.trim_end_matches('/').to_string());
+    }
+    let url = frame["url"].as_str()?;
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.split(['/', '?', '#']).next()?;
     Some(format!("{scheme}://{host}"))
+}
+
+/// A node in `top`'s session can still be inside an in-process (same-site) iframe with
+/// another origin. Finds the deepest child frame whose owner's subtree holds the node, all
+/// through CDP (`DOM.getFrameOwner`, `DOM.describeNode`), never page script. `None`: the
+/// node is in the top document, and the guard uses the page origin.
+async fn in_process_frame_origin(
+    cdp: &dyn CdpTransport,
+    top: Option<&str>,
+    node: &ResolvedNode,
+    tree: &Value,
+) -> Option<String> {
+    fn frames<'a>(t: &'a Value, depth: usize, out: &mut Vec<(usize, &'a Value)>) {
+        for c in t["childFrames"].as_array().into_iter().flatten() {
+            out.push((depth, &c["frame"]));
+            frames(c, depth + 1, out);
+        }
+    }
+    let mut children = Vec::new();
+    frames(tree, 0, &mut children);
+    // Deepest first: a nested frame's owner is inside its parent's subtree too.
+    children.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (_, frame) in children {
+        let Some(id) = frame["id"].as_str() else {
+            continue;
+        };
+        let Ok(owner) = cdp
+            .send(top, "DOM.getFrameOwner", json!({"frameId": id}))
+            .await
+        else {
+            continue;
+        };
+        let Some(owner) = owner["backendNodeId"].as_i64() else {
+            continue;
+        };
+        let Ok(d) = cdp
+            .send(
+                top,
+                "DOM.describeNode",
+                json!({"backendNodeId": owner, "depth": -1, "pierce": true}),
+            )
+            .await
+        else {
+            continue;
+        };
+        if contains(&d["node"]["contentDocument"], node.backend_node_id) {
+            return frame_url_origin(frame);
+        }
+    }
+    None
+}
+
+/// True when the `DOM.Node` tree `n` has a node with `backend` id.
+fn contains(n: &Value, backend: i64) -> bool {
+    if n.is_null() {
+        return false;
+    }
+    n["backendNodeId"].as_i64() == Some(backend)
+        || ["children", "shadowRoots", "pseudoElements"]
+            .iter()
+            .filter_map(|k| n[k].as_array())
+            .flatten()
+            .any(|c| contains(c, backend))
+        || ["contentDocument", "templateContent"]
+            .iter()
+            .any(|k| contains(&n[k], backend))
 }
 
 #[cfg(test)]
@@ -176,6 +255,46 @@ mod tests {
         // A node in the top session leaves the origin to the guard (the page URL).
         let top = describe_node(&p, Some("S"), &node()).await.unwrap();
         assert_eq!(top.origin, None);
+    }
+
+    #[tokio::test]
+    async fn a_node_in_an_in_process_cross_origin_frame_gets_that_frames_origin() {
+        // L15: a same-site iframe (shop.test in www.shop.test) shares the top session, so
+        // its nodes got `origin: None` and vault bindings were judged by the top page.
+        let tree = json!({"frameTree": {
+            "frame": {"id": "F0", "url": "https://www.shop.test/cart",
+                      "securityOrigin": "https://www.shop.test"},
+            "childFrames": [{
+                "frame": {"id": "F1", "url": "https://pay.shop.test/card",
+                          "securityOrigin": "https://pay.shop.test"},
+                "childFrames": []
+            }, {
+                "frame": {"id": "F2", "url": "https://ads.test/x",
+                          "securityOrigin": "https://ads.test"}
+            }]
+        }});
+        let p = Fake::new(move |_, m, params| match m {
+            "Page.getFrameTree" => Ok(tree.clone()),
+            "Runtime.callFunctionOn" => Ok(json!({"result": {"value": {"tag": "input"}}})),
+            "DOM.getFrameOwner" => Ok(json!({"backendNodeId":
+                if params["frameId"] == "F1" { 100 } else { 200 }})),
+            "DOM.describeNode" if params["backendNodeId"] == 100 => Ok(json!({"node": {
+                "backendNodeId": 100, "nodeName": "IFRAME",
+                "contentDocument": {"backendNodeId": 101, "children": [
+                    {"backendNodeId": 102, "children": [{"backendNodeId": 5}]}
+                ]}
+            }})),
+            "DOM.describeNode" => Ok(json!({"node": {"backendNodeId": 200,
+                "contentDocument": {"backendNodeId": 201}}})),
+            _ => Ok(json!({})),
+        });
+        let e = describe_node(&p, Some("S"), &node()).await.unwrap();
+        assert_eq!(e.origin.as_deref(), Some("https://pay.shop.test"));
+        // A node of the top document itself keeps `None`.
+        let mut top = node();
+        top.backend_node_id = 7;
+        let e = describe_node(&p, Some("S"), &top).await.unwrap();
+        assert_eq!(e.origin, None);
     }
 
     #[tokio::test]

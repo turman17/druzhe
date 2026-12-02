@@ -233,6 +233,12 @@ fn router(config: &Config, args: &RunArgs, meter: &Arc<Mutex<Meter>>) -> Result<
     Ok(router)
 }
 
+/// The configured tiers for healing a replayed flow outside `bagent run` (`flow run`); an
+/// error when no provider or API key is set.
+pub(crate) fn heal_router(config: &Config) -> Result<Router> {
+    router(config, &RunArgs::default(), &Arc::default())
+}
+
 fn tier_name(t: Tier) -> &'static str {
     match t {
         Tier::Replay => "replay",

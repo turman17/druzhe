@@ -131,6 +131,46 @@ impl Vault {
             && OriginAllowlist::new(patterns).is_ok_and(|l| l.allows(&format!("{origin}/")))
     }
 
+    /// Replaces every profile value in `s` with its `{{profile.key}}`, so page text read
+    /// after a fill (a field's value in a snapshot, a URL with a GET form's query) never
+    /// hands the literal value to a model. Longest values first; a value shorter than
+    /// [`MASK_ANYWHERE`] chars is masked only where it is not part of a longer word or
+    /// number (a 3-digit CVV must not eat ref `e123`).
+    pub fn mask(&self, s: &str) -> String {
+        let mut values: Vec<(String, String)> = self
+            .keys()
+            .into_iter()
+            .filter_map(|k| self.lookup(&k).ok().map(|v| (v, k)))
+            .filter(|(v, _)| !v.trim().is_empty())
+            .collect();
+        if values.is_empty() {
+            return s.to_string();
+        }
+        values.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        'scan: while !rest.is_empty() {
+            for (v, k) in &values {
+                if rest.starts_with(v.as_str())
+                    && (v.chars().count() >= MASK_ANYWHERE || {
+                        let before = out.chars().next_back();
+                        let after = rest[v.len()..].chars().next();
+                        !before.is_some_and(char::is_alphanumeric)
+                            && !after.is_some_and(char::is_alphanumeric)
+                    })
+                {
+                    out.push_str(&format!("{{{{profile.{k}}}}}"));
+                    rest = &rest[v.len()..];
+                    continue 'scan;
+                }
+            }
+            let c = rest.chars().next().unwrap_or_default();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+        out
+    }
+
     /// Replaces every `{{profile.key}}` (inner whitespace allowed) in one pass; substituted
     /// values are not scanned again. Other `{{...}}` text is left alone. A missing key fails.
     pub fn resolve_str(&self, s: &str) -> Result<Resolved<String>> {
@@ -171,6 +211,9 @@ impl Vault {
         Ok(Resolved(a))
     }
 }
+
+/// Profile values at least this long are masked wherever they appear.
+const MASK_ANYWHERE: usize = 6;
 
 enum Part<'a> {
     Text(&'a str),
@@ -324,6 +367,31 @@ mod tests {
             .resolve_str("{{profile.email}} / {{ profile.phone }} / {{profile.address.city}}")
             .unwrap();
         assert_eq!(r.expose(), "me@x.test / 5551234 / Kyiv");
+    }
+
+    #[test]
+    fn masks_values_back_to_placeholders() {
+        // H2: after `fill {{profile.ssn}}` the snapshot showed the literal value.
+        let v = Vault::from_toml(
+            r#"
+            ssn = "123-45-6789"
+            cvv = "123"
+            email = "me@x.test"
+            card = { value = "4242424242424242", origins = ["pay.test"] }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            v.mask("- textbox \"SSN\": 123-45-6789 [ref=e123]"),
+            "- textbox \"SSN\": {{profile.ssn}} [ref=e123]"
+        );
+        assert_eq!(v.mask("CVV: 123."), "CVV: {{profile.cvv}}.");
+        assert_eq!(v.mask("call 1234 or e123"), "call 1234 or e123");
+        assert_eq!(
+            v.mask("https://x.test/?e=me@x.test&c=4242424242424242"),
+            "https://x.test/?e={{profile.email}}&c={{profile.card}}"
+        );
+        assert_eq!(Vault::empty().mask("123"), "123");
     }
 
     #[test]

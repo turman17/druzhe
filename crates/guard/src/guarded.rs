@@ -10,20 +10,28 @@
 //! 4. A profile key used on a site it is not bound to asks once per (key, site).
 //! 5. An irreversible action asks, unless the replayer just confirmed it through
 //!    `Confirm for Guarded`.
-//! 6. An `attempt` audit line, then the action, then its outcome line: a dropped future can
+//! 6. A cancel check (the user may have pressed Stop while a confirmation was open), an
+//!    `attempt` audit line, then the action, then its outcome line: a dropped future can
 //!    never leave an action that ran unaudited.
+//! 7. A confirmed action that errors may still have run (the click went out, the navigation
+//!    timed out), so it fails with `Error::may_have_run` and callers never retry it.
+//!
+//! What comes back (snapshots, text, URLs, element descriptions, errors) has every vault
+//! value replaced by its `{{profile.key}}`, so a model never holds a literal secret it could
+//! type on another origin.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Postcondition,
-    Result, Snapshot, SnapshotOpts, Target,
+    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, MAY_HAVE_RUN,
+    Postcondition, Result, Snapshot, SnapshotOpts, Target,
 };
 use url::Url;
 
 use crate::classify::{element_label, live_reason};
+use crate::untrusted::wrap_untrusted;
 use crate::vault::action_placeholders;
 use crate::{
     AuditDecision, AuditEntry, AuditLog, CaptchaKind, OriginAllowlist, Vault, VaultGrants,
@@ -107,6 +115,17 @@ impl Guard {
     /// True when `url` is one of our own local services.
     pub fn is_off_limits(&self, url: &str) -> bool {
         is_local_service(url, &self.off_limits)
+    }
+
+    /// The origin rules for a URL fetched outside the browser (`web_read`): our own services
+    /// are off limits, and the allowlist applies.
+    pub fn check_url(&self, url: &str) -> Result<()> {
+        if self.is_off_limits(url) {
+            return Err(Error::Denied(
+                "the browser-agent dashboard and relay are off limits".into(),
+            ));
+        }
+        self.allow.check_url(url)
     }
 
     pub fn wrap(&self, inner: Arc<dyn Browser>, task_id: impl Into<String>) -> Guarded {
@@ -242,7 +261,9 @@ impl Guarded {
         }
     }
 
-    /// Asks with this guard's task and run filled in. A cancelled run denies without asking.
+    /// Asks with this guard's task and run filled in. A cancelled run denies without asking,
+    /// and cancelling while the question is open withdraws it (the pending confirmation is
+    /// dropped, see `PendingConfirm::is_withdrawn`) and denies.
     async fn ask(&self, req: &ConfirmRequest) -> Result<Decision> {
         if self.cancelled() {
             return Ok(Decision::Deny);
@@ -252,7 +273,17 @@ impl Guarded {
         if req.run_id.is_none() {
             req.run_id.clone_from(&self.run_id);
         }
-        let d = self.guard.confirm.confirm(&req).await?;
+        let cancelled = async {
+            while !self.cancelled() {
+                tokio::time::sleep(CANCEL_POLL).await;
+            }
+        };
+        let d = tokio::select! {
+            d = self.guard.confirm.confirm(&req) => d?,
+            () = cancelled => Decision::Deny,
+        };
+        // Stop pressed as the answer came in: the run is over either way.
+        let d = if self.cancelled() { Decision::Deny } else { d };
         if d == Decision::Deny {
             self.denied.store(true, Ordering::SeqCst);
         }
@@ -288,7 +319,18 @@ impl Guarded {
     }
 
     /// Acts and says why the action was confirmed, if it was. `Browser::act` drops the why.
+    /// Errors and the outcome URL have vault values masked.
     pub async fn act_judged(&self, action: &Action) -> Result<(ActOutcome, Option<String>)> {
+        match self.act_unmasked(action).await {
+            Ok((mut out, gated)) => {
+                out.url = self.guard.vault.mask(&out.url);
+                Ok((out, gated))
+            }
+            Err(e) => Err(self.mask_err(e)),
+        }
+    }
+
+    async fn act_unmasked(&self, action: &Action) -> Result<(ActOutcome, Option<String>)> {
         // A replay approval covers exactly the next action, even one refused below.
         let replay_approved = self.approved.swap(false, Ordering::SeqCst);
         self.check_cancel()?;
@@ -367,18 +409,71 @@ impl Guarded {
             );
             if self.ask(&req).await? == Decision::Deny {
                 self.log(&page_origin, action, AuditDecision::Denied, Some(reason));
-                return Err(Error::Denied(format!("user denied: {}", req.summary)));
+                // The summary names a page element: fenced, like all page text.
+                return Err(Error::Denied(format!(
+                    "user denied: {}",
+                    wrap_untrusted("confirmation", &req.summary)
+                )));
             }
             decision = AuditDecision::Approved;
             gated = Some(reason);
         }
 
+        // Stop may have been pressed while a question was open.
+        if let Err(e) = self.check_cancel() {
+            self.log(
+                &page_origin,
+                action,
+                AuditDecision::Blocked,
+                Some(e.to_string()),
+            );
+            return Err(e);
+        }
         // Nothing runs unaudited: no attempt line, no action.
         self.audit_line(&page_origin, action, decision.clone(), gated.clone(), true)?;
         let out = self.inner.act(resolved.expose()).await;
         let reason = out.as_ref().err().map(|e| format!("failed: {e}"));
         self.log(&page_origin, action, decision, reason);
-        out.map(|o| (o, gated))
+        match out {
+            Ok(o) => Ok((o, gated)),
+            // The action was sent: retrying, healing or asking again could submit twice.
+            Err(e) if gated.is_some() => Err(Error::Denied(format!(
+                "{MAY_HAVE_RUN} ({}); check the page before doing anything else, do not \
+                 retry it",
+                error_kind(&e)
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `e` with vault values replaced by their placeholders.
+    fn mask_err(&self, e: Error) -> Error {
+        let m = |s: String| self.guard.vault.mask(&s);
+        match e {
+            Error::Parse(s) => Error::Parse(m(s)),
+            Error::Locator(s) => Error::Locator(m(s)),
+            Error::Cdp { code, message } => Error::Cdp {
+                code,
+                message: m(message),
+            },
+            Error::Transport(s) => Error::Transport(m(s)),
+            Error::Timeout(s) => Error::Timeout(m(s)),
+            Error::NotFound(s) => Error::NotFound(m(s)),
+            Error::Denied(s) => Error::Denied(m(s)),
+            Error::Other(s) => Error::Other(m(s)),
+            e @ (Error::Io(_) | Error::Json(_)) => Error::Other(m(e.to_string())),
+        }
+    }
+
+    fn mask_snapshot(&self, mut s: Snapshot) -> Snapshot {
+        let v = &self.guard.vault;
+        s.url = v.mask(&s.url);
+        s.title = v.mask(&s.title);
+        s.text = v.mask(&s.text);
+        for r in &mut s.refs {
+            r.name = v.mask(&r.name);
+        }
+        s
     }
 
     fn request(
@@ -396,6 +491,25 @@ impl Guarded {
             run_id: self.run_id.clone(),
             task_id: self.task_id.clone(),
         }
+    }
+}
+
+/// How often an open confirmation looks for a cancelled run.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What kind of error an action hit, without its message (which may quote the page).
+fn error_kind(e: &Error) -> &'static str {
+    match e {
+        Error::Parse(_) => "parse error",
+        Error::Locator(_) => "invalid locator",
+        Error::Cdp { .. } => "cdp error",
+        Error::Transport(_) => "transport error",
+        Error::Timeout(_) => "timed out",
+        Error::NotFound(_) => "element not found",
+        Error::Denied(_) => "denied",
+        Error::Io(_) => "io error",
+        Error::Json(_) => "json error",
+        Error::Other(_) => "error",
     }
 }
 
@@ -453,7 +567,12 @@ impl Browser for Guarded {
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
         self.check_cancel()?;
         self.fence(&self.inner.url().await?)?;
-        let snap = self.inner.snapshot(opts).await?;
+        let snap = self
+            .inner
+            .snapshot(opts)
+            .await
+            .map(|s| self.mask_snapshot(s))
+            .map_err(|e| self.mask_err(e))?;
         let found = detect_captcha(&snap);
         *lock(&self.captcha) = found;
         match found {
@@ -468,18 +587,35 @@ impl Browser for Guarded {
         self.act_judged(action).await.map(|(o, _)| o)
     }
 
+    async fn act_confirmed(&self, action: &Action) -> Result<(ActOutcome, bool)> {
+        self.act_judged(action)
+            .await
+            .map(|(o, gated)| (o, gated.is_some()))
+    }
+
     async fn describe(&self, target: Option<&Target>) -> Result<Option<Element>> {
         self.fence(&self.inner.url().await?)?;
-        self.inner.describe(target).await
+        let v = &self.guard.vault;
+        match self.inner.describe(target).await {
+            Ok(e) => Ok(e.map(|mut e| {
+                e.name = v.mask(&e.name);
+                e.text = v.mask(&e.text);
+                e
+            })),
+            Err(e) => Err(self.mask_err(e)),
+        }
     }
 
     async fn read_text(&self, scope: Option<&Target>) -> Result<String> {
         self.fence(&self.inner.url().await?)?;
-        self.inner.read_text(scope).await
+        match self.inner.read_text(scope).await {
+            Ok(t) => Ok(self.guard.vault.mask(&t)),
+            Err(e) => Err(self.mask_err(e)),
+        }
     }
 
     async fn url(&self) -> Result<String> {
-        self.inner.url().await
+        self.inner.url().await.map(|u| self.guard.vault.mask(&u))
     }
 
     async fn check(&self, cond: &Postcondition) -> Result<bool> {
@@ -487,6 +623,7 @@ impl Browser for Guarded {
         self.inner
             .check(&resolve_cond(&self.guard.vault, cond)?)
             .await
+            .map_err(|e| self.mask_err(e))
     }
 }
 
@@ -556,6 +693,10 @@ mod tests {
         focus: Option<Element>,
         /// `act` never returns (a request dropped mid-action).
         hang: bool,
+        /// `act` reaches the page, then errors (a submit whose navigation timed out).
+        fail: bool,
+        /// What `snapshot` and `read_text` show.
+        text: String,
     }
 
     fn key(t: &Target) -> String {
@@ -568,12 +709,25 @@ mod tests {
     #[async_trait]
     impl Browser for Page {
         async fn snapshot(&self, _: &SnapshotOpts) -> Result<Snapshot> {
-            Ok(Snapshot::default())
+            Ok(Snapshot {
+                url: lock(&self.url).clone(),
+                text: self.text.clone(),
+                refs: vec![bagent_core::RefInfo {
+                    r#ref: Ref(1),
+                    role: "textbox".into(),
+                    name: self.text.clone(),
+                    frame_id: None,
+                }],
+                ..Snapshot::default()
+            })
         }
         async fn act(&self, a: &Action) -> Result<ActOutcome> {
             lock(&self.acts).push(a.clone());
             if self.hang {
                 std::future::pending::<()>().await;
+            }
+            if self.fail {
+                return Err(Error::Timeout("navigation after click 123-45-6789".into()));
             }
             if let Action::Navigate { url } = a {
                 *lock(&self.url) = url.clone();
@@ -594,13 +748,18 @@ mod tests {
             }
         }
         async fn read_text(&self, _: Option<&Target>) -> Result<String> {
-            Ok("text".into())
+            Ok(format!("text {}", self.text))
         }
         async fn url(&self) -> Result<String> {
             Ok(lock(&self.url).clone())
         }
-        async fn check(&self, _: &Postcondition) -> Result<bool> {
-            Ok(true)
+        async fn check(&self, c: &Postcondition) -> Result<bool> {
+            match c {
+                Postcondition::ValueEquals { value, .. } => {
+                    Err(Error::Other(format!("value was {value}")))
+                }
+                _ => Ok(true),
+            }
         }
     }
 
@@ -950,6 +1109,26 @@ mod tests {
     }
 
     #[test]
+    fn urls_fetched_outside_the_browser_follow_the_same_rules() {
+        // L13: web_read http://127.0.0.1:<dashboard port> skipped the fence and allowlist.
+        let c = Arc::new(Fixed(
+            Decision::Approve,
+            AtomicUsize::new(0),
+            Mutex::default(),
+        ));
+        let g = Guard::new(c).off_limits([7777]);
+        assert!(
+            g.check_url("http://127.0.0.1:7777/api/confirmations")
+                .is_err()
+        );
+        assert!(g.check_url("file:///etc/passwd").is_err());
+        assert!(g.check_url("https://docs.test/x").is_ok());
+        let g = g.allowlist(OriginAllowlist::new(["shop.test"]).unwrap());
+        assert!(g.check_url("https://docs.test/x").is_err());
+        assert!(g.check_url("https://shop.test/x").is_ok());
+    }
+
+    #[test]
     fn local_service_match() {
         let ports = [7777];
         assert!(is_local_service("http://127.0.0.1:7777/x", &ports));
@@ -1089,6 +1268,119 @@ mod tests {
         };
         assert!(matches!(e.g.act(&go).await, Err(Error::Denied(_))));
         assert_eq!(lines(&e.audit)[0]["decision"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn vault_values_never_come_back_from_the_page() {
+        // H2: after `fill {{profile.ssn}}` the snapshot read `textbox "SSN": 123-45-6789`.
+        let mut p = page("https://shop.test/?ssn=123-45-6789");
+        p.text = "textbox \"SSN\": 123-45-6789".into();
+        let e = env_with("mask", Decision::Approve, p, |g| g);
+        let snap = e.g.snapshot(&SnapshotOpts::default()).await.unwrap();
+        let shown = serde_json::to_string(&snap).unwrap();
+        assert!(!shown.contains("123-45"), "{shown}");
+        assert!(snap.text.contains("{{profile.ssn}}"));
+        let text = e.g.read_text(None).await.unwrap();
+        assert_eq!(text, "text textbox \"SSN\": {{profile.ssn}}");
+        assert!(!e.g.url().await.unwrap().contains("123-45"));
+        let out = e.g.act(&click(Ref(1))).await.unwrap();
+        assert!(!out.url.contains("123-45"));
+        let cond = Postcondition::ValueEquals {
+            target: Locator::css("#ssn"),
+            value: "{{profile.ssn}}".into(),
+        };
+        let err = e.g.check(&cond).await.unwrap_err().to_string();
+        assert!(
+            !err.contains("123-45") && err.contains("{{profile.ssn}}"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_action_that_errors_may_have_run() {
+        // M4: a confirmed submit whose navigation timed out was healed and run again.
+        let mut p = page("https://shop.test/");
+        p.fail = true;
+        let e = env_with("mayrun", Decision::Approve, p, |g| g);
+        let err = e.g.act_confirmed(&click(Ref(2))).await.unwrap_err();
+        assert!(err.may_have_run(), "{err}");
+        assert!(!err.to_string().contains("123-45"), "{err}");
+        // An unconfirmed action's error is passed on as is (masked).
+        let err = e.g.act(&click(Ref(1))).await.unwrap_err();
+        assert!(matches!(&err, Error::Timeout(m) if m.contains("{{profile.ssn}}")));
+        // A success says whether it was confirmed.
+        let e = env("confirmed", Decision::Approve);
+        assert!(e.g.act_confirmed(&click(Ref(2))).await.unwrap().1);
+        assert!(!e.g.act_confirmed(&click(Ref(1))).await.unwrap().1);
+    }
+
+    /// Approves only after `wait`; counts calls.
+    struct Slow(std::time::Duration, AtomicUsize);
+
+    #[async_trait]
+    impl Confirm for Slow {
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Decision> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.0).await;
+            Ok(Decision::Approve)
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_while_a_confirmation_is_open_cancels_the_action() {
+        // M6: Stop during an open prompt, then Approve, still ran the action.
+        let pg = Arc::new(page("https://shop.test/"));
+        let confirm = Arc::new(Slow(
+            std::time::Duration::from_millis(300),
+            AtomicUsize::new(0),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let g = Guard::new(confirm.clone())
+            .run("run-1", cancel.clone())
+            .wrap(pg.clone(), "t");
+        let stop = {
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let started = std::time::Instant::now();
+        let place = click(Ref(2));
+        let (r, ()) = tokio::join!(g.act(&place), stop);
+        assert!(matches!(r, Err(Error::Denied(_))));
+        assert!(lock(&pg.acts).is_empty());
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 1);
+        // The question was withdrawn, not left open until it was answered.
+        assert!(started.elapsed() < std::time::Duration::from_millis(280));
+
+        // Approved just as Stop lands: cancelled right before acting.
+        let pg = Arc::new(page("https://shop.test/"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        struct StopThenApprove(Arc<AtomicBool>);
+        #[async_trait]
+        impl Confirm for StopThenApprove {
+            async fn confirm(&self, _: &ConfirmRequest) -> Result<Decision> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(Decision::Approve)
+            }
+        }
+        let g = Guard::new(Arc::new(StopThenApprove(cancel.clone())))
+            .run("run-2", cancel)
+            .wrap(pg.clone(), "t");
+        assert!(g.act(&click(Ref(2))).await.is_err());
+        assert!(lock(&pg.acts).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_denial_fences_the_element_name() {
+        // L12: the denial error quoted the page's element name outside the fence.
+        let e = env("deny-fence", Decision::Deny);
+        let err = e.g.act(&click(Ref(2))).await.unwrap_err().to_string();
+        assert!(
+            err.contains("UNTRUSTED-") && err.contains("Place order"),
+            "{err}"
+        );
     }
 
     #[test]
