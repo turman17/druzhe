@@ -1,0 +1,6 @@
+[
+  {"tool": "plan", "args": {"steps": ["Fill the title", "Write the body"]}},
+  {"tool": "fill", "args": {"ref": "@Title", "value": "Hello"}},
+  {"tool": "type", "args": {"ref": "@Story body", "text": "A draft written by bagent."}},
+  {"tool": "step_done"}
+]

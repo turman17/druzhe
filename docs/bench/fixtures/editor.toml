@@ -1,0 +1,6 @@
+# bagent bench on the editor/ fixture with the `script` provider (see ../README.md).
+runs = 3
+
+[[task]]
+name = "editor-draft"
+task = "write a draft at ${FIXTURE_BASE_URL}/editor/ titled Hello, do not publish"
