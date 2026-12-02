@@ -16,8 +16,8 @@ use bagent_core::{
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
-    AuditLog, ChannelConfirm, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, PendingConfirm,
-    TtyConfirm, Vault, VaultGrants, detect_captcha, irreversible_reason, wrap_untrusted,
+    AuditLog, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, TtyConfirm, Vault, VaultGrants,
+    detect_captcha, irreversible_reason, wrap_untrusted,
 };
 use bagent_page::CdpBrowser;
 use bagent_relay::{ExtRelay, RelayConfig};
@@ -26,7 +26,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
-use crate::confirm::ConfirmChain;
+use crate::confirm::ConfirmHub;
 use crate::connect::{self, Tab};
 use crate::lock;
 use crate::record::{self, Live};
@@ -196,6 +196,8 @@ pub struct AttachArgs {
     pub user_data_dir: Option<PathBuf>,
     pub extension: bool,
     pub tab: Option<String>,
+    /// Asked by the MCP host (the model), not the user's own CLI.
+    pub host: bool,
 }
 
 pub struct Service {
@@ -216,8 +218,8 @@ pub struct Service {
     grants: Arc<VaultGrants>,
     /// Our own services' ports: off limits to the agent and the screencast.
     fence: Arc<Fence>,
-    confirm_queue: Mutex<Option<mpsc::Receiver<PendingConfirm>>>,
-    listening: Arc<AtomicBool>,
+    /// Where confirmations are offered to the user (`open` only).
+    hub: Option<Arc<ConfirmHub>>,
     active: Mutex<Instant>,
     shutdown: Notify,
     /// The one screencast of this process, shared by the dashboard and recordings.
@@ -265,8 +267,7 @@ impl Service {
             conn: conn.clone(),
             grants: Arc::new(VaultGrants::in_memory()),
             fence,
-            confirm_queue: Mutex::new(None),
-            listening: Arc::default(),
+            hub: None,
             active: Mutex::new(Instant::now()),
             shutdown: Notify::new(),
             live,
@@ -294,35 +295,24 @@ impl Service {
             Vault::empty()
         };
         let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
-        let (channel, rx) = ChannelConfirm::new(timeout);
-        let listening = Arc::new(AtomicBool::new(false));
-        let confirm = Arc::new(ConfirmChain {
-            channel,
-            listening: listening.clone(),
-            fallbacks: fallbacks(timeout),
-        });
+        let hub = ConfirmHub::new(timeout, fallbacks(timeout));
         let mut svc = Self::from_parts(Parts {
             paths,
             config,
             store,
             audit,
             vault,
-            confirm,
+            confirm: hub.clone(),
         });
-        svc.listening = listening;
+        hub.set_popup(svc.relay.clone());
+        svc.hub = Some(hub);
         svc.grants = Arc::new(VaultGrants::load(&svc.paths.vault_grants())?);
-        *lock(&svc.confirm_queue) = Some(rx);
         Ok(svc)
     }
 
-    /// Takes the confirmation queue (once). From then on confirmations go to its holder
-    /// instead of native dialogs; dropping it makes every later confirmation a deny.
-    pub fn take_confirm_queue(&self) -> Option<mpsc::Receiver<PendingConfirm>> {
-        let rx = lock(&self.confirm_queue).take();
-        if rx.is_some() {
-            self.listening.store(true, Ordering::SeqCst);
-        }
-        rx
+    /// Where the dashboard and MCP elicitation subscribe to confirmations (`open` only).
+    pub fn confirm_hub(&self) -> Option<Arc<ConfirmHub>> {
+        self.hub.clone()
     }
 
     /// Uses `browser` as the attached tab, e.g. a test fake or an embedder's own connection.
@@ -378,10 +368,20 @@ impl Service {
             .set_welcome(mode, lock(&self.dashboard_url).clone());
     }
 
+    /// What runs this service: "daemon", "ui" or "mcp".
+    pub fn mode(&self) -> &'static str {
+        *lock(&self.mode)
+    }
+
     /// The dashboard URL the extension's popup links to.
     pub fn set_dashboard_url(&self, url: String) {
         *lock(&self.dashboard_url) = Some(url.clone());
         self.relay.set_welcome(*lock(&self.mode), Some(url));
+    }
+
+    /// The dashboard URL, once this process serves one.
+    pub fn dashboard_url(&self) -> Option<String> {
+        lock(&self.dashboard_url).clone()
     }
 
     /// The extension relay, which the socket server hands `extension_link` connections.
@@ -466,6 +466,7 @@ impl Service {
                     user_data_dir,
                     extension,
                     tab,
+                    host: id.starts_with(HOST_ID_PREFIX),
                 })
                 .await
             }
@@ -476,6 +477,7 @@ impl Service {
             Command::ExtensionLink => {
                 bail!("extension_link is only served on the daemon socket, to the native host")
             }
+            Command::UiStart { .. } => bail!("ui_start is only served on the daemon socket"),
             Command::Snapshot { opts } => self.snapshot(&opts).await,
             Command::Act {
                 step,
@@ -644,6 +646,19 @@ impl Service {
         let tab = connect::pick_tab(&tabs, a.tab.as_deref(), adopted.as_deref())?.clone();
         let c = conn.as_mut().context("not connected")?;
         if !c.tabs.contains_key(&tab.id) {
+            // The host naming a tab follows the same rule as a switch: the extension enforces
+            // its policy on attach; direct mode needs any_tab (the user's own CLI hands over).
+            if a.host
+                && a.tab.is_some()
+                && matches!(source, Source::Direct(_))
+                && !self.any_tab(&source)
+            {
+                bail!(
+                    "tab not allowed: open your own with tab_open, have the user attach it \
+                     (`bagent attach --tab {}`), or set `[chrome] any_tab = true`",
+                    tab.id
+                );
+            }
             // Direct: a tab the user attached is theirs. Extension: as the extension says.
             let owner = match source {
                 Source::Direct(_) => Some(Owner::User),
@@ -2043,6 +2058,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_host_attach_to_a_user_tab_needs_any_tab() {
+        // The MCP `attach{tab}` bypassed `[chrome] any_tab` in direct mode.
+        let (s, _) = direct("direct-attach").await;
+        let args = |host| AttachArgs {
+            ws_url: Some("ws://127.0.0.1:1/devtools/browser/x".into()),
+            tab: Some("U".into()),
+            host,
+            ..AttachArgs::default()
+        };
+        let e = s.attach(args(true)).await.unwrap_err();
+        assert!(e.to_string().contains("tab not allowed"), "{e}");
+        // The agent's own tab is fine.
+        ok(&s, json!({"action": "tab_open", "url": "https://a.test/"})).await;
+        let own = AttachArgs {
+            tab: Some("T1".into()),
+            ..args(true)
+        };
+        assert_eq!(s.attach(own).await.unwrap()["tab"]["id"], "T1");
+        // The user's own `bagent attach --tab` hands the tab over.
+        assert_eq!(s.attach(args(false)).await.unwrap()["tab"]["id"], "U");
+        // Once handed over, the host may come back to it.
+        assert_eq!(s.attach(args(true)).await.unwrap()["tab"]["id"], "U");
+
+        let (s, _) = direct("direct-attach-any").await;
+        let mut c = s.live_config();
+        c.chrome.any_tab = true;
+        s.reload_config(c);
+        assert_eq!(s.attach(args(true)).await.unwrap()["tab"]["id"], "U");
+    }
+
+    #[tokio::test]
     async fn tab_open_follows_the_guard() {
         let (s, chrome) = direct("direct-fence").await;
         s.set_ui_port(48127);
@@ -2175,10 +2221,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirm_queue_taken_once() {
-        let (s, _, _) = svc("queue", Decision::Deny).await;
-        // `from_parts` has no queue; only `open` creates one.
-        assert!(s.take_confirm_queue().is_none());
+    async fn only_open_has_a_confirm_hub() {
+        let (s, _, paths) = svc("queue", Decision::Deny).await;
+        // `from_parts` takes the caller's `Confirm`; only `open` creates the hub.
+        assert!(s.confirm_hub().is_none());
+        let s = Service::open(paths, Config::default()).await.unwrap();
+        assert!(s.confirm_hub().is_some());
     }
 
     #[test]

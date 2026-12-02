@@ -1,7 +1,10 @@
-//! `bagent ui`: the dashboard (ADR 0008). Runs the daemon in this process with a loopback HTTP
-//! server next to the socket, so the dashboard, the CLI and MCP share one Chrome connection.
-//! Every request needs the right `Host`; `/api` also needs the per-start Bearer token, and
-//! writes a same-origin `Origin`. The JSON API is specified in docs/api.md.
+//! `bagent ui`: the dashboard (ADR 0008). Whichever process holds the socket serves it: `bagent
+//! ui` runs the daemon in this process with a loopback HTTP server next to the socket, and
+//! while `bagent mcp` holds the socket it asks that process to serve it (`ui_start`), so the
+//! dashboard, the CLI and MCP share one Chrome connection. Every request needs the right
+//! `Host`; `/api` also needs the Bearer token (kept 0600 in the runtime dir so a taking-over
+//! `bagent mcp` can reuse it), and writes a same-origin `Origin`. The JSON API is specified
+//! in docs/api.md.
 
 mod runs;
 mod settings;
@@ -26,7 +29,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use bagent_core::{Decision, Flow};
 use bagent_flow::FlowStore;
-use bagent_guard::{AuditEntry, PendingConfirm};
+use bagent_guard::AuditEntry;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -35,7 +38,8 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::api::{Command, Request};
 use crate::config::{Config, Paths};
-use crate::daemon;
+use crate::confirm::Ticket;
+use crate::daemon::{self, Client};
 use crate::record::{self, Live};
 use crate::service::Service;
 use crate::{lock, now_ms};
@@ -62,7 +66,7 @@ struct Pending {
     view: Value,
     run_id: Option<String>,
     asked: Instant,
-    reply: PendingConfirm,
+    reply: Ticket,
 }
 
 #[derive(Default)]
@@ -188,13 +192,22 @@ impl Ui {
     }
 
     /// Starts the workers: confirmation intake, the audit tail, expiry and connection polling.
-    pub fn spawn_workers(self: &Arc<Self>, confirms: Option<mpsc::Receiver<PendingConfirm>>) {
+    pub fn spawn_workers(self: &Arc<Self>, confirms: Option<mpsc::UnboundedReceiver<Ticket>>) {
         if let Some(mut rx) = confirms {
             let ui = Arc::downgrade(self);
             tokio::spawn(async move {
-                while let Some(p) = rx.recv().await {
-                    let Some(ui) = ui.upgrade() else { return };
-                    ui.queue_confirm(p);
+                while let Some(t) = rx.recv().await {
+                    let Some(this) = ui.upgrade() else { return };
+                    // Answered elsewhere (popup, dialog, MCP): leave the list at once.
+                    let ended = t.withdrawn();
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        ended.await;
+                        if let Some(ui) = ui.upgrade() {
+                            ui.expire_confirms();
+                        }
+                    });
+                    this.queue_confirm(t);
                 }
             });
         }
@@ -316,7 +329,7 @@ impl Ui {
         self.send_status_changes();
     }
 
-    fn queue_confirm(&self, p: PendingConfirm) {
+    fn queue_confirm(&self, p: Ticket) {
         let waiting = self.waiting();
         let run_id = lock(&self.runs).run_for_confirm(&p.req, now_ms(), &waiting);
         let id = {
@@ -349,14 +362,13 @@ impl Ui {
         let Some(p) = n.and_then(|n| lock(&self.pending).remove(&n)) else {
             return false;
         };
-        if p.reply.is_withdrawn() {
+        if !p.reply.respond(d) {
             self.emit(
                 "confirmation_resolved",
                 json!({"id": id, "decision": "withdrawn"}),
             );
             return false;
         }
-        p.reply.respond(d);
         let decision = if d == Decision::Approve {
             "approve"
         } else {
@@ -1204,9 +1216,127 @@ fn open_browser(url: &str) {
     }
 }
 
+/// Where the dashboard token is kept (0600) while a dashboard runs.
+pub fn token_file(paths: &Paths) -> PathBuf {
+    paths.runtime_dir.join("ui.token")
+}
+
+fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    f.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// A dashboard being served by this process.
+pub struct Dashboard {
+    pub url: String,
+    pub server: tokio::task::JoinHandle<Result<()>>,
+}
+
+/// Serves the dashboard for `svc` on 127.0.0.1:`port` (0: any free one) with `token`, a new
+/// one if None. Announces the port and token in the runtime dir, keeps the agent off the
+/// port, and takes confirmations from the hub.
+pub async fn serve_dashboard(
+    svc: Arc<Service>,
+    port: u16,
+    token: Option<String>,
+) -> Result<Dashboard> {
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("bind 127.0.0.1:{port}"))?;
+    let port = tcp.local_addr()?.port();
+    // The dashboard opens in the Chrome being driven: keep the agent off it, in this
+    // process and in any other that reads the announced port.
+    svc.set_ui_port(port);
+    let paths = &svc.paths;
+    std::fs::create_dir_all(&paths.runtime_dir)?;
+    std::fs::write(paths.ui_port_file(), format!("{port}\n"))?;
+    let token = match token {
+        Some(t) => t,
+        None => gen_token()?,
+    };
+    write_private(&token_file(paths), &token)?;
+    let ui = Ui::new(svc.clone(), svc.store(), token, port);
+    ui.spawn_workers(svc.confirm_hub().map(|h| h.subscribe()));
+    let url = format!("http://127.0.0.1:{port}/#token={}", ui.token);
+    svc.set_dashboard_url(url.clone());
+    tracing::info!(port, "dashboard started");
+    let app = ui.router();
+    let server =
+        tokio::spawn(async move { axum::serve(tcp, app).await.context("dashboard server") });
+    Ok(Dashboard { url, server })
+}
+
+/// Removes what `serve_dashboard` announced.
+pub fn forget_dashboard(paths: &Paths) {
+    let _ = std::fs::remove_file(paths.ui_port_file());
+    let _ = std::fs::remove_file(token_file(paths));
+}
+
+/// `ui_start` on the socket: the dashboard URL of this process, serving it first under
+/// `bagent mcp`. A plain daemon refuses: it exits when idle, taking the dashboard with it.
+pub async fn start_for(svc: Arc<Service>, port: u16) -> Result<Value> {
+    if let Some(url) = svc.dashboard_url() {
+        return Ok(json!({"url": url}));
+    }
+    if svc.mode() != "mcp" {
+        anyhow::bail!(
+            "the running bagent daemon serves no dashboard; stop it (`bagent stop`) and run \
+             `bagent ui` again"
+        );
+    }
+    let d = serve_dashboard(svc, port, None).await?;
+    // Served until this process exits.
+    tokio::spawn(async move {
+        if let Ok(Err(e)) = d.server.await {
+            tracing::warn!("dashboard: {e:#}");
+        }
+    });
+    Ok(json!({"url": d.url}))
+}
+
+/// `bagent ui` while `bagent mcp` holds the socket: that process serves the dashboard.
+async fn ask_owner(socket: &std::path::Path, port: u16) -> Option<Result<String>> {
+    let mut c = Client::connect(socket).await.ok()?;
+    let status = c.call(Command::Status).await.ok()?.data.unwrap_or_default();
+    if status["mode"].as_str() != Some("mcp") {
+        return None;
+    }
+    let r = match c.call(Command::UiStart { port }).await {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(match (r.success, r.data) {
+        (true, Some(d)) => d["url"]
+            .as_str()
+            .map(String::from)
+            .context("ui_start returned no url"),
+        _ => Err(anyhow::anyhow!(
+            "{}",
+            r.error.unwrap_or_else(|| "ui_start failed".into())
+        )),
+    })
+}
+
 /// `bagent ui`: the daemon in the foreground plus the dashboard, until Ctrl-C or `bagent stop`.
-/// The dashboard takes the confirmation queue, so confirmations wait for it (never a dialog).
+/// While `bagent mcp` runs, it serves the dashboard instead and this returns once it is open.
 pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<()> {
+    if let Some(url) = ask_owner(&paths.socket(), port).await {
+        let url = url?;
+        println!("{url}");
+        if open {
+            open_browser(&url);
+        }
+        return Ok(());
+    }
     std::fs::create_dir_all(&paths.data_dir)?;
     daemon::init_logging(&paths.log_file())?;
     let socket = daemon::bind(&paths.socket())
@@ -1216,37 +1346,27 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
     let result = async {
         let svc = Arc::new(Service::open(paths.clone(), config).await?);
-        // `bagent mcp` must not stop this process (and the user's dashboard) to take over.
+        // `bagent mcp` takes over from this process, keeping the dashboard's port and token.
         svc.set_mode("ui");
-        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .with_context(|| format!("bind 127.0.0.1:{port}"))?;
-        let port = tcp.local_addr()?.port();
-        // The dashboard opens in the Chrome being driven: keep the agent off it, in this
-        // process and in any other (`bagent mcp`) that reads the announced port.
-        svc.set_ui_port(port);
-        std::fs::write(paths.ui_port_file(), format!("{port}\n"))?;
-        let ui = Ui::new(svc.clone(), svc.store(), gen_token()?, port);
-        ui.spawn_workers(svc.take_confirm_queue());
-        let url = format!("http://127.0.0.1:{port}/#token={}", ui.token);
-        svc.set_dashboard_url(url.clone());
-        println!("{url}");
+        let mut d = serve_dashboard(svc.clone(), port, None).await?;
+        println!("{}", d.url);
         if open {
-            open_browser(&url);
+            open_browser(&d.url);
         }
-        tracing::info!(port, "dashboard started");
         // The user ends this process; never exit for idleness while the dashboard is up.
         let forever = Duration::from_secs(u64::MAX / 4);
-        tokio::select! {
-            r = axum::serve(tcp, ui.router()) => r.context("dashboard server"),
+        let r = tokio::select! {
+            r = &mut d.server => r.context("dashboard task")?,
             r = daemon::serve(socket, svc, forever) => r,
             _ = tokio::signal::ctrl_c() => Ok(()),
-        }
+        };
+        d.server.abort();
+        r
     }
     .await;
     let _ = std::fs::remove_file(paths.socket());
     let _ = std::fs::remove_file(&pid_file);
-    let _ = std::fs::remove_file(paths.ui_port_file());
+    forget_dashboard(&paths);
     tracing::info!("daemon stopped");
     result
 }
