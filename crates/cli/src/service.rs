@@ -911,7 +911,7 @@ impl Service {
         let heal: Arc<dyn HealHook> = if request_id.starts_with(HOST_ID_PREFIX) {
             Arc::new(NoHeal)
         } else {
-            match crate::run::heal_router(&self.config) {
+            match crate::run::heal_router(&self.live_config()) {
                 Ok(router) => {
                     let mut task = Task::new(&flow.name, &flow.name).flow(&flow.name);
                     task.params = vars.clone().into_iter().collect();
