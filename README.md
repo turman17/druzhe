@@ -31,8 +31,8 @@ Choose one of these:
    browser through `DevToolsActivePort` in your profile.
 2. **Sideloaded extension.** Run `cd extension && npm ci && npm run build`. Then open
    `chrome://extensions`, turn on Developer mode, choose **Load unpacked**, and select `extension/dist`.
-   Run `bagent pair`, open the extension popup and click Connect, then confirm the code it shows at the
-   terminal prompt.
+   Run `bagent setup` once to install the native messaging host. The extension then connects by itself
+   when you open Chrome; there is no pairing step.
 
 `bagent attach` connects and lists your tabs, and `bagent status` shows the connection. For a throwaway
 browser, start Chrome with `--remote-debugging-port=9222 --user-data-dir=/tmp/bagent-chrome`. Then run
@@ -137,8 +137,7 @@ bagent ui [--port N] [--no-open]           # daemon plus the local dashboard; pr
 bagent status | stop                       # daemon and connection status; stop the daemon
 bagent attach [--ws URL | --port N | --user-data-dir DIR | --extension] [--tab ID]
 bagent tabs
-bagent pair                                # pair the extension: confirm its code
-bagent unpair                              # forget the extension pairing (also on the dashboard's Connection page)
+bagent setup                               # install the native messaging host for the extension
 bagent snapshot [-i] [-c] [-s SELECTOR] [-d DEPTH]
 bagent act click @e3                       # one guarded action: click, fill, type, select, check, upload, press, scroll, navigate, wait
 bagent read [TARGET]                       # page text, or one ref or CSS selector
@@ -180,9 +179,9 @@ Config lives in `~/.config/browser-agent/` and data in `~/.local/share/browser-a
   the printed URL carries it in a `#token=` fragment, which the page removes from the address bar. Writes
   also need an `Origin` from the same host. Every response has a CSP (`default-src 'self'`),
   `X-Frame-Options: DENY` and `nosniff`.
-- **Extension relay.** Host and Origin checks stop web pages but not other local processes, so the
-  pairing token is the real secret. It is issued only after you confirm the pairing code, and it is
-  stored with mode 0600.
+- **Extension relay.** Chrome starts the native host only for the extension id in the manifest's
+  `allowed_origins`, and the host talks to the daemon over a Unix socket with mode 0600. There is no
+  network port and no pairing secret. See [docs/adr/0010-native-messaging.md](docs/adr/0010-native-messaging.md).
 
 The full design is in [docs/adr/0006-safety-model.md](docs/adr/0006-safety-model.md) and
 [docs/adr/0009-unified-guarded-fail-closed.md](docs/adr/0009-unified-guarded-fail-closed.md).

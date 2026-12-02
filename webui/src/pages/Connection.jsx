@@ -1,29 +1,47 @@
-/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, pairing. */
+/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup. */
 (function () {
   const { Button, Badge, StatusBadge, Card, Field, Input, Seg, Empty, PageHead } = window.BA.ui;
   const { fmtAgo } = window.BA.view;
 
-  function Pairing({ api, toast }) {
-    const [code, setCode] = React.useState('');
-    const [busy, setBusy] = React.useState(false);
-    const [error, setError] = React.useState(null);
-    const pair = async (e) => {
-      e.preventDefault();
-      setBusy(true);
-      setError(null);
-      try { await api.pair(code.trim().toUpperCase()); toast('extension paired'); setCode(''); } catch (err) { setError(err.message); }
-      setBusy(false);
+  function CopyCommand({ cmd, toast }) {
+    const copy = async () => {
+      try { await navigator.clipboard.writeText(cmd); toast('copied'); } catch (e) { toast('copy failed', 'danger'); }
     };
     return (
-      <form onSubmit={pair} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-        <div style={{ flex: '0 1 220px' }}>
-          <Field label="Pairing code" error={error} hint="shown in the extension popup">
-            <Input mono value={code} onChange={(e) => setCode(e.target.value)} placeholder="ABCD-1234" autoComplete="off" maxLength={9} style={{ letterSpacing: '0.12em', textTransform: 'uppercase' }} />
-          </Field>
-        </div>
-        <Button variant="primary" type="submit" disabled={busy || code.trim().length < 8} style={{ marginTop: 22 }}>{busy ? 'Pairing…' : 'Pair'}</Button>
-      </form>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <code className="ba-well mono" style={{ padding: '6px 10px', fontSize: 'var(--fs-sm)' }}>{cmd}</code>
+        <Button size="sm" onClick={copy}>Copy</Button>
+      </div>
     );
+  }
+
+  function Extension({ ext, status, toast }) {
+    if (status === 'connected') {
+      return (
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <Badge tone="ok">Connected</Badge>
+          {ext && ext.version && <span className="mono" style={{ fontSize: 'var(--fs-micro)', color: 'var(--text-lo)' }}>v{ext.version} · seen {fmtAgo(ext.last_seen)}</span>}
+        </div>
+      );
+    }
+    if (status === 'not_set_up') {
+      return (
+        <div className="ba-grid" style={{ gap: 8 }}>
+          <Badge tone="warn">Not set up</Badge>
+          <CopyCommand cmd="bagent setup" toast={toast} />
+          <div className="ba-hint">then load the extension</div>
+        </div>
+      );
+    }
+    if (status === 'waiting') {
+      return (
+        <div className="ba-grid" style={{ gap: 8 }}>
+          <Badge tone="warn">Waiting for the extension</Badge>
+          <div className="ba-hint">open Chrome and click the Druzhe icon</div>
+        </div>
+      );
+    }
+    return <Badge tone="danger">Disconnected</Badge>;
   }
 
   function Connection({ api, live, toast }) {
@@ -34,11 +52,6 @@
       if (mode === c.mode) return;
       setBusy(true);
       try { await api.setConnectionMode(mode); } catch (e) { toast(e.message, 'danger'); }
-      setBusy(false);
-    };
-    const forget = async () => {
-      setBusy(true);
-      try { await api.unpair(); toast('pairing forgotten'); } catch (e) { toast(e.message, 'danger'); }
       setBusy(false);
     };
     const attach = async (id) => {
@@ -65,19 +78,9 @@
             ) : (
               <div className="ba-grid" style={{ gap: 12 }}>
                 <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-mid)' }}>
-                  Uses the sideloaded browser-agent extension. Chrome shows a debugging banner on attached tabs.
+                  Uses the Druzhe extension through native messaging. Chrome shows a debugging banner on attached tabs.
                 </div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <Badge tone={c.extension && c.extension.paired ? 'ok' : 'warn'}>{c.extension && c.extension.paired ? 'paired' : 'not paired'}</Badge>
-                  {c.extension && c.extension.version && <span className="mono" style={{ fontSize: 'var(--fs-micro)', color: 'var(--text-lo)' }}>v{c.extension.version} · seen {fmtAgo(c.extension.last_seen)}</span>}
-                </div>
-                {(c.pairing_required || !(c.extension && c.extension.paired)) && <Pairing api={api} toast={toast} />}
-                {c.extension && c.extension.paired && (
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <Button size="sm" onClick={forget} disabled={busy}>Forget pairing</Button>
-                    <span className="ba-hint">after reinstalling the extension, so it can pair again</span>
-                  </div>
-                )}
+                <Extension ext={c.extension} status={c.status} toast={toast} />
               </div>
             )}
           </Card>

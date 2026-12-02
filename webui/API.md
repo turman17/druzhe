@@ -41,8 +41,6 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref) |
 | GET | `/api/connection` | | `Connection` |
 | PUT | `/api/connection` | `{ "mode": "auto_connect" \| "extension" }` | `Connection` |
-| POST | `/api/connection/pair` | `{ "code": "ABCD-1234" }` | `Connection` (400 on a bad code) |
-| POST | `/api/connection/unpair` | `{}` | `Connection` (forgets the extension's pairing token) |
 | POST | `/api/connection/tabs/{id}/attach` | `{}` | `Connection` |
 | GET | `/api/events` | | `text/event-stream` (below) |
 
@@ -73,8 +71,9 @@ Provider      { id, kind: "anthropic"|"openai"|"openrouter"|"ollama"|"gemini", b
                 // tiers.*: "auto" or "<provider id>/<model>"
 Allowlist     { default_origins: string[], ask_on_new_origin }
 Connection    { mode: "auto_connect"|"extension", status: ConnectionStatus, chrome: { version, endpoint } | null,
-                extension: { paired, version, last_seen } | null, pairing_required, tabs: Tab[] }
-ConnectionStatus "connected"|"connecting"|"disconnected"|"pairing"
+                extension: { connected, version, last_seen, host_installed } | null, tabs: Tab[] }
+ConnectionStatus "connected"|"connecting"|"disconnected"|"not_set_up"|"waiting"
+                 (extension mode: not_set_up = no native host manifest, waiting = installed but no link)
 Tab           { id, title, url, attached }
 ```
 

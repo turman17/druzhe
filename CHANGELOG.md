@@ -6,6 +6,15 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 The first v1 build. Not released yet.
 
+### Changed
+- The extension relay now uses Chrome native messaging (`com.druzhe.bridge`). Run `bagent setup` once, load the
+  extension, and it connects with no pairing. The dashboard Connection page shows Connected, Not set up
+  (with a copy button for `bagent setup`), Waiting for the extension, or Disconnected.
+
+### Removed
+- Pairing: TCP port 47321, Host/Origin checks, pairing codes, the HMAC challenge and the token file;
+  `bagent pair`/`unpair` and `POST /api/connection/pair` and `/unpair`.
+
 ### Added
 - Two run modes: host mode (`bagent mcp`, an MCP server for Claude Code, Claude Desktop, Codex and
   Gemini CLI) and standalone (`bagent run`, with your own API keys).
@@ -17,7 +26,7 @@ The first v1 build. Not released yet.
 - `bagent bench`: runs a task file N times (learn, then replay) and writes JSON and markdown cost reports.
 - Local dashboard (`bagent ui`): live run view with screencast and GIF recording, confirmations, flows,
   audit log, usage, settings and connection.
-- Connection by Chrome auto-connect (`DevToolsActivePort`) or by the MV3 extension relay with a pairing code.
+- Connection by Chrome auto-connect (`DevToolsActivePort`) or by the MV3 extension over native messaging.
 - Vault: `profile.toml` values as `{{profile.key}}` placeholders, bound to origins.
 - Append-only JSONL audit log.
 - Accessibility snapshots with durable refs, snapshot diffs, text read and an activity overlay.

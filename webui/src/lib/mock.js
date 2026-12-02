@@ -227,24 +227,10 @@
       ['PUT', /^\/api\/connection$/, (m, q, body) => {
         if (body.mode !== 'auto_connect' && body.mode !== 'extension') return err(400, 'mode must be auto_connect or extension');
         const c = { ...live.connection, mode: body.mode };
-        const paired = !!(c.extension && c.extension.paired);
-        c.pairing_required = body.mode === 'extension' && !paired;
-        c.status = c.pairing_required ? 'pairing' : 'connected';
+        const ext = c.extension || {};
+        c.status = body.mode === 'auto_connect' ? 'connected' : ext.connected ? 'connected' : ext.host_installed ? 'waiting' : 'not_set_up';
         emit('connection', c);
         return json(200, c);
-      }],
-      ['POST', /^\/api\/connection\/pair$/, (m, q, body) => {
-        if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/.test(String(body.code || '').trim().toUpperCase())) return err(400, 'bad pairing code');
-        const c = { ...live.connection, pairing_required: false, status: 'connected', extension: { paired: true, version: '0.1.0', last_seen: now() } };
-        emit('connection', c);
-        return json(200, c);
-      }],
-      ['POST', /^\/api\/connection\/unpair$/, () => {
-        const c = live.connection;
-        const next = { ...c, extension: c.extension && { ...c.extension, paired: false }, pairing_required: c.mode === 'extension' };
-        if (next.pairing_required) next.status = 'pairing';
-        emit('connection', next);
-        return json(200, next);
       }],
       ['POST', /^\/api\/connection\/tabs\/([^/]+)\/attach$/, (m) => {
         const c = live.connection;

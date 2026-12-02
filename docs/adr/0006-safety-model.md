@@ -1,6 +1,6 @@
 # 0006: Safety model
 
-Date: 2026-12-01 · Status: accepted
+Date: 2026-12-01 · Status: accepted (superseded in part by 0010: the extension relay trust model)
 
 ## Context
 Prompt injection is unsolved, with a 28-93% attack success rate across products. The agent acts in the user's logged-in browser.
