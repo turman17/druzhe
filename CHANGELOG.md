@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+The first v1 build. Not released yet.
+
+### Added
+- Two run modes: host mode (`bagent mcp`, an MCP server for Claude Code, Claude Desktop, Codex and
+  Gemini CLI) and standalone (`bagent run`, with your own API keys).
+- MCP tools: tabs, attach, navigate, snapshot, act, read, wait, flow_list, flow_run, flow_heal,
+  flow_save, record_start, record_stop, web_search, web_read.
+- Standalone agent: a top-tier planner, a single-action executor, a verifier, and per-tier routing
+  that escalates to vision.
+- Flows in SQLite: record, zero-LLM replay, per-step heal saved as a new version, JSON export and import.
+- `bagent bench`: runs a task file N times (learn, then replay) and writes JSON and markdown cost reports.
+- Local dashboard (`bagent ui`): live run view with screencast and GIF recording, confirmations, flows,
+  audit log, usage, settings and connection.
+- Connection by Chrome auto-connect (`DevToolsActivePort`) or by the MV3 extension relay with a pairing code.
+- Vault: `profile.toml` values as `{{profile.key}}` placeholders, bound to origins.
+- Append-only JSONL audit log.
+- Accessibility snapshots with durable refs, snapshot diffs, text read and an activity overlay.
+- Fetchira-backed `web_search` and `web_read`.
+- Fixture sites and `scripts/e2e.sh`, which covers CLI scenarios and optional host mode.
+
+### Security
+Hardening from three review waves. The findings are tracked as tasks X1 to X6 in `docs/plans/v1.md`.
+
+Review wave 1 (X1, X2):
+- Replay and heals are judged by the guard. The classifier fails closed: unknown focus, uploads,
+  unnamed refs and Enter in a form field all ask.
+- An irreversible action is never re-run once it was approved or may have run. Heals keep the flag.
+- Flow var values cannot inject `{{profile}}` placeholders.
+- Extension pairing uses challenge-response and runs one at a time. Tokens are redacted from logs.
+- Uploads are limited to `[guard] upload_dirs`. Resolved vault values stay out of error messages.
+
+Review wave 2 (X3, X4):
+- One `Guarded` path for CLI, MCP, dashboard and agent (ADR 0009).
+- The classifier judges the element on the page at act time, not the name a caller gave it.
+- Typing a newline counts as Enter.
+- Vault keys never resolve in a navigation. A key bound to origins asks once per new site.
+- The allowlist refuses non-http(s) URLs, `about:blank` aside.
+- The agent cannot reach the dashboard or relay ports.
+- The extension keeps its token only after the popup's code matches.
+- One action mutex, and refs from an older snapshot are refused. `flow_save` will not overwrite a
+  flow without its version.
+- Confirmations never fall back to a terminal prompt when the daemon is detached.
+
+Review wave 3 (X5, X6):
+- `attach` accepts only loopback WebSocket URLs.
+- Vault values are masked back to placeholders in all page output.
+- The classifier covers form-submit buttons and more verbs.
+- Approved acts never re-run. Cancelling a run while a confirmation is open stops it.
+- The untrusted-content fence applies everywhere, and `web_read` goes through the guard.
+- The audit log is created with mode 0600.
+- Config is reloaded live, and usage is logged on every exit.
+- The relay surfaces bind errors, and an unconfirmed pairing token is dropped.
