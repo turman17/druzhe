@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Connection, type PortLike } from "../src/connection";
 import { view, type PopupState } from "../src/view";
 
-const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 0, anyTab: false };
+const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 0, anyTab: false, approvals: [] };
 const FORBIDDEN = "Access to the specified native messaging host is forbidden.";
 const NOT_FOUND = "Specified native messaging host not found.";
 

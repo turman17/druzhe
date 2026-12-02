@@ -1,5 +1,6 @@
 // Thin DOM layer: asks the service worker for state, renders view(state), forwards clicks.
 
+import { approvalKey } from "./approvals";
 import type { PopupRequest } from "./background";
 import { view, type Body, type PopupState, type TabRow } from "./view";
 
@@ -98,7 +99,25 @@ function body(b: Body, currentTabId?: number): Node[] {
         act("Attach this tab", "primary", { kind: "attach_tab", tabId: currentTabId ?? -1 }, !b.canAttach),
         anyTab(b.anyTab),
       ];
+    case "approval":
+      return approval(b);
   }
+}
+
+function approval(b: Extract<Body, { kind: "approval" }>): Node[] {
+  const deny = act("Deny", "secondary", { kind: "answer", id: b.id, approve: false });
+  deny.id = "deny";
+  const approve = act("Approve", "primary", { kind: "answer", id: b.id, approve: true });
+  approve.id = "approve";
+  for (const button of [deny, approve]) button.addEventListener("click", () => ((deny.disabled = true), (approve.disabled = true)));
+  return [
+    el("h1", {}, "Needs approval", ...(b.position !== undefined ? [el("span", { className: "position" }, b.position)] : [])),
+    el("p", { className: "summary" }, b.summary),
+    el("dl", {}, row("Origin", b.origin), row("Why", b.reason)),
+    ...(b.keys.length > 0 ? [el("ul", { className: "chips", ariaLabel: "Profile values it fills" }, ...b.keys.map((k) => el("li", { className: "chip" }, k)))] : []),
+    el("div", { className: "actions" }, deny, approve),
+    el("p", { className: "note" }, "Enter denies · ⌘/Ctrl+Enter approves"),
+  ];
 }
 
 function tabRow(t: TabRow): HTMLElement {
@@ -127,6 +146,9 @@ function anyTab(on: boolean): HTMLElement {
   );
 }
 
+/** The approval on screen, so Deny takes focus once per new request and not on every refresh. */
+let shown: number | undefined;
+
 function render(s: PopupState, currentTabId?: number): void {
   const m = view(s, currentTabId);
   const pill = $("pill");
@@ -139,13 +161,25 @@ function render(s: PopupState, currentTabId?: number): void {
   // Keep keyboard focus on the same control across a re-render.
   const focused = main.contains(document.activeElement) ? (document.activeElement as HTMLElement).textContent : undefined;
   main.replaceChildren(...body(m.body, currentTabId), el("p", { className: "error", role: "alert" }, error));
-  if (focused) [...main.querySelectorAll("button")].find((b) => b.textContent === focused)?.focus();
+  const id = m.body.kind === "approval" ? m.body.id : undefined;
+  if (id !== undefined && id !== shown) $("deny").focus();
+  else if (focused) [...main.querySelectorAll("button")].find((b) => b.textContent === focused)?.focus();
+  shown = id;
 
   const dash = $<HTMLAnchorElement>("dashboard");
   dash.hidden = m.dashboardUrl === undefined;
   dash.href = m.dashboardUrl ?? "#";
   $("version").textContent = m.version;
 }
+
+document.addEventListener("keydown", (e) => {
+  const choice = approvalKey(e);
+  const button = choice && document.getElementById(choice);
+  if (!(button instanceof HTMLButtonElement) || button.disabled) return;
+  // Without this, Enter on a focused Approve would click it as well as deny.
+  e.preventDefault();
+  button.click();
+});
 
 chrome.runtime.onMessage.addListener((msg: { kind?: string }) => {
   if (msg.kind === "state_changed") void request({ kind: "get_state" });

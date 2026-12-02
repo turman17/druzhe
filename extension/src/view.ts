@@ -1,5 +1,6 @@
 // Pure popup model: PopupState in, what to show out. popup.ts only turns this into DOM.
 
+import type { Approval } from "./approvals";
 import type { ConnStatus } from "./connection";
 import type { Owner } from "./router";
 
@@ -26,6 +27,8 @@ export interface PopupState {
   anyTab: boolean;
   /** Epoch ms when the daemon link last went down. */
   lastSeen?: number;
+  /** Waiting for the user, oldest first. */
+  approvals: Approval[];
 }
 
 export type Tone = "ok" | "warn" | "danger" | "signal" | "neutral";
@@ -34,7 +37,19 @@ export type Body =
   | { kind: "connecting" }
   | { kind: "setup"; command: string; reason?: string }
   | { kind: "offline"; command: string; lastSeen?: string }
-  | { kind: "connected"; rows: [string, string][]; tabs: TabRow[]; anyTab: boolean; canAttach: boolean };
+  | { kind: "connected"; rows: [string, string][]; tabs: TabRow[]; anyTab: boolean; canAttach: boolean }
+  | {
+      kind: "approval";
+      id: number;
+      summary: string;
+      origin: string;
+      reason: string;
+      keys: string[];
+      /** "1 of N" when more than one waits. */
+      position?: string;
+      /** Deny is focused, so a stray Enter never approves. */
+      focus: "deny";
+    };
 
 export interface TabRow {
   id: number;
@@ -75,6 +90,25 @@ export function view(s: PopupState, currentTabId?: number): ViewModel {
         body: { kind: "offline", command: "bagent ui", ...(s.lastSeen !== undefined && { lastSeen: clock(s.lastSeen) }) },
       };
     case "connected": {
+      const [first] = s.approvals;
+      if (first !== undefined) {
+        const n = s.approvals.length;
+        return {
+          ...base,
+          pill: { tone: "warn", label: "Needs approval" },
+          announce: `Needs approval: ${first.summary}`,
+          body: {
+            kind: "approval",
+            id: first.id,
+            summary: first.summary,
+            origin: first.origin,
+            reason: first.reason,
+            keys: first.keys,
+            ...(n > 1 && { position: `1 of ${n}` }),
+            focus: "deny",
+          },
+        };
+      }
       const { attached } = s;
       return {
         ...base,

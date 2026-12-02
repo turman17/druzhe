@@ -1,0 +1,125 @@
+import { describe, expect, it } from "vitest";
+import { Approvals, approvalKey, indicator } from "../src/approvals";
+import type { RelayMsg } from "../src/protocol";
+import { view, type PopupState } from "../src/view";
+
+const ask = (id: number, extra: Partial<Extract<RelayMsg, { type: "confirm_ask" }>> = {}): Extract<RelayMsg, { type: "confirm_ask" }> => ({
+  type: "confirm_ask",
+  id,
+  summary: `click "Publish ${id}"`,
+  origin: "https://x.test",
+  reason: "publishes",
+  expires_at: 2_000,
+  ...extra,
+});
+
+function setup() {
+  const sent: RelayMsg[] = [];
+  let changes = 0;
+  const a = new Approvals((m) => sent.push(m), () => changes++);
+  return { a, sent, changes: () => changes };
+}
+
+describe("Approvals", () => {
+  it("queues asks in arrival order and ignores a repeated id", () => {
+    const { a, changes } = setup();
+    a.ask(ask(1, { keys: ["{{profile.email}}"] }));
+    a.ask(ask(2));
+    a.ask(ask(1));
+    expect(a.list.map((p) => p.id)).toEqual([1, 2]);
+    expect(a.list[0]).toEqual({ id: 1, summary: 'click "Publish 1"', origin: "https://x.test", reason: "publishes", keys: ["{{profile.email}}"], expiresAt: 2_000 });
+    expect(a.list[1].keys).toEqual([]);
+    expect(changes()).toBe(2);
+  });
+
+  it("sends an answer once and drops the request", () => {
+    const { a, sent } = setup();
+    a.ask(ask(1));
+    expect(a.answer(1, true)).toBe(true);
+    expect(a.answer(1, false)).toBe(false);
+    expect(sent).toEqual([{ type: "confirm_answer", id: 1, approve: true }]);
+    expect(a.list).toEqual([]);
+  });
+
+  it("never answers an id it was not asked", () => {
+    const { a, sent } = setup();
+    a.ask(ask(1));
+    expect(a.answer(7, true)).toBe(false);
+    expect(sent).toEqual([]);
+    expect(a.list).toHaveLength(1);
+  });
+
+  it("a cancel clears the request so a late answer sends nothing", () => {
+    const { a, sent, changes } = setup();
+    a.ask(ask(1));
+    a.ask(ask(2));
+    a.cancel(1);
+    expect(a.list.map((p) => p.id)).toEqual([2]);
+    expect(changes()).toBe(3);
+    expect(a.answer(1, true)).toBe(false);
+    a.cancel(9);
+    expect(changes()).toBe(3);
+    expect(sent).toEqual([]);
+  });
+
+  it("clear drops everything without answering", () => {
+    const { a, sent } = setup();
+    a.ask(ask(1));
+    a.ask(ask(2));
+    a.clear();
+    expect(a.list).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("indicator", () => {
+  it("shows the attention icon and a badge count while approvals wait", () => {
+    expect(indicator(0, 0)).toEqual({ icon: "idle", badge: "" });
+    expect(indicator(0, 2)).toEqual({ icon: "active", badge: "" });
+    expect(indicator(1, 0)).toEqual({ icon: "attention", badge: "1" });
+    expect(indicator(3, 1)).toEqual({ icon: "attention", badge: "3" });
+  });
+});
+
+describe("approvalKey", () => {
+  it("Enter denies, Cmd/Ctrl+Enter approves, other keys do nothing", () => {
+    expect(approvalKey({ key: "Enter", metaKey: false, ctrlKey: false })).toBe("deny");
+    expect(approvalKey({ key: "Enter", metaKey: true, ctrlKey: false })).toBe("approve");
+    expect(approvalKey({ key: "Enter", metaKey: false, ctrlKey: true })).toBe("approve");
+    expect(approvalKey({ key: "a", metaKey: true, ctrlKey: false })).toBeUndefined();
+    expect(approvalKey({ key: "Escape", metaKey: false, ctrlKey: false })).toBeUndefined();
+  });
+});
+
+describe("view with approvals", () => {
+  const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 1, anyTab: false, approvals: [] };
+  const pending = (id: number, keys: string[] = []) => ({ id, summary: `click "Publish ${id}"`, origin: "https://x.test", reason: "publishes", keys, expiresAt: 2_000 });
+
+  it("shows the first pending approval with Deny as the default", () => {
+    const m = view({ ...base, approvals: [pending(4, ["{{profile.email}}"])] });
+    expect(m.pill).toEqual({ tone: "warn", label: "Needs approval" });
+    expect(m.announce).toBe('Needs approval: click "Publish 4"');
+    expect(m.body).toEqual({
+      kind: "approval",
+      id: 4,
+      summary: 'click "Publish 4"',
+      origin: "https://x.test",
+      reason: "publishes",
+      keys: ["{{profile.email}}"],
+      focus: "deny",
+    });
+  });
+
+  it("shows 1 of N when several wait", () => {
+    const m = view({ ...base, approvals: [pending(4), pending(5), pending(6)] });
+    expect(m.body).toMatchObject({ kind: "approval", id: 4, position: "1 of 3" });
+  });
+
+  it("goes back to the tabs when nothing waits", () => {
+    expect(view(base).body.kind).toBe("connected");
+  });
+
+  it("ignores approvals while not connected", () => {
+    expect(view({ ...base, status: "offline", approvals: [pending(4)] }).body.kind).toBe("offline");
+  });
+});
