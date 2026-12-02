@@ -22,6 +22,9 @@ export type RelayMsg =
   | { type: "attach"; tab_id: number }
   | { type: "attached"; tab_id: number }
   | { type: "detached"; tab_id?: number; reason: string }
+  | { type: "welcome"; mode: string; dashboard_url?: string }
+  | { type: "host_status"; daemon: boolean }
+  | { type: "error"; message: string }
   | { type: "ping" }
   | { type: "pong" }
   | { type: "detach" }
@@ -84,6 +87,14 @@ export function parseMsg(text: string): RelayMsg {
     }
     case "detach":
       return { type: "detach" };
+    case "welcome": {
+      const dashboard_url = optStr(o, "dashboard_url");
+      return { type: "welcome", mode: str(o, "mode"), ...(dashboard_url !== undefined && { dashboard_url }) };
+    }
+    case "host_status":
+      return { type: "host_status", daemon: typeof o.daemon === "boolean" ? o.daemon : fail("daemon must be a boolean") };
+    case "error":
+      return { type: "error", message: str(o, "message") };
     case "ping":
       return { type: "ping" };
     case "pong":

@@ -66,6 +66,23 @@ pub enum RelayMsg {
         tab_id: Option<i64>,
         reason: String,
     },
+    /// Daemon -> extension, right after `Hello`: what is serving it (`daemon`, `ui`, `mcp`)
+    /// and, for the dashboard, its URL for the popup's "Open dashboard" link.
+    Welcome {
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dashboard_url: Option<String>,
+    },
+    /// Native host -> extension: whether a daemon is reachable on the local socket. The host
+    /// keeps the Chrome port open and polls while none is (`daemon: false`).
+    HostStatus {
+        daemon: bool,
+    },
+    /// Extension -> daemon: a request (`ListTabs`, `Attach`) failed; answers it instead of
+    /// leaving the daemon to time out.
+    Error {
+        message: String,
+    },
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
     Pong,
@@ -181,6 +198,31 @@ mod tests {
                 reason: "canceled_by_user".into(),
             },
             json!({"type": "detached", "tab_id": 7, "reason": "canceled_by_user"}),
+        );
+        rt(
+            RelayMsg::Welcome {
+                mode: "ui".into(),
+                dashboard_url: Some("http://127.0.0.1:3100/#token=t".into()),
+            },
+            json!({"type": "welcome", "mode": "ui",
+                   "dashboard_url": "http://127.0.0.1:3100/#token=t"}),
+        );
+        rt(
+            RelayMsg::Welcome {
+                mode: "daemon".into(),
+                dashboard_url: None,
+            },
+            json!({"type": "welcome", "mode": "daemon"}),
+        );
+        rt(
+            RelayMsg::HostStatus { daemon: false },
+            json!({"type": "host_status", "daemon": false}),
+        );
+        rt(
+            RelayMsg::Error {
+                message: "tabs: boom".into(),
+            },
+            json!({"type": "error", "message": "tabs: boom"}),
         );
         rt(RelayMsg::Ping, json!({"type": "ping"}));
         rt(RelayMsg::Pong, json!({"type": "pong"}));
