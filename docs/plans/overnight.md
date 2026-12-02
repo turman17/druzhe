@@ -19,7 +19,7 @@ If usage limits stop the session, resume from the first unchecked step here
 - [x] code-reviewer over the whole of feat/v1 (not only the last diff): security, correctness, fake
       tests, spec coverage of docs/specs/v1.md acceptance criteria.
 - [x] Route findings to fix tasks; fix highs before anything else; verify green.
-- [ ] /simplify pass and docs (README, CHANGELOG, ADRs if a decision changed).
+- [x] /simplify pass and docs (README, CHANGELOG, ADRs if a decision changed).
 
 ## 3. Name (Nadsat-style Ukrainian)
 In A Clockwork Orange, Nadsat takes Slavic words and spells them in Latin letters: "droog" from друг
