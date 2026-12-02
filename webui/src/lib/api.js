@@ -198,6 +198,7 @@
       saveSettings: (s) => request('PUT', '/api/settings', s),
       learned: () => request('GET', '/api/learned'),
       forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
+      attention: () => request('GET', '/api/attention'),
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),

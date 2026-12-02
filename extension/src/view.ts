@@ -1,6 +1,7 @@
 // Pure popup model: PopupState in, what to show out. popup.ts only turns this into DOM.
 
 import type { Approval } from "./approvals";
+import type { Attention } from "./attention";
 import type { ConnStatus } from "./connection";
 import type { Owner } from "./router";
 
@@ -29,6 +30,8 @@ export interface PopupState {
   lastSeen?: number;
   /** Waiting for the user, oldest first. */
   approvals: Approval[];
+  /** Human checks waiting for the user, oldest first. */
+  attention: Attention[];
 }
 
 export type Tone = "ok" | "warn" | "danger" | "signal" | "neutral";
@@ -38,6 +41,7 @@ export type Body =
   | { kind: "setup"; command: string; reason?: string }
   | { kind: "offline"; command: string; lastSeen?: string }
   | { kind: "connected"; rows: [string, string][]; tabs: TabRow[]; anyTab: boolean; canAttach: boolean }
+  | { kind: "attention"; id: number; site: string; message: string; tabId: number | null }
   | {
       kind: "approval";
       id: number;
@@ -110,6 +114,15 @@ export function view(s: PopupState, currentTabId?: number): ViewModel {
             ...(n > 1 && { position: `1 of ${n}` }),
             focus: "deny",
           },
+        };
+      }
+      const [check] = s.attention;
+      if (check !== undefined) {
+        return {
+          ...base,
+          pill: { tone: "warn", label: "Needs you" },
+          announce: `Needs you: solve the check on ${check.site}`,
+          body: { kind: "attention", id: check.id, site: check.site, message: check.message, tabId: check.tabId },
         };
       }
       const { attached } = s;

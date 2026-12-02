@@ -26,6 +26,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/runs/current/screencast` | | `text/event-stream` of `frame` events (below) |
 | GET | `/api/runs/{id}/screenshot` | | `image/jpeg`: the newest live-view frame seen during the run (up to 5s after it ended); 404 if none |
 | GET | `/api/runs/{id}/recording` | | `image/gif` from `data_dir/recordings/<id>.gif`; 404 if none, 400 for an id outside `[A-Za-z0-9_.-]` |
+| GET | `/api/attention` | | `Attention \| null` (a human check the user must solve in a tab) |
 | GET | `/api/confirmations` | | `Confirmation[]` (pending only, oldest first) |
 | POST | `/api/confirmations/{id}` | `{ "decision": "approve" \| "deny", "remember"?: "allow" \| "ask" }` | `{ "id", "decision" }` (`remember` saves a per-site choice for the element) |
 | GET | `/api/flows` | | `FlowSummary[]` |
@@ -91,6 +92,8 @@ Standard SSE (`event:` + one JSON `data:` line). Sent with the Bearer header, so
 | `run_status` | `{ run_id, status, totals, snapshot?, has_screenshot? }` (also sent when a run starts) |
 | `confirmation` | `Confirmation` (new pending item) |
 | `confirmation_resolved` | `{ id, decision: "approve"\|"deny"\|"expired" }` |
+| `attention` | `Attention` (`{ id, kind: "captcha", site, message, tab_id }`) |
+| `attention_resolved` | `{ id }` |
 | `connection` | `Connection` |
 
 ## Live view (`GET /api/runs/current/screencast`)

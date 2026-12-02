@@ -111,6 +111,18 @@
     );
   }
 
+  // A human check (CAPTCHA) the agent cannot pass: the user solves it in the tab, the run goes on by itself.
+  function AttentionBanner({ attention }) {
+    if (!attention) return null;
+    return (
+      <div className="ba-well" role="status" style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', marginBottom: 16, borderColor: 'var(--border-accent)' }}>
+        <span className="ba-dot" data-tone="warn" data-pulse="" />
+        <span>Druzhe needs you: solve the check on <strong>{attention.site}</strong>. It continues by itself.</span>
+        <a className="ba-btn primary sm" href={`https://${attention.site}`} target="_blank" rel="noreferrer" style={{ marginLeft: 'auto' }}>Open {attention.site}</a>
+      </div>
+    );
+  }
+
   function LiveRun({ api, live, go, toast }) {
     const run = live.run;
     const [stopping, setStopping] = React.useState(false);
@@ -118,6 +130,7 @@
       return (
         <div className="ba-page">
           <PageHead title="Live run" sub="nothing running" />
+          <AttentionBanner attention={live.attention} />
           <RecentRuns api={api} go={go} />
         </div>
       );
@@ -137,6 +150,7 @@
           {active && <Button variant="danger" onClick={stop} disabled={stopping}>❚❚ {stopping ? 'Stopping…' : 'Stop run'}</Button>}
         </PageHead>
 
+        <AttentionBanner attention={live.attention} />
         {pending > 0 && (
           <div className="ba-well" style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', marginBottom: 16, borderColor: 'var(--border-accent)' }}>
             <span className="ba-dot" data-tone="warn" data-pulse="" />

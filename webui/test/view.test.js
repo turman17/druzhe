@@ -86,6 +86,10 @@ test('applyEvent updates live state immutably', () => {
   const s4 = v.applyEvent(s3, 'confirmation', { id: 'c1' });
   assert.equal(v.applyEvent(s4, 'confirmation', { id: 'c1' }).confirmations.length, 1);
   assert.equal(v.applyEvent(s4, 'confirmation_resolved', { id: 'c1', decision: 'deny' }).confirmations.length, 0);
+  const a1 = v.applyEvent(s4, 'attention', { id: 7, kind: 'captcha', site: 'shop.test', message: 'm', tab_id: 3 });
+  assert.equal(a1.attention.site, 'shop.test');
+  assert.equal(v.applyEvent(a1, 'attention_resolved', { id: 8 }), a1);
+  assert.equal(v.applyEvent(a1, 'attention_resolved', { id: 7 }).attention, null);
   assert.deepEqual(v.applyEvent(s4, 'connection', { status: 'connected' }).connection, { status: 'connected' });
   assert.equal(v.applyEvent(s4, 'unknown', {}), s4);
 });

@@ -122,3 +122,10 @@ test('mock times are rebased to now', async () => {
   assert.ok(age >= 100 && age < 200, `age ${age}`);
   assert.equal(fixtures.run.started_at, 1764590400); // fixtures themselves untouched
 });
+
+test('attention: null by default, served when a fixture raises one', async () => {
+  assert.equal(await client().attention(), null);
+  const att = { id: 1, kind: 'captcha', site: 'shop.test', message: 'Solve the check', tab_id: 3 };
+  const api = createClient({ fetch: createMockFetch({ ...fixtures, attention: att }, { stepMs: 0 }) });
+  assert.deepEqual(await api.attention(), att);
+});

@@ -73,9 +73,10 @@ export function rememberFor(choice: Remember | undefined, approve: boolean): Rem
 
 export type IconName = "idle" | "active" | "attention";
 
-/** The toolbar icon and badge text for this many waiting approvals and attached tabs. */
-export function indicator(pending: number, attached: number): { icon: IconName; badge: string } {
+/** The toolbar icon and badge text for this many waiting approvals, human checks and attached tabs. Approvals win the count. */
+export function indicator(pending: number, attached: number, checks = 0): { icon: IconName; badge: string } {
   if (pending > 0) return { icon: "attention", badge: String(pending) };
+  if (checks > 0) return { icon: "attention", badge: "!" };
   return { icon: attached > 0 ? "active" : "idle", badge: "" };
 }
 
