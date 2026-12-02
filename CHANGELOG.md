@@ -7,12 +7,22 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 The first v1 build. Not released yet.
 
 ### Added
+- Approve from the popup: a gated action turns the Druzhe icon amber with a count, and the popup shows
+  the action, site, reason and profile keys. Deny is the default (Enter); approve with Cmd/Ctrl+Enter. Every
+  channel is asked at once (popup, dashboard, Claude, macOS dialog) and the first answer wins.
+- Watch Claude-driven runs on the dashboard: `bagent ui` next to a running `bagent mcp` serves the dashboard
+  from that session, and `bagent mcp` takes over an open dashboard on the same address.
+- Multi-tab flows: `tab_open`/`tab_switch`/`tab_close` are saved as `open_tab`/`switch_tab`/`close_tab`
+  steps with tab aliases, and `flow_run` replays them in new tabs with no model calls.
 - Multi-tab: the agent opens its own tabs in a "Druzhe" tab group and switches between them (MCP
   `tab_open`, `tab_switch`, `tab_close`; CLI `bagent tab open|switch|close`). Your tabs are used only
   when attached from the popup or with **Any tab** on (`[chrome] any_tab` in direct mode). The popup
   lists the tabs Druzhe can use. `bagent setup --host claude|codex|gemini` registers the MCP server.
 
 ### Fixed
+- An approved click on a covered element was reported as "may have run"; it is now "refused" (nothing ran).
+- After `bagent mcp` took over from the dashboard, the first call failed before the extension relinked.
+- In direct mode the MCP `attach{tab}` tool could pick a user tab without `[chrome] any_tab`.
 - An attach to the tab the extension already held never answered, so the daemon timed out.
 - `bagent tabs` failed when no tab was allowed, because it attached one before listing.
 - The popup no longer hangs on a blank "Connecting" when Chrome refuses the native host.

@@ -84,6 +84,13 @@ change it. It closes only tabs it opened. For open-ended requests it reports wha
 which items to start, and it always asks before publishing, sending, submitting, paying or deleting.
 In direct mode (no extension) the same rule comes from `[chrome] any_tab` in the config.
 
+### Approvals and watching
+
+Before anything irreversible (publish, submit, send, pay, delete) Druzhe asks you. The Druzhe icon turns
+amber and the popup shows what it wants to do. You can also answer on the dashboard, in Claude, or in the
+macOS dialog. The first answer counts and the others close. To watch a run that Claude drives, run
+`bagent ui` while the session is open: the dashboard comes from that session (live view, steps, approvals).
+
 ### Tools
 
 | Tool | What it does |

@@ -82,7 +82,7 @@ checkout (rebuilt after the merges).
 - [x] **F (S), contract.** Confirm messages in core `relay.rs`, `protocol.ts` and the fixture; tab
   variants in core `Action` (`action.rs`), with a `_`/explicit arm in each exhaustive match so the
   workspace builds.
-- [ ] **A (L), hub and dashboard.**
+- [x] **A (L), hub and dashboard.**
   - Files: `crates/guard/src/confirm.rs`, `crates/cli/src/{confirm,ui,daemon,api,commands,main}.rs`,
     `crates/relay/**`, and in `crates/cli/src/mcp.rs` only `claim_socket`, `run`, `answer_confirms`
     and `decide`. Also the direct-mode attach fix in `service.rs::connect`.
@@ -93,7 +93,7 @@ checkout (rebuilt after the merges).
     - `UiStart` from a client;
     - mcp taking over from ui and keeping the token;
     - direct attach refused without any_tab.
-- [ ] **B (L), multi-tab flows.**
+- [x] **B (L), multi-tab flows.**
   - Files: `crates/flow/**`, `crates/guard/src/{classify,allowlist,guarded}.rs`,
     `crates/cli/src/{service,run}.rs` (except connect), and in `crates/cli/src/mcp.rs` only
     `enter_tab`, `do_tab_close`, `flow_save` and recording.
@@ -102,11 +102,11 @@ checkout (rebuilt after the merges).
     - the allowlist on `OpenTab`;
     - recording aliases in MCP;
     - a live `#[ignore]` direct-mode replay of a two-tab flow.
-- [ ] **C (M), extension.** `extension/**` except protocol.ts and the fixture.
+- [x] **C (M), extension.** `extension/**` except protocol.ts and the fixture.
   - The Needs-approval popup state, attention icon and badge, openPopup or notification, keyboard
     handling, answer and cancel handling.
   - Tests: view states, keyboard default, the answer sent once, a cancel clearing it, and the badge count.
-- [ ] **D (M), lead.**
+- [x] **D (M), lead.**
   - Merge and verify.
   - e2e: a popup approval answers a gated click (driven through the popup page over CDP); `bagent ui`
     while `bagent mcp` runs serves the dashboard; a two-tab flow replays with 0 LLM calls.
