@@ -1,17 +1,25 @@
 // Thin DOM layer: asks the service worker for state, renders view(state), forwards clicks.
 
 import type { PopupRequest } from "./background";
-import { view, type Body, type PopupState } from "./view";
+import { view, type Body, type PopupState, type TabRow } from "./view";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 let error = "";
 
 async function request(req: PopupRequest): Promise<void> {
-  const res = (await chrome.runtime.sendMessage(req)) as PopupState | { error: string };
-  if ("error" in res) {
-    error = res.error;
-    return request({ kind: "get_state" });
+  let res: PopupState | { error: string } | undefined;
+  try {
+    res = await chrome.runtime.sendMessage(req);
+  } catch (e) {
+    res = { error: e instanceof Error ? e.message : String(e) };
+  }
+  if (res === undefined || "error" in res) {
+    // Never leave a blank Connecting: say why the service worker did not answer.
+    error = res?.error ?? "The extension’s service worker did not answer.";
+    if (req.kind !== "get_state") return request({ kind: "get_state" });
+    $("body").replaceChildren(el("p", { className: "lead" }, "Can’t reach the extension’s service worker."), el("p", { className: "error", role: "alert" }, error));
+    return;
   }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   render(res, tab?.id);
@@ -31,10 +39,11 @@ function icon(name: string): HTMLElement {
   return el("span", { className: `icon ${name}`, ariaHidden: "true" });
 }
 
-function act(label: string, className: string, req: PopupRequest, disabled = false): HTMLButtonElement {
+function act(label: string, className: string, req: PopupRequest, disabled = false, ariaLabel?: string): HTMLButtonElement {
   return el("button", {
     className,
     disabled,
+    ...(ariaLabel !== undefined && { ariaLabel }),
     onclick: () => {
       error = "";
       void request(req);
@@ -64,6 +73,7 @@ function body(b: Body, currentTabId?: number): Node[] {
         el("h1", {}, "Set up the bridge"),
         el("p", { className: "lead" }, "Run this once in a terminal. The extension connects by itself afterwards."),
         command(b.command),
+        ...(b.reason !== undefined ? [el("p", { className: "note" }, `Chrome said: ${b.reason}`)] : []),
         act("Retry", "primary", { kind: "retry" }),
       ];
     case "offline":
@@ -74,23 +84,47 @@ function body(b: Body, currentTabId?: number): Node[] {
         ...(b.lastSeen !== undefined ? [el("dl", {}, row("Last seen", b.lastSeen))] : []),
         act("Retry", "primary", { kind: "retry" }),
       ];
-    case "idle":
+    case "connected":
       return [
         el("dl", {}, ...b.rows.map(([k, v]) => row(k, v))),
-        act("Attach this tab", "primary", { kind: "attach_tab", tabId: currentTabId ?? -1 }, !b.canAttach),
-        el("p", { className: "note" }, "Druzhe acts only in tabs you attach."),
-      ];
-    case "attached":
-      return [
         el(
-          "div",
-          { className: "tab" },
-          icon("globe"),
-          el("div", { className: "tab-text" }, el("p", { className: "tab-title" }, b.title), el("p", { className: "tab-origin" }, b.origin)),
+          "section",
+          { className: "tabs" },
+          el("h2", {}, "Tabs Druzhe can use"),
+          b.tabs.length > 0
+            ? el("ul", {}, ...b.tabs.map(tabRow))
+            : el("p", { className: "note" }, "None yet. Druzhe opens its own tabs, or you can attach this one."),
         ),
-        act("Detach tab", "secondary", { kind: "detach_tab" }),
+        act("Attach this tab", "primary", { kind: "attach_tab", tabId: currentTabId ?? -1 }, !b.canAttach),
+        anyTab(b.anyTab),
       ];
   }
+}
+
+function tabRow(t: TabRow): HTMLElement {
+  return el(
+    "li",
+    { className: "tab" },
+    icon("globe"),
+    el("div", { className: "tab-text" }, el("p", { className: "tab-title" }, t.title), el("p", { className: "tab-origin" }, t.host)),
+    el("span", { className: `badge ${t.badge === "Agent" ? "agent" : "user"}` }, t.badge),
+    act("×", "ghost small remove", { kind: "remove_tab", tabId: t.id }, false, t.remove),
+  );
+}
+
+function anyTab(on: boolean): HTMLElement {
+  const input = el("input", { type: "checkbox", role: "switch", checked: on, id: "any-tab" });
+  input.setAttribute("aria-describedby", "any-tab-note");
+  input.onchange = () => {
+    error = "";
+    void request({ kind: "set_any_tab", value: input.checked });
+  };
+  return el(
+    "div",
+    { className: "switch" },
+    el("label", { htmlFor: "any-tab" }, el("span", { className: "switch-label" }, "Any tab"), input),
+    el("p", { className: "note warn", id: "any-tab-note" }, "Druzhe can read and act in every tab you have open"),
+  );
 }
 
 function render(s: PopupState, currentTabId?: number): void {

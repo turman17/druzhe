@@ -5,7 +5,7 @@
   "description": "Lets the local bagent agent act in the Chrome tabs you attach, after you set it up with bagent setup.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAudUMgSd7O/V98n7kAX8aQltWVpbVJoRatCjzeF8Z++VeBguYQlpERLa7sUKoOdYyCCe8gNP3cUliJcss8PEg/yt5kESo19da05jdt/xasppfeETSZOSKGCBeIHrQoRyjA+RBPuNTlYGvTtwy4SlvkSOI2kteBGpGk6QKa0vNJeajkgqVy4nnIlemVvjuMZtK0kMzrmiL6BffxXByB9rnoqFV2N5EPHYQJ+IyVPgcvcT50MukeTAu0q+G+BLza/WF91WlMkBm8ivxhML89JuthEhFDK1H8ASDOnsmC4Bi1pNCcKn8nbFfmdG+vV7t3ekUkbkrOD9uzdXB7kBjuobPAwIDAQAB",
   "minimum_chrome_version": "125",
-  "permissions": ["debugger", "tabs", "nativeMessaging"],
+  "permissions": ["debugger", "tabs", "tabGroups", "nativeMessaging", "storage"],
   "icons": {
     "16": "icons/idle-16.png",
     "32": "icons/idle-32.png",

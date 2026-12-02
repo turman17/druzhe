@@ -1,11 +1,14 @@
 // Pure popup model: PopupState in, what to show out. popup.ts only turns this into DOM.
 
 import type { ConnStatus } from "./connection";
+import type { Owner } from "./router";
 
-export interface AttachedTab {
+/** A tab Druzhe may use: opened by the agent or attached by the user. */
+export interface UsableTab {
   id: number;
   title: string;
   url: string;
+  owner: Owner;
 }
 
 /** What the service worker tells the popup. */
@@ -15,7 +18,12 @@ export interface PopupState {
   /** From the daemon's welcome: "daemon", "ui" or "mcp". */
   mode?: string;
   dashboardUrl?: string;
-  tab?: AttachedTab;
+  /** Chrome's message for the last failed connect to the bridge. */
+  reason?: string;
+  tabs: UsableTab[];
+  /** How many tabs have the debugger attached, owned or not. */
+  attached: number;
+  anyTab: boolean;
   /** Epoch ms when the daemon link last went down. */
   lastSeen?: number;
 }
@@ -24,10 +32,18 @@ export type Tone = "ok" | "warn" | "danger" | "signal" | "neutral";
 
 export type Body =
   | { kind: "connecting" }
-  | { kind: "setup"; command: string }
+  | { kind: "setup"; command: string; reason?: string }
   | { kind: "offline"; command: string; lastSeen?: string }
-  | { kind: "idle"; rows: [string, string][]; canAttach: boolean }
-  | { kind: "attached"; title: string; origin: string };
+  | { kind: "connected"; rows: [string, string][]; tabs: TabRow[]; anyTab: boolean; canAttach: boolean };
+
+export interface TabRow {
+  id: number;
+  title: string;
+  host: string;
+  badge: "Agent" | "You";
+  /** The × closes an agent tab and releases a user tab. */
+  remove: string;
+}
 
 export interface ViewModel {
   pill: { tone: Tone; label: string };
@@ -49,7 +65,7 @@ export function view(s: PopupState, currentTabId?: number): ViewModel {
         ...base,
         pill: { tone: "warn", label: "Set up" },
         announce: "Set up needed",
-        body: { kind: "setup", command: "bagent setup" },
+        body: { kind: "setup", command: "bagent setup", ...(s.reason !== undefined && { reason: s.reason }) },
       };
     case "offline":
       return {
@@ -58,28 +74,30 @@ export function view(s: PopupState, currentTabId?: number): ViewModel {
         announce: "Daemon offline",
         body: { kind: "offline", command: "bagent ui", ...(s.lastSeen !== undefined && { lastSeen: clock(s.lastSeen) }) },
       };
-    case "connected":
-      if (s.tab !== undefined) {
-        return {
-          ...base,
-          pill: { tone: "signal", label: "Attached" },
-          announce: `Attached to ${s.tab.title || origin(s.tab.url)}`,
-          body: { kind: "attached", title: s.tab.title || s.tab.url, origin: origin(s.tab.url) },
-        };
-      }
+    case "connected": {
+      const { attached } = s;
       return {
         ...base,
-        pill: { tone: "ok", label: "Connected" },
-        announce: "Connected",
+        pill: attached > 0 ? { tone: "signal", label: "Attached" } : { tone: "ok", label: "Connected" },
+        announce: attached > 0 ? `Attached to ${attached} ${attached === 1 ? "tab" : "tabs"}` : "Connected",
         body: {
-          kind: "idle",
-          rows: [
-            ["Daemon", s.mode ?? "running"],
-            ["Attached tab", "none"],
-          ],
-          canAttach: currentTabId !== undefined,
+          kind: "connected",
+          rows: [["Daemon", s.mode ?? "running"]],
+          tabs: s.tabs.map((t) => {
+            const title = t.title || t.url;
+            return {
+              id: t.id,
+              title,
+              host: origin(t.url),
+              badge: t.owner === "agent" ? "Agent" : "You",
+              remove: t.owner === "agent" ? `Close ${title}` : `Release ${title}`,
+            };
+          }),
+          anyTab: s.anyTab,
+          canAttach: currentTabId !== undefined && !s.tabs.some((t) => t.id === currentTabId),
         },
       };
+    }
   }
 }
 
