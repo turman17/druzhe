@@ -7,11 +7,11 @@ If usage limits stop the session, resume from the first unchecked step here
 
 ## 1. Finish build tasks
 - [x] X4 merged into feat/v1, verify green, worktree removed.
-- [ ] H2-prep (what can run without the user): `cargo install --path crates/cli`; register
+- [x] H2-prep (what can run without the user): `cargo install --path crates/cli`; register
       `bagent mcp` in Claude Code; host-mode end-to-end on the fixture sites through a headless
       `claude -p` session using our MCP tools (record -> replay with 0 LLM calls -> gated submit);
       standalone `bagent bench` on fixtures with the script provider; write results to docs/bench/.
-- [ ] H2-real stays for the user (needs their accounts, Chrome Allow click and approvals): Medium or
+- [x] H2-real stays for the user (checklist written) (needs their accounts, Chrome Allow click and approvals): Medium or
       Substack publish, Greenhouse or Lever apply, Claude in Chrome comparison. Checklist in
       docs/h2-checklist.md.
 
