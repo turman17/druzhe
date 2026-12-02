@@ -640,7 +640,7 @@ async fn saved_allowlist_applies_without_a_restart() {
 
 #[tokio::test]
 async fn a_mode_change_says_it_needs_a_restart() {
-    // M5: the relay starts with the process, so a new Chrome mode applies after a restart.
+    // M5: the Chrome mode is read at startup, so a new one applies after a restart.
     let e = env("ui-restart").await;
     let c = get_ok(&e.app, "/api/connection").await;
     assert!(c.get("restart_required").is_none(), "{c}");
@@ -690,7 +690,15 @@ async fn a_withdrawn_confirmation_leaves_the_list_and_cannot_be_approved() {
 async fn connection_status_and_mode() {
     let e = env("ui-conn").await;
     let c = get_ok(&e.app, "/api/connection").await;
-    same_shape(&c, &mock("connection"), "Connection");
+    // The ext-v2 shape (docs/plans/ext-v2.status/brief.md); compare with webui/mock once it
+    // follows.
+    let shape = json!({
+        "mode": "auto_connect", "status": "connected", "chrome": null,
+        "extension": {"connected": false, "version": null, "last_seen": null, "host_installed": false},
+        "tabs": [],
+    });
+    same_shape(&c, &shape, "Connection");
+    assert!(c.get("pairing_required").is_none(), "{c}");
     assert_eq!(c["status"], "connected");
     let (s, c) = call(
         &e.app,
@@ -709,15 +717,10 @@ async fn connection_status_and_mode() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    // No relay in tests: a code cannot match anything.
-    let (s, v) = call(
-        &e.app,
-        "POST",
-        "/api/connection/pair",
-        Some(json!({"code": "ABCD-1234"})),
-    )
-    .await;
-    assert_eq!((s, v["error"].is_string()), (StatusCode::BAD_REQUEST, true));
+    for gone in ["/api/connection/pair", "/api/connection/unpair"] {
+        let (s, _) = call(&e.app, "POST", gone, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{gone}");
+    }
     let (s, _) = call(&e.app, "GET", "/api/runs/x/screenshot", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
@@ -860,27 +863,60 @@ async fn recordings_are_served_by_run_id() {
 }
 
 #[tokio::test]
-async fn forget_pairing_unpairs_the_extension() {
-    // M8: after the extension loses its token, the dashboard can reset pairing.
-    let dir = temp_dir("ui-unpair");
+async fn a_linked_extension_shows_connected_with_its_tabs() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = temp_dir("ui-link");
     let paths = Paths {
         config_dir: dir.join("c"),
         data_dir: dir.join("d"),
         runtime_dir: dir.join("r"),
     };
-    std::fs::create_dir_all(&paths.data_dir).unwrap();
-    std::fs::write(paths.relay_token(), r#"{"token":"t","extension_id":"x"}"#).unwrap();
-    let mut config = Config::default();
-    config.relay.port = 0;
-    let svc = Arc::new(Service::open(paths.clone(), config).await.unwrap());
+    let svc = Arc::new(Service::open(paths, Config::default()).await.unwrap());
+    // As `ui::run` does.
+    svc.set_ui_port(PORT);
     let ui = Ui::new(svc.clone(), svc.store(), TOKEN.into(), PORT);
     let app = ui.router();
     let c = get_ok(&app, "/api/connection").await;
-    assert_eq!(c["extension"]["paired"], true, "{c}");
-    let (s, c) = call(&app, "POST", "/api/connection/unpair", Some(json!({}))).await;
-    assert_eq!(s, StatusCode::OK, "{c}");
-    assert_eq!(c["extension"]["paired"], false, "{c}");
-    assert!(!paths.relay_token().exists());
+    assert_eq!(c["extension"]["connected"], false, "{c}");
+    assert_eq!(c["status"], "disconnected", "{c}");
+
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (r, w) = tokio::io::split(theirs);
+    let relay = svc.relay();
+    tokio::spawn(async move { relay.serve(r, w).await });
+    let (r, mut w) = tokio::io::split(ours);
+    let mut lines = BufReader::new(r).lines();
+    w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.2.0\"}\n")
+        .await
+        .unwrap();
+    assert!(
+        lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("welcome")
+    );
+    let ext = tokio::spawn(async move {
+        let l = lines.next_line().await.unwrap().unwrap();
+        assert!(l.contains("list_tabs"), "{l}");
+        let tabs = json!({"type": "tabs", "tabs": [
+            {"id": 7, "url": "https://en.wikipedia.org/", "title": "W", "active": true},
+            {"id": 8, "url": format!("http://127.0.0.1:{PORT}/"), "title": "dash", "active": false},
+        ]});
+        w.write_all(format!("{tabs}\n").as_bytes()).await.unwrap();
+        (lines, w)
+    });
+    let c = get_ok(&app, "/api/connection").await;
+    assert_eq!(c["status"], "connected", "{c}");
+    assert_eq!(c["extension"]["connected"], true, "{c}");
+    assert_eq!(c["extension"]["version"], "0.2.0", "{c}");
+    // Our own dashboard tab is never offered.
+    assert_eq!(
+        c["tabs"],
+        json!([{"id": "7", "url": "https://en.wikipedia.org/", "title": "W", "active": true}])
+    );
+    let _link = ext.await.unwrap();
 }
 
 /// One audit line for `task`, under daemon run `run_id` when given.

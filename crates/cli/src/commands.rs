@@ -1,7 +1,6 @@
 //! `bagent` command line: clap definitions, mapping to API commands, and output.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -12,6 +11,7 @@ use serde_json::Value;
 use crate::api::{Command, Response, RunArgs};
 use crate::config::{Config, Paths};
 use crate::daemon::{self, Client};
+use crate::setup::{self, BrowserKind};
 
 #[derive(Debug, Parser)]
 #[command(name = "bagent", version, about = "Browser agent for your own Chrome")]
@@ -54,7 +54,7 @@ pub enum Cmd {
         /// Chrome profile dir with `DevToolsActivePort`.
         #[arg(long)]
         user_data_dir: Option<PathBuf>,
-        /// Use the paired extension.
+        /// Use the extension.
         #[arg(long)]
         extension: bool,
         /// Tab id or index from `bagent tabs`.
@@ -63,8 +63,18 @@ pub enum Cmd {
     },
     /// List tabs.
     Tabs,
-    /// Pair the browser extension: confirm the code it shows.
-    Pair,
+    /// Register bagent with Chrome so the Druzhe extension can reach it (native messaging).
+    Setup {
+        /// Only this browser; default: every one installed.
+        #[arg(long, value_enum)]
+        browser: Option<BrowserKind>,
+        /// A custom Chrome profile dir (e.g. Chrome for Testing); writes only there.
+        #[arg(long)]
+        user_data_dir: Option<PathBuf>,
+        /// Remove what setup wrote.
+        #[arg(long)]
+        uninstall: bool,
+    },
     /// Accessibility snapshot with `@eN` refs.
     Snapshot {
         /// Interactive elements only.
@@ -107,8 +117,6 @@ pub enum Cmd {
         #[arg(long, default_value = "docs/bench")]
         out: PathBuf,
     },
-    /// Forget the extension pairing so a new one can pair.
-    Unpair,
 }
 
 #[derive(Debug, clap::Args)]
@@ -315,12 +323,11 @@ impl Cmd {
             | Cmd::Mcp
             | Cmd::Ui { .. }
             | Cmd::Config { .. }
-            | Cmd::Pair
+            | Cmd::Setup { .. }
             | Cmd::Run(_)
             | Cmd::Bench { .. } => {
                 return Ok(None);
             }
-            Cmd::Unpair => Command::Unpair,
             Cmd::Status => Command::Status,
             Cmd::Stop => Command::Shutdown,
             Cmd::Attach {
@@ -420,7 +427,17 @@ pub async fn run(cli: Cli) -> Result<i32> {
             println!("daemon stopping");
             return Ok(0);
         }
-        Cmd::Pair => return pair(&paths, cli.json).await,
+        Cmd::Setup {
+            browser,
+            user_data_dir,
+            uninstall,
+        } => {
+            let opts = setup::Options {
+                browser: *browser,
+                user_data_dir: user_data_dir.clone(),
+            };
+            return run_setup(&paths, &opts, *uninstall);
+        }
         Cmd::Run(o) => return crate::run::cli(&paths, o.args(), cli.json).await,
         Cmd::Bench { file, out } => return crate::bench::cli(&paths, file, out, cli.json).await,
         _ => {}
@@ -452,46 +469,36 @@ pub async fn run(cli: Cli) -> Result<i32> {
     print_response(&cli.cmd, &resp, cli.json)
 }
 
-async fn pair(paths: &Paths, json: bool) -> Result<i32> {
-    let mut client = Client::connect_or_spawn(paths).await?;
-    eprintln!("Waiting for the extension; open its popup and click Connect...");
-    let resp = client.call(Command::Pair).await?;
-    let data = ok_data(&resp)?;
-    let Some(code) = data["code"].as_str() else {
-        println!("extension already paired and connected");
+fn run_setup(paths: &Paths, opts: &setup::Options, uninstall: bool) -> Result<i32> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let home = std::path::Path::new(&home);
+    if uninstall {
+        let removed = setup::uninstall(home, &paths.data_dir, opts)?;
+        if removed.is_empty() {
+            println!("nothing to remove");
+        }
+        for p in removed {
+            println!("removed {}", p.display());
+        }
         return Ok(0);
-    };
-    let code = code.to_string();
-    let approve = tokio::task::spawn_blocking({
-        let code = code.clone();
-        move || ask_tty(&format!("Does the extension show code {code}? [y/N] "))
-    })
-    .await??;
-    let resp = client.call(Command::PairConfirm { code, approve }).await?;
-    if json {
-        println!("{}", serde_json::to_string(&resp)?);
     }
-    ok_data(&resp)?;
-    println!("{}", if approve { "paired" } else { "pairing refused" });
-    Ok(if approve { 0 } else { 1 })
-}
-
-/// Reads the answer from the terminal, not stdin, so a piped or model-driven stdin can't approve.
-fn ask_tty(prompt: &str) -> Result<bool> {
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context("pairing needs a terminal")?;
-    let mut w = tty.try_clone()?;
-    write!(w, "{prompt}")?;
-    w.flush()?;
-    let mut line = String::new();
-    std::io::BufReader::new(tty).read_line(&mut line)?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let exports = setup::EXPORTED_VARS
+        .iter()
+        .filter_map(|k| {
+            let v = std::env::var_os(k).filter(|v| !v.is_empty())?;
+            let v = std::path::absolute(v).ok()?;
+            Some((k.to_string(), v.to_string_lossy().into_owned()))
+        })
+        .collect::<Vec<_>>();
+    for p in setup::install(home, &paths.data_dir, &exe, &exports, opts)? {
+        println!("wrote {}", p.display());
+    }
+    println!(
+        "\nNext: load the Druzhe extension in Chrome (chrome://extensions, Developer mode, \
+         Load unpacked: extension/dist), then run `bagent ui`. Its popup shows Connected."
+    );
+    Ok(0)
 }
 
 fn ok_data(resp: &Response) -> Result<Value> {
@@ -725,12 +732,36 @@ mod tests {
     }
 
     #[test]
-    fn bench_and_unpair() {
+    fn bench_and_setup() {
         let Cmd::Bench { file, out } = parse(&["bench", "tasks.toml"]) else {
             panic!()
         };
         assert_eq!((file, out), ("tasks.toml".into(), "docs/bench".into()));
-        assert_eq!(cmd(&["unpair"]), Command::Unpair);
+        let Cmd::Setup {
+            browser,
+            user_data_dir,
+            uninstall,
+        } = parse(&[
+            "setup",
+            "--browser",
+            "chrome-for-testing",
+            "--user-data-dir",
+            "/p",
+        ])
+        else {
+            panic!()
+        };
+        assert_eq!(browser, Some(BrowserKind::ChromeForTesting));
+        assert_eq!(user_data_dir, Some("/p".into()));
+        assert!(!uninstall);
+        assert!(
+            parse(&["setup", "--uninstall"])
+                .to_command()
+                .unwrap()
+                .is_none()
+        );
+        assert!(Cli::try_parse_from(["bagent", "pair"]).is_err());
+        assert!(Cli::try_parse_from(["bagent", "unpair"]).is_err());
     }
 
     #[test]

@@ -179,8 +179,6 @@ impl Ui {
             .route("/api/usage", get(usage))
             .route("/api/settings", get(settings_get).put(settings_put))
             .route("/api/connection", get(connection_get).put(connection_put))
-            .route("/api/connection/pair", post(pair))
-            .route("/api/connection/unpair", post(unpair))
             .route("/api/connection/tabs/{id}/attach", post(attach))
             .route("/api/events", get(events))
             .route("/api/{*rest}", axum::routing::any(api_not_found))
@@ -434,7 +432,7 @@ impl Ui {
 
     async fn connection_key(&self) -> Value {
         let s = self.call(Command::Status).await.unwrap_or_default();
-        json!([s["connected"], s["transport"], s["tab"], s["relay"]])
+        json!([s["connected"], s["transport"], s["tab"], s["extension"]])
     }
 
     async fn connection(&self) -> Value {
@@ -442,44 +440,49 @@ impl Ui {
         let connected = s["connected"] == true;
         let config = self.config().unwrap_or_else(|_| self.svc.config.clone());
         let mode = settings::connection_mode(&config);
-        // The relay starts with the process: a saved mode change applies after a restart.
+        // The Chrome mode is read at startup: a saved change applies after a restart.
         let restart = config.chrome.mode != self.svc.config.chrome.mode;
-        let ext_connected = s["relay"]["extension_connected"] == true;
-        let pairing_required = mode == "extension" && !s["relay"].is_null() && !ext_connected;
-        let status = match (connected, pairing_required) {
-            (true, _) => "connected",
-            (false, true) => "pairing",
-            (false, false) => "disconnected",
+        let extension = &s["extension"];
+        let linked = extension["connected"] == true;
+        let status = if connected || linked {
+            "connected"
+        } else if mode != "extension" {
+            "disconnected"
+        } else if extension["host_installed"] == true {
+            "waiting"
+        } else {
+            "not_set_up"
         };
         // Only list tabs on a live connection: listing would otherwise connect (and make
-        // Chrome ask the user to Allow).
+        // Chrome ask the user to Allow). A bare extension link lists without attaching.
         let tabs: Vec<Value> = if connected {
             let t = self.call(Command::Tabs).await.unwrap_or_default();
-            t["tabs"]
-                .as_array()
+            t["tabs"].as_array().cloned().unwrap_or_default()
+        } else if linked {
+            self.svc
+                .relay()
+                .list_tabs()
+                .await
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
-                .map(|t| json!({"id": t["id"], "title": t["title"], "url": t["url"], "attached": t["active"]}))
+                .map(|t| json!(crate::connect::Tab::from(t)))
+                .filter(|t| !self.svc.fences(t["url"].as_str().unwrap_or_default()))
                 .collect()
         } else {
             Vec::new()
         };
+        let tabs: Vec<Value> = tabs
+            .iter()
+            .map(|t| json!({"id": t["id"], "url": t["url"], "title": t["title"], "active": t["active"]}))
+            .collect();
         let chrome = (s["transport"] == "direct").then(
             || json!({"version": s["chrome"]["version"], "endpoint": s["chrome"]["endpoint"]}),
         );
-        let extension = (!s["relay"].is_null()).then(|| {
-            json!({
-                "paired": self.svc.paths.relay_token().exists(),
-                "version": s["relay"]["extension_version"],
-                "last_seen": s["relay"]["extension_last_seen"],
-            })
-        });
         let mut v = json!({
             "mode": mode,
             "status": status,
             "chrome": chrome,
             "extension": extension,
-            "pairing_required": pairing_required,
             "tabs": tabs,
         });
         if restart {
@@ -1141,33 +1144,6 @@ async fn connection_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
     Ok(Json(ui.connection().await))
 }
 
-#[derive(Deserialize)]
-struct PairBody {
-    code: String,
-}
-
-async fn pair(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
-    let b: PairBody = parse(&body)?;
-    let code = b.code.trim().to_string();
-    if code.is_empty() {
-        return Err(ApiError::bad("empty pairing code"));
-    }
-    ui.call(Command::PairConfirm {
-        code,
-        approve: true,
-    })
-    .await?;
-    Ok(Json(ui.connection().await))
-}
-
-/// Forgets the extension pairing (relay token), so a reinstalled extension can pair again.
-async fn unpair(State(ui): State<Arc<Ui>>) -> ApiResult {
-    ui.call(Command::Unpair).await?;
-    let c = ui.connection().await;
-    ui.emit("connection", c.clone());
-    Ok(Json(c))
-}
-
 async fn attach(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {
     ui.call(Command::Attach {
         ws_url: None,
@@ -1253,6 +1229,7 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
         let ui = Ui::new(svc.clone(), svc.store(), gen_token()?, port);
         ui.spawn_workers(svc.take_confirm_queue());
         let url = format!("http://127.0.0.1:{port}/#token={}", ui.token);
+        svc.set_dashboard_url(url.clone());
         println!("{url}");
         if open {
             open_browser(&url);

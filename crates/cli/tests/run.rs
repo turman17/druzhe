@@ -4,7 +4,7 @@
 #[path = "run_support/mod.rs"]
 mod common;
 
-use bagent::api::{Command, RunArgs};
+use bagent::api::RunArgs;
 use common::{Harness, fake_config};
 use serde_json::{Value, json};
 
@@ -131,14 +131,6 @@ async fn denied_allowlist_reports_blocked() {
     let d = resp.data.unwrap();
     assert_eq!(d["status"], "blocked", "{d}");
     assert_eq!(h.browser.filled(), Vec::<String>::new());
-}
-
-#[tokio::test]
-async fn unpair_without_relay_errors() {
-    let h = Harness::start("unpair", bagent::config::Config::default()).await;
-    let r = h.call(Command::Unpair).await;
-    assert!(!r.success);
-    assert!(r.error.unwrap().contains("relay"));
 }
 
 #[tokio::test]

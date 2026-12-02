@@ -69,10 +69,6 @@ impl Paths {
         self.data_dir.join("daemon.log")
     }
 
-    pub fn relay_token(&self) -> PathBuf {
-        self.data_dir.join("relay-token.json")
-    }
-
     /// The vault: profile values the agent fills by `{{profile.key}}`.
     pub fn profile(&self) -> PathBuf {
         self.config_dir.join("profile.toml")
@@ -138,21 +134,13 @@ impl Default for ChromeConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RelaySection {
-    pub port: u16,
-    /// Pins the extension id before the first pairing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extension_id: Option<String>,
-}
+/// A section that is still accepted but no longer means anything; dropped on save.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Obsolete;
 
-impl Default for RelaySection {
-    fn default() -> Self {
-        Self {
-            port: bagent_relay::DEFAULT_PORT,
-            extension_id: None,
-        }
+impl<'de> Deserialize<'de> for Obsolete {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| Obsolete)
     }
 }
 
@@ -239,7 +227,9 @@ pub struct Tiers {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub chrome: ChromeConfig,
-    pub relay: RelaySection,
+    /// `[relay]` (port, extension id) from before native messaging.
+    #[serde(skip_serializing)]
+    pub relay: Obsolete,
     pub guard: GuardConfig,
     pub daemon: DaemonConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
@@ -314,7 +304,6 @@ mod tests {
     fn empty_config_is_defaults() {
         let c = Config::parse("").unwrap();
         assert_eq!(c, Config::default());
-        assert_eq!(c.relay.port, bagent_relay::DEFAULT_PORT);
         assert_eq!(c.daemon.idle_timeout_secs, 3600);
         assert_eq!(c.chrome.mode, ChromeMode::Auto);
         assert!(c.chrome.overlay, "overlay is on by default");
@@ -334,7 +323,6 @@ mod tests {
     fn parses_sections() {
         let c = Config::parse(SAMPLE).unwrap();
         assert_eq!(c.chrome.mode, ChromeMode::Extension);
-        assert_eq!(c.relay.port, 50000);
         assert_eq!(c.guard.allowlist, ["example.com"]);
         assert_eq!(c.guard.upload_dirs, [PathBuf::from("/home/me/cv")]);
         assert_eq!(c.providers["local"].kind, "openai");
@@ -373,7 +361,11 @@ mod tests {
         assert!(!out.contains("sk-literal"), "{out}");
         assert!(out.contains("***"));
         assert!(out.contains("env:ANTHROPIC_API_KEY"));
-        assert_eq!(Config::parse(&out).unwrap().relay.port, 50000);
+        assert!(!out.contains("[relay]"), "{out}");
+        assert_eq!(
+            Config::parse(&out).unwrap().guard.allowlist,
+            ["example.com"]
+        );
     }
 
     #[test]

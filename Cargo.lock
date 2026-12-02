@@ -332,17 +332,10 @@ name = "bagent-relay"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "axum",
  "bagent-cdp",
  "bagent-core",
- "futures-util",
- "getrandom 0.3.4",
- "hmac",
- "serde",
  "serde_json",
- "sha2",
  "tokio",
- "tokio-tungstenite",
  "tracing",
 ]
 

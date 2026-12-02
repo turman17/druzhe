@@ -43,9 +43,28 @@ pub async fn direct_tabs(cdp: &dyn CdpTransport) -> Result<Vec<Tab>> {
         .collect())
 }
 
-/// `sel` is a tab id or an index into `tabs`; with none, the active tab, else the first
-/// regular web page, else the first tab.
-pub fn pick_tab<'a>(tabs: &'a [Tab], sel: Option<&str>) -> Result<&'a Tab> {
+/// Pages the agent cannot or must not drive: browser UI, extensions, devtools and the Web Store
+/// (where `chrome.debugger` is refused).
+pub fn is_internal(url: &str) -> bool {
+    const PREFIXES: [&str; 6] = [
+        "chrome://",
+        "chrome-extension://",
+        "devtools://",
+        "edge://",
+        "https://chromewebstore.google.com/",
+        "https://chrome.google.com/webstore",
+    ];
+    PREFIXES.iter().any(|p| url.starts_with(p))
+}
+
+/// `sel` is a tab id or an index into `tabs`. With none: `preferred` (the tab the user attached
+/// from the extension), else the active tab, else the first regular web page, else the first
+/// tab; internal pages (`is_internal`) are never chosen this way.
+pub fn pick_tab<'a>(
+    tabs: &'a [Tab],
+    sel: Option<&str>,
+    preferred: Option<&str>,
+) -> Result<&'a Tab> {
     if let Some(s) = sel {
         if let Some(t) = tabs.iter().find(|t| t.id == s) {
             return Ok(t);
@@ -55,12 +74,18 @@ pub fn pick_tab<'a>(tabs: &'a [Tab], sel: Option<&str>) -> Result<&'a Tab> {
         }
         bail!("no tab {s:?}; see `bagent tabs`");
     }
-    let web = |t: &&Tab| t.url.starts_with("http") || t.url == "about:blank";
-    tabs.iter()
-        .find(|t| t.active)
-        .or_else(|| tabs.iter().find(web))
-        .or_else(|| tabs.first())
-        .ok_or_else(|| anyhow!("Chrome has no open tabs"))
+    if tabs.is_empty() {
+        bail!("Chrome has no open tabs");
+    }
+    let usable: Vec<&Tab> = tabs.iter().filter(|t| !is_internal(&t.url)).collect();
+    let web = |t: &&&Tab| t.url.starts_with("http") || t.url == "about:blank";
+    preferred
+        .and_then(|id| usable.iter().find(|t| t.id == id))
+        .or_else(|| usable.iter().find(|t| t.active))
+        .or_else(|| usable.iter().find(web))
+        .or_else(|| usable.first())
+        .copied()
+        .ok_or_else(|| anyhow!("no tab to attach: only browser pages are open; open a web page"))
 }
 
 /// Flat-attaches to a page target and returns its session id.
@@ -164,12 +189,49 @@ mod tests {
             tab("B", "https://b.test/", false),
             tab("C", "https://c.test/", true),
         ];
-        assert_eq!(pick_tab(&tabs, None).unwrap().id, "C");
-        assert_eq!(pick_tab(&tabs[..2], None).unwrap().id, "B");
-        assert_eq!(pick_tab(&tabs, Some("A")).unwrap().id, "A");
-        assert_eq!(pick_tab(&tabs, Some("1")).unwrap().id, "B");
-        assert!(pick_tab(&tabs, Some("Z")).is_err());
-        assert!(pick_tab(&[], None).is_err());
+        assert_eq!(pick_tab(&tabs, None, None).unwrap().id, "C");
+        assert_eq!(pick_tab(&tabs[..2], None, None).unwrap().id, "B");
+        assert_eq!(pick_tab(&tabs, Some("A"), None).unwrap().id, "A");
+        assert_eq!(pick_tab(&tabs, Some("1"), None).unwrap().id, "B");
+        assert!(pick_tab(&tabs, Some("Z"), None).is_err());
+        assert!(pick_tab(&[], None, None).is_err());
+    }
+
+    #[test]
+    fn prefers_the_adopted_tab_then_the_active_one() {
+        let tabs = [
+            tab("1", "https://a.test/", false),
+            tab("2", "https://b.test/", true),
+            tab("3", "https://c.test/", false),
+        ];
+        assert_eq!(pick_tab(&tabs, None, Some("3")).unwrap().id, "3");
+        // An adopted tab that was closed falls back to the active one.
+        assert_eq!(pick_tab(&tabs, None, Some("9")).unwrap().id, "2");
+        // An explicit tab wins over the adopted one.
+        assert_eq!(pick_tab(&tabs, Some("1"), Some("3")).unwrap().id, "1");
+    }
+
+    #[test]
+    fn skips_internal_pages_unless_asked_for() {
+        let tabs = [
+            tab("1", "chrome://extensions/", true),
+            tab(
+                "2",
+                "chrome-extension://llhfaccpifdocjgmhfhknfocfcjblnch/popup.html",
+                false,
+            ),
+            tab("3", "devtools://devtools/bundled/inspector.html", false),
+            tab("4", "edge://settings", false),
+            tab("5", "https://chromewebstore.google.com/detail/x", false),
+            tab("6", "https://chrome.google.com/webstore/detail/x", false),
+            tab("7", "https://en.wikipedia.org/wiki/Rust", false),
+        ];
+        assert_eq!(pick_tab(&tabs, None, None).unwrap().id, "7");
+        // Adopting an internal page does not make it a target.
+        assert_eq!(pick_tab(&tabs, None, Some("1")).unwrap().id, "7");
+        assert_eq!(pick_tab(&tabs, Some("1"), None).unwrap().id, "1");
+        let err = pick_tab(&tabs[..6], None, None).unwrap_err();
+        assert!(err.to_string().contains("open a web page"), "{err}");
     }
 
     #[tokio::test]
