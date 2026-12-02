@@ -61,6 +61,12 @@ impl Ext {
             .map(|l| serde_json::from_str(&l).unwrap())
     }
 
+    /// Next JSON message with no deadline, or None once the relay ends the link.
+    async fn recv_slow(&mut self) -> Option<Value> {
+        let line = self.lines.next_line().await.ok().flatten()?;
+        Some(serde_json::from_str(&line).unwrap())
+    }
+
     /// Next message that is not a ping.
     async fn recv_cmd(&mut self) -> Option<Value> {
         loop {
@@ -606,4 +612,104 @@ async fn open_asks_are_sent_again_to_a_new_link() {
         (m["type"].as_str(), m["id"].as_u64()),
         (Some("confirm_ask"), Some(7))
     );
+}
+
+#[test]
+fn default_timeouts_fail_fast() {
+    let c = RelayConfig::default();
+    assert_eq!(c.ping_interval, Duration::from_secs(5));
+    assert_eq!(c.dead_after, Duration::from_secs(15));
+    assert_eq!(c.request_timeout, Duration::from_secs(10));
+    assert_eq!(c.command_timeout, Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn a_silent_extension_is_dropped_and_pending_fail_at_once() {
+    let r = relay_with(|c| {
+        c.command_timeout = Duration::from_secs(30);
+        c.ping_interval = Duration::from_millis(50);
+        c.dead_after = Duration::from_millis(300);
+    });
+    let (mut ext, task) = link(&r);
+    ext.hello().await;
+    let started = tokio::time::Instant::now();
+    let pending = tokio::spawn({
+        let r = r.clone();
+        async move { r.send(None, "Page.enable", json!({})).await }
+    });
+    let tabs = tokio::spawn({
+        let r = r.clone();
+        async move { r.list_tabs().await }
+    });
+    // The extension reads (so writes never block) but never answers anything.
+    let reader = tokio::spawn(async move { while ext.recv().await.is_some() {} });
+    for err in [
+        pending.await.unwrap().unwrap_err(),
+        tabs.await.unwrap().unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::Transport(_)), "{err}");
+        assert!(err.to_string().contains("stopped responding"), "{err}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // The link ends, so the native host sees the stream close and relinks.
+    assert!(task.await.unwrap().is_err());
+    reader.await.unwrap();
+    assert!(!r.is_connected());
+    let t = tokio::time::Instant::now();
+    assert!(r.send(None, "Page.enable", json!({})).await.is_err());
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn pongs_keep_the_link_alive() {
+    let r = relay_with(|c| {
+        c.ping_interval = Duration::from_millis(50);
+        c.dead_after = Duration::from_millis(200);
+    });
+    let mut ext = connected(&r).await;
+    let until = tokio::time::Instant::now() + Duration::from_millis(600);
+    while tokio::time::Instant::now() < until {
+        if ext.recv().await.unwrap()["type"] == "ping" {
+            ext.send(json!({"type": "pong"})).await;
+        }
+    }
+    assert!(r.is_connected());
+}
+
+#[tokio::test]
+async fn extension_requests_use_the_request_timeout() {
+    let r = relay_with(|c| {
+        c.command_timeout = Duration::from_secs(30);
+        c.request_timeout = Duration::from_millis(100);
+    });
+    let _ext = connected(&r).await;
+    let err = r.list_tabs().await.unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "{err}");
+}
+
+/// The real timings: a dead extension is dropped within 15 s of its last message, and a
+/// request after that fails in under a second.
+#[tokio::test]
+#[ignore = "takes 15 s"]
+async fn a_dead_extension_is_dropped_within_15s() {
+    let r = Arc::new(ExtRelay::new(RelayConfig::default()));
+    let (mut ext, task) = link(&r);
+    ext.hello().await;
+    let last = tokio::time::Instant::now();
+    let reader = tokio::spawn(async move { while ext.recv_slow().await.is_some() {} });
+    tokio::time::timeout(Duration::from_secs(16), task)
+        .await
+        .expect("dropped within 15 s")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        last.elapsed() <= Duration::from_millis(15_500),
+        "{:?}",
+        last.elapsed()
+    );
+    assert!(!r.is_connected());
+    let t = tokio::time::Instant::now();
+    r.send(None, "Page.enable", json!({})).await.unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(1));
+    reader.await.unwrap();
 }
