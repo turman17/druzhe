@@ -194,6 +194,18 @@ pub async fn wait_idle(
     top: Option<&str>,
     limit: Duration,
 ) -> Result<Option<String>> {
+    let r = idle(cdp, top, limit).await;
+    // Network events stay off between actions (a busy page would flood the link).
+    let _ = cdp.send(top, "Network.disable", json!({})).await;
+    r
+}
+
+/// [`wait_idle`] with network events on.
+async fn idle(
+    cdp: &dyn CdpTransport,
+    top: Option<&str>,
+    limit: Duration,
+) -> Result<Option<String>> {
     let deadline = Instant::now() + limit;
     let mut events = cdp.events();
     cdp.send(top, "Network.enable", json!({})).await?;

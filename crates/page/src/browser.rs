@@ -215,13 +215,9 @@ impl CdpBrowser {
         // Subscribe before auto-attach so existing iframes' attach events are seen.
         let watcher = tokio::spawn(watch(cdp.clone(), cdp.events(), Arc::downgrade(&oopifs)));
         let s = session;
-        // Network: requests an action sends are its observed effects.
-        for m in [
-            "Page.enable",
-            "DOM.enable",
-            "Runtime.enable",
-            "Network.enable",
-        ] {
+        // Network events are on only while an action runs (see `act`): left on, a busy page
+        // streams thousands of them through the extension link.
+        for m in ["Page.enable", "DOM.enable", "Runtime.enable"] {
             cdp.send(s, m, json!({})).await?;
         }
         cdp.send(s, AUTO_ATTACH, auto_attach_params()).await?;
@@ -500,15 +496,18 @@ impl Browser for CdpBrowser {
         let mut requests = cdp.events();
         let mut sessions = vec![frames.top.clone()];
         sessions.extend(frames.oopifs.keys().cloned().map(Some));
+        let top = self.top.as_deref();
+        // Requests the action sends are its observed effects.
+        cdp.send(top, "Network.enable", json!({})).await?;
         let work = async {
             let r = self.run(&mut st, &frames, action).await;
             if r.is_ok() && !matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
-                let top = self.top.as_deref();
                 return act::settle(cdp, &mut events, top, &frame_id, &before).await;
             }
             r
         };
         let (r, mutations) = effects::collect_while(&mut requests, &sessions, work).await;
+        let _ = cdp.send(top, "Network.disable", json!({})).await;
         // Released whatever failed, settle included.
         self.release(&frames).await;
         let note = r?;
@@ -674,7 +673,8 @@ mod tests {
     async fn act_reports_the_data_changing_requests_it_sent() {
         let f = fake_page();
         let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
-        assert_eq!(f.calls("Network.enable").len(), 1);
+        // Off until an action runs: a busy page would stream its traffic the whole time.
+        assert_eq!(f.calls("Network.enable").len(), 0);
         let tx = f.events.clone();
         tokio::spawn(async move {
             sleep(Duration::from_millis(20)).await;
@@ -693,6 +693,8 @@ mod tests {
         let out = b.act(&Action::Press { key: "Tab".into() }).await.unwrap();
         assert_eq!(out.effects.mutations, vec!["POST /save"]);
         assert!(!out.effects.navigated);
+        assert_eq!(f.calls("Network.enable").len(), 1);
+        assert_eq!(f.calls("Network.disable").len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
