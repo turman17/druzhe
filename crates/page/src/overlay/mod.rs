@@ -145,6 +145,11 @@ pub fn caption(action: &Action, name: Option<&str>) -> String {
         Action::Navigate { url } => return format!("Opening {}", host(url).unwrap_or("page")),
         Action::Press { key } => return format!("Pressing {key}"),
         Action::Wait { .. } => return "Waiting".into(),
+        Action::OpenTab { url, .. } => {
+            return format!("Opening {} in a new tab", host(url).unwrap_or("page"));
+        }
+        Action::SwitchTab { .. } => return "Switching tab".into(),
+        Action::CloseTab { .. } => return "Closing tab".into(),
         Action::Click { .. } => ("Clicking".into(), ""),
         Action::Fill { value: t, .. } | Action::Type { text: t, .. } => (typed(t), " in"),
         Action::Select { .. } => ("Choosing".into(), " in"),

@@ -75,6 +75,29 @@ pub enum RelayMsg {
     Error {
         message: String,
     },
+    /// Daemon -> extension: an action waits for the user's approval. The popup shows it; the
+    /// first answer from any channel (popup, dashboard, dialog, host) wins.
+    ConfirmAsk {
+        id: u64,
+        /// Human-readable action, e.g. `click "Publish now"`.
+        summary: String,
+        origin: String,
+        reason: String,
+        /// `{{profile.x}}` keys the action would fill.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<String>,
+        /// Unix ms after which the request counts as denied.
+        expires_at: u64,
+    },
+    /// Daemon -> extension: request `id` was answered elsewhere, timed out or was withdrawn.
+    ConfirmCancel {
+        id: u64,
+    },
+    /// Extension -> daemon: the user's answer to `ConfirmAsk { id }`.
+    ConfirmAnswer {
+        id: u64,
+        approve: bool,
+    },
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
     Pong,
@@ -225,6 +248,30 @@ mod tests {
                 message: "tabs: boom".into(),
             },
             json!({"type": "error", "message": "tabs: boom"}),
+        );
+        rt(
+            RelayMsg::ConfirmAsk {
+                id: 3,
+                summary: "click \"Publish now\"".into(),
+                origin: "https://x.test".into(),
+                reason: "publishes".into(),
+                keys: vec!["{{profile.email}}".into()],
+                expires_at: 1_796_000_000_000,
+            },
+            json!({"type": "confirm_ask", "id": 3, "summary": "click \"Publish now\"",
+                   "origin": "https://x.test", "reason": "publishes",
+                   "keys": ["{{profile.email}}"], "expires_at": 1_796_000_000_000u64}),
+        );
+        rt(
+            RelayMsg::ConfirmCancel { id: 3 },
+            json!({"type": "confirm_cancel", "id": 3}),
+        );
+        rt(
+            RelayMsg::ConfirmAnswer {
+                id: 3,
+                approve: true,
+            },
+            json!({"type": "confirm_answer", "id": 3, "approve": true}),
         );
         rt(RelayMsg::Ping, json!({"type": "ping"}));
         rt(RelayMsg::Pong, json!({"type": "pong"}));

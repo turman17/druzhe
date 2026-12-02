@@ -323,6 +323,10 @@ impl CdpBrowser {
                 act::scroll(cdp, frames, target.as_ref(), *dx, *dy).await
             }
             Action::Wait { cond } => self.wait(st, frames, cond).await,
+            // A page acts inside one tab; the service runs tab actions.
+            Action::OpenTab { .. } | Action::SwitchTab { .. } | Action::CloseTab { .. } => Err(
+                Error::Other("tab actions run in the service, not on a page".into()),
+            ),
         };
         if let (Some(o), Action::Click { .. }, Ok(())) = (&st.overlay, action, &r) {
             o.clicked(cdp, self.top.as_deref()).await;

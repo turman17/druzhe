@@ -27,6 +27,17 @@ export type RelayMsg =
   | { type: "welcome"; mode: string; dashboard_url?: string }
   | { type: "host_status"; daemon: boolean }
   | { type: "error"; message: string }
+  | {
+      type: "confirm_ask";
+      id: number;
+      summary: string;
+      origin: string;
+      reason: string;
+      keys?: string[];
+      expires_at: number;
+    }
+  | { type: "confirm_cancel"; id: number }
+  | { type: "confirm_answer"; id: number; approve: boolean }
   | { type: "ping" }
   | { type: "pong" }
   | { type: "detach"; tab_id?: number }
@@ -122,6 +133,22 @@ export function parseObj(value: unknown): RelayMsg {
       return { type: "host_status", daemon: typeof o.daemon === "boolean" ? o.daemon : fail("daemon must be a boolean") };
     case "error":
       return { type: "error", message: str(o, "message") };
+    case "confirm_ask": {
+      const keys = o.keys == null ? undefined : Array.isArray(o.keys) && o.keys.every((k) => typeof k === "string") ? (o.keys as string[]) : fail("keys must be strings");
+      return {
+        type: "confirm_ask",
+        id: int(o, "id"),
+        summary: str(o, "summary"),
+        origin: str(o, "origin"),
+        reason: str(o, "reason"),
+        ...(keys !== undefined && keys.length > 0 && { keys }),
+        expires_at: int(o, "expires_at"),
+      };
+    }
+    case "confirm_cancel":
+      return { type: "confirm_cancel", id: int(o, "id") };
+    case "confirm_answer":
+      return { type: "confirm_answer", id: int(o, "id"), approve: typeof o.approve === "boolean" ? o.approve : fail("approve must be a boolean") };
     case "ping":
       return { type: "ping" };
     case "pong":

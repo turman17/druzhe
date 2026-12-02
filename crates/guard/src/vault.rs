@@ -192,12 +192,17 @@ impl Vault {
         let all = |v: &Vec<String>| v.iter().map(r).collect::<Result<Vec<_>>>();
         let mut a = action.clone();
         match &mut a {
-            Action::Navigate { url } if !placeholders(url).is_empty() => {
+            Action::Navigate { url } | Action::OpenTab { url, .. }
+                if !placeholders(url).is_empty() =>
+            {
                 return Err(Error::Denied(
                     "profile values never go into a URL; fill them into the page instead".into(),
                 ));
             }
-            Action::Navigate { .. } => {}
+            Action::Navigate { .. }
+            | Action::OpenTab { .. }
+            | Action::SwitchTab { .. }
+            | Action::CloseTab { .. } => {}
             Action::Fill { value, .. } => *value = r(value)?,
             Action::Type { text, .. } => *text = r(text)?,
             Action::Select { values, .. } => *values = all(values)?,
@@ -257,7 +262,7 @@ pub(crate) fn placeholders(s: &str) -> Vec<String> {
 /// The profile keys an action's values name.
 pub(crate) fn action_placeholders(action: &Action) -> Vec<String> {
     let strings: Vec<&String> = match action {
-        Action::Navigate { url } => vec![url],
+        Action::Navigate { url } | Action::OpenTab { url, .. } => vec![url],
         Action::Fill { value, .. } => vec![value],
         Action::Type { text, .. } => vec![text],
         Action::Select { values, .. } => values.iter().collect(),
@@ -266,7 +271,9 @@ pub(crate) fn action_placeholders(action: &Action) -> Vec<String> {
         | Action::Check { .. }
         | Action::Press { .. }
         | Action::Scroll { .. }
-        | Action::Wait { .. } => vec![],
+        | Action::Wait { .. }
+        | Action::SwitchTab { .. }
+        | Action::CloseTab { .. } => vec![],
     };
     let mut keys = Vec::new();
     for s in strings {

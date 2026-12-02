@@ -159,6 +159,20 @@ pub enum Action {
     Wait {
         cond: WaitCond,
     },
+    /// Open `url` in a new agent-owned tab and make it current. `tab` is the flow's alias for
+    /// it (`t1`, `t2`, ...), not a browser id, so a replay maps it to the tab it opens.
+    OpenTab {
+        url: String,
+        tab: String,
+    },
+    /// Make the tab the flow opened as `tab` current.
+    SwitchTab {
+        tab: String,
+    },
+    /// Close the tab the flow opened as `tab`.
+    CloseTab {
+        tab: String,
+    },
 }
 
 impl Action {
@@ -171,7 +185,12 @@ impl Action {
             | Action::Check { target, .. }
             | Action::Upload { target, .. } => Some(target),
             Action::Scroll { target, .. } => target.as_ref(),
-            Action::Navigate { .. } | Action::Press { .. } | Action::Wait { .. } => None,
+            Action::Navigate { .. }
+            | Action::Press { .. }
+            | Action::Wait { .. }
+            | Action::OpenTab { .. }
+            | Action::SwitchTab { .. }
+            | Action::CloseTab { .. } => None,
         }
     }
 }
@@ -253,6 +272,21 @@ mod tests {
 
     #[test]
     fn action_round_trips() {
+        round_trip(
+            &Action::OpenTab {
+                url: "https://x.test/".into(),
+                tab: "t2".into(),
+            },
+            json!({"action": "open_tab", "url": "https://x.test/", "tab": "t2"}),
+        );
+        round_trip(
+            &Action::SwitchTab { tab: "t1".into() },
+            json!({"action": "switch_tab", "tab": "t1"}),
+        );
+        round_trip(
+            &Action::CloseTab { tab: "t2".into() },
+            json!({"action": "close_tab", "tab": "t2"}),
+        );
         round_trip(
             &Action::Navigate {
                 url: "https://x.test/%id%".into(),

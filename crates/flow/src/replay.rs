@@ -487,7 +487,12 @@ fn target_mut(action: &mut Action) -> Option<&mut Target> {
         | Action::Check { target, .. }
         | Action::Upload { target, .. } => Some(target),
         Action::Scroll { target, .. } => target.as_mut(),
-        Action::Navigate { .. } | Action::Press { .. } | Action::Wait { .. } => None,
+        Action::Navigate { .. }
+        | Action::Press { .. }
+        | Action::Wait { .. }
+        | Action::OpenTab { .. }
+        | Action::SwitchTab { .. }
+        | Action::CloseTab { .. } => None,
     }
 }
 

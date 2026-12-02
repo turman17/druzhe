@@ -209,7 +209,12 @@ pub fn with_target(action: &Action, locator: Option<&Locator>) -> Action {
             | Action::Check { target, .. }
             | Action::Upload { target, .. } => *target = Target::Locator(l.clone()),
             Action::Scroll { target, .. } => *target = Some(Target::Locator(l.clone())),
-            Action::Navigate { .. } | Action::Press { .. } | Action::Wait { .. } => {}
+            Action::Navigate { .. }
+            | Action::Press { .. }
+            | Action::Wait { .. }
+            | Action::OpenTab { .. }
+            | Action::SwitchTab { .. }
+            | Action::CloseTab { .. } => {}
         }
     }
     a
