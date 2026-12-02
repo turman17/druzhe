@@ -57,7 +57,11 @@ const INSTRUCTIONS: &str = "Drives the user's own Chrome. Call snapshot, then ac
 actions (submit, pay, send, delete) are confirmed by the user out of band; if denied, stop. \
 Fields marked [required] need a value from the user's request or profile: if any is missing, \
 stop and ask the user for it, never invent one. A refused submit lists the missing fields. \
-Successful acts are recorded: call flow_save to keep them as a replayable flow.";
+Successful acts are recorded: call flow_save to keep them as a replayable flow. \
+Tabs: open your own tab with tab_open for each new site; use the user's tabs only when tabs \
+lists them as allowed. For open-ended requests (find, check, list), gather what you find, \
+report it, and ask the user which items to act on before starting any. To find where to go, \
+use web_search or a search-engine tab.";
 
 /// What this MCP session did: the page the host last saw, and the recorded steps.
 #[derive(Default)]
@@ -93,6 +97,17 @@ pub struct AttachArgs {
     pub extension: bool,
     /// Show the activity overlay (cursor, highlight, caption) in the tab; default from config.
     pub overlay: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TabOpenArgs {
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TabIdArgs {
+    /// Tab id from `tabs`.
+    pub tab_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -392,7 +407,33 @@ impl Mcp {
 
     async fn do_tabs(&self) -> Result<String> {
         let v: Value = self.call(Command::Tabs).await?;
-        Ok(tab_list(&v["tabs"], None))
+        Ok(tab_list(&v["tabs"], v["current"].as_str()))
+    }
+
+    /// Makes a tab current, then snapshots it. Recorded as a navigate to its URL: a flow
+    /// replays in one tab.
+    async fn enter_tab(&self, cmd: Command, url: Option<&str>) -> Result<String> {
+        let before = lock(&self.session).last.clone();
+        let v: Value = self.call(cmd).await?;
+        self.forget_page();
+        let (after, _, _) = self.see(&interactive()).await?;
+        let url = url.unwrap_or(&after.url).to_string();
+        let before = before.unwrap_or_else(|| after.clone());
+        self.record(&Action::Navigate { url }, &before, &after);
+        let id = v["tab"]["id"].as_str().unwrap_or("?");
+        Ok(format!(
+            "current tab id={id}\n{}",
+            page_block(&after, &after.text)
+        ))
+    }
+
+    async fn do_tab_close(&self, tab_id: String) -> Result<String> {
+        let v: Value = self.call(Command::TabClose { tab_id }).await?;
+        self.forget_page();
+        Ok(match v["current"].as_str() {
+            Some(c) => format!("closed; current tab id={c}"),
+            None => "closed; no current tab: tab_switch or tab_open next".into(),
+        })
     }
 
     async fn do_snapshot(&self, a: SnapshotArgs) -> Result<String> {
@@ -695,9 +736,30 @@ impl Mcp {
 
 #[tool_router]
 impl Mcp {
-    #[tool(description = "List Chrome tabs.")]
+    #[tool(description = "List Chrome tabs: owner (agent/user), allowed, and the current one.")]
     async fn tabs(&self) -> Result<String, String> {
         to_tool(self.do_tabs().await)
+    }
+
+    #[tool(
+        description = "Open a URL in a new tab of your own (the Druzhe group); it becomes current."
+    )]
+    async fn tab_open(&self, Parameters(a): Parameters<TabOpenArgs>) -> Result<String, String> {
+        let r = self.enter_tab(Command::TabOpen { url: a.url.clone() }, Some(&a.url));
+        to_tool(r.await)
+    }
+
+    #[tool(description = "Make an allowed tab current (see tabs) and bring it to the front.")]
+    async fn tab_switch(&self, Parameters(a): Parameters<TabIdArgs>) -> Result<String, String> {
+        to_tool(
+            self.enter_tab(Command::TabSwitch { tab_id: a.tab_id }, None)
+                .await,
+        )
+    }
+
+    #[tool(description = "Close a tab you opened with tab_open.")]
+    async fn tab_close(&self, Parameters(a): Parameters<TabIdArgs>) -> Result<String, String> {
+        to_tool(self.do_tab_close(a.tab_id).await)
     }
 
     #[tool(description = "Connect to Chrome and attach to a tab (default: config, active tab).")]
@@ -799,7 +861,7 @@ impl ServerHandler for Mcp {
     }
 }
 
-/// Tabs as one fenced block: titles and URLs come from pages.
+/// Tabs as one fenced block: titles and URLs come from pages. `*` marks the current tab.
 fn tab_list(tabs: &Value, current: Option<&str>) -> String {
     let lines: Vec<String> = tabs
         .as_array()
@@ -808,13 +870,15 @@ fn tab_list(tabs: &Value, current: Option<&str>) -> String {
                 .enumerate()
                 .map(|(i, t)| {
                     let id = t["id"].as_str().unwrap_or_default();
-                    let mark = if t["active"] == true || Some(id) == current {
+                    let mark = if t["current"] == true || Some(id) == current {
                         "*"
                     } else {
                         " "
                     };
                     format!(
-                        "{mark}{i} id={id} {} {}",
+                        "{mark}{i} id={id} owner={} allowed={} {} {}",
+                        t["owner"].as_str().unwrap_or("none"),
+                        t["allowed"] == true,
                         t["title"].as_str().unwrap_or_default(),
                         t["url"].as_str().unwrap_or_default()
                     )
@@ -1343,6 +1407,61 @@ mod tests {
             .cond()
             .is_err()
         );
+    }
+
+    #[test]
+    fn tab_tools_are_served_and_instructed() {
+        let names: Vec<String> = Mcp::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for t in ["tabs", "tab_open", "tab_switch", "tab_close"] {
+            assert!(names.iter().any(|n| n == t), "{t} missing: {names:?}");
+        }
+        for rule in ["tab_open", "allowed", "report it", "web_search"] {
+            assert!(INSTRUCTIONS.contains(rule), "{rule}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tab_switch_forgets_the_page_and_records_a_navigate() {
+        let (m, a) = mcp("mcp-switch", Decision::Approve).await;
+        let b = Arc::new(FakeBrowser::new("https://b.test/editor"));
+        m.svc.add_test_tab("B", b.clone(), true).await;
+        m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        let out = m
+            .tab_switch(Parameters(TabIdArgs { tab_id: "B".into() }))
+            .await
+            .unwrap();
+        assert!(out.starts_with("current tab id=B"), "{out}");
+        {
+            let s = lock(&m.session);
+            assert_eq!(s.last.as_ref().unwrap().url, "https://b.test/editor");
+            assert_eq!(s.start.as_deref(), Some("https://shop.test/form"));
+            assert_eq!(
+                s.steps[0].action,
+                Action::Navigate {
+                    url: "https://b.test/editor".into()
+                }
+            );
+        }
+        // Acts now land in B.
+        m.do_act(Action::Press { key: "Tab".into() }).await.unwrap();
+        assert_eq!(b.acts.lock().unwrap().len(), 1);
+        assert!(a.acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tab_close_refuses_a_user_tab() {
+        let (m, _) = mcp("mcp-close", Decision::Approve).await;
+        let u = Arc::new(FakeBrowser::new("https://u.test/"));
+        m.svc.add_test_tab("U", u, false).await;
+        let err = m
+            .tab_close(Parameters(TabIdArgs { tab_id: "U".into() }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("only tabs Druzhe opened"), "{err}");
     }
 
     #[test]

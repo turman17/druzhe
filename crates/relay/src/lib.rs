@@ -1,14 +1,14 @@
 //! Daemon side of the extension relay. Chrome starts `bagent` as a native messaging host, which
 //! opens an `extension_link` on the daemon socket and pipes `RelayMsg` JSON lines both ways;
-//! `ExtRelay::serve` runs one such link. The extension forwards CDP over `chrome.debugger`, and
-//! `ExtRelay` exposes that as a `CdpTransport`.
+//! `ExtRelay::serve` runs one such link. The extension forwards CDP over `chrome.debugger` for
+//! several tabs at once; `ExtRelay::tab` is the `CdpTransport` of one of them.
 //!
 //! There is no handshake secret: Chrome checks the extension id against the host manifest's
 //! `allowed_origins`, and only the same user can open the 0600 daemon socket. A link counts as
 //! connected once the extension said `hello`; a newer link replaces an older one.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -51,6 +51,44 @@ struct ConnState {
     replies: HashMap<u64, oneshot::Sender<Result<Value>>>,
 }
 
+/// Which tabs the extension has attached, and who they belong to.
+#[derive(Default)]
+struct Tabs {
+    /// Attached tabs, the one attached last at the end.
+    attached: Vec<i64>,
+    /// Opened by `open_tab` (the Druzhe group).
+    agent: HashSet<i64>,
+    /// Attached by the user from the popup (an `attached` nobody asked for).
+    user: HashSet<i64>,
+    /// Our `attach` requests not yet answered.
+    requested: HashSet<i64>,
+    /// Per-tab event channels of the `ExtTab` views.
+    events: HashMap<i64, broadcast::Sender<Event>>,
+}
+
+impl Tabs {
+    fn attached(&mut self, tab: i64) {
+        self.attached.retain(|t| *t != tab);
+        self.attached.push(tab);
+        if !self.requested.remove(&tab) && !self.agent.contains(&tab) {
+            self.user.insert(tab);
+        }
+    }
+
+    fn detached(&mut self, tab: Option<i64>) {
+        match tab {
+            Some(t) => {
+                self.attached.retain(|a| *a != t);
+                self.agent.remove(&t);
+                self.user.remove(&t);
+                self.requested.remove(&t);
+                self.events.remove(&t);
+            }
+            None => *self = Tabs::default(),
+        }
+    }
+}
+
 /// What the daemon tells the extension after its hello.
 #[derive(Clone)]
 struct Welcome {
@@ -66,8 +104,10 @@ struct Inner {
     /// The last extension that said hello, kept after it disconnects.
     ext: Mutex<Option<ExtensionInfo>>,
     welcome: Mutex<Welcome>,
-    /// The tab the extension last reported attached, by our `Attach` or from its popup.
-    adopted: Mutex<Option<i64>>,
+    tabs: Mutex<Tabs>,
+    /// The user lets the agent attach any tab (the extension's `policy`).
+    any_tab: AtomicBool,
+    next_id: AtomicU64,
 }
 
 /// What the last extension reported, for status displays.
@@ -85,7 +125,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub struct ExtRelay {
     inner: Arc<Inner>,
-    next_id: AtomicU64,
 }
 
 impl ExtRelay {
@@ -101,9 +140,10 @@ impl ExtRelay {
                     mode: "daemon".into(),
                     dashboard_url: None,
                 }),
-                adopted: Mutex::default(),
+                tabs: Mutex::default(),
+                any_tab: AtomicBool::new(false),
+                next_id: AtomicU64::new(1),
             }),
-            next_id: AtomicU64::new(1),
         }
     }
 
@@ -126,10 +166,49 @@ impl ExtRelay {
         lock(&self.inner.ext).clone()
     }
 
-    /// The tab the extension last reported attached (the popup's "Attach this tab" included),
-    /// until it detaches.
+    /// The tab the user attached last from the popup, while it stays attached.
     pub fn adopted(&self) -> Option<i64> {
-        *lock(&self.inner.adopted)
+        let t = lock(&self.inner.tabs);
+        t.attached
+            .iter()
+            .rev()
+            .find(|id| t.user.contains(id))
+            .copied()
+    }
+
+    /// Tabs the user attached from the popup, while they stay attached.
+    pub fn user_tabs(&self) -> HashSet<i64> {
+        lock(&self.inner.tabs).user.clone()
+    }
+
+    /// Tabs `open_tab` opened, while they stay attached.
+    pub fn agent_tabs(&self) -> HashSet<i64> {
+        lock(&self.inner.tabs).agent.clone()
+    }
+
+    /// Every attached tab, the one attached last at the end.
+    pub fn attached_tabs(&self) -> Vec<i64> {
+        lock(&self.inner.tabs).attached.clone()
+    }
+
+    /// Whether the user lets the agent use any tab (the popup's "Any tab").
+    pub fn any_tab(&self) -> bool {
+        self.inner.any_tab.load(Ordering::SeqCst)
+    }
+
+    /// The CDP transport of one attached tab: commands carry its id and only its events
+    /// come through.
+    pub fn tab(&self, tab_id: i64) -> ExtTab {
+        let events = lock(&self.inner.tabs)
+            .events
+            .entry(tab_id)
+            .or_insert_with(|| broadcast::channel(EVENT_CAPACITY).0)
+            .clone();
+        ExtTab {
+            inner: self.inner.clone(),
+            tab_id,
+            events,
+        }
     }
 
     /// Runs one link: `RelayMsg` JSON lines in both directions until either side closes or a
@@ -191,15 +270,60 @@ impl ExtRelay {
     }
 
     /// Attaches `chrome.debugger` to a tab; resolves when the extension reports `Attached`.
+    /// The extension refuses tabs it does not allow (see `any_tab`).
     pub async fn attach(&self, tab_id: i64) -> Result<()> {
-        self.request(RelayMsg::Attach { tab_id }, |m| match m {
-            RelayMsg::Attached { tab_id: t } if *t == tab_id => Some(Ok(())),
-            RelayMsg::Detached { tab_id: t, reason } if t.is_none_or(|t| t == tab_id) => Some(Err(
-                Error::Transport(format!("tab {tab_id} detached: {reason}")),
-            )),
+        lock(&self.inner.tabs).requested.insert(tab_id);
+        let res = self
+            .request(RelayMsg::Attach { tab_id }, |m| match m {
+                RelayMsg::Attached { tab_id: t } if *t == tab_id => Some(Ok(())),
+                RelayMsg::Detached { tab_id: t, reason } if t.is_none_or(|t| t == tab_id) => Some(
+                    Err(Error::Transport(format!("tab {tab_id} detached: {reason}"))),
+                ),
+                _ => None,
+            })
+            .await;
+        if res.is_err() {
+            lock(&self.inner.tabs).requested.remove(&tab_id);
+        }
+        res
+    }
+
+    /// Opens `url` in a new agent-owned tab, which the extension attaches; returns its id.
+    pub async fn open_tab(&self, url: &str, active: bool) -> Result<i64> {
+        let msg = RelayMsg::OpenTab {
+            url: url.to_string(),
+            active,
+        };
+        self.request(msg, |m| match m {
+            RelayMsg::Opened { tab_id } => Some(Ok(*tab_id)),
             _ => None,
         })
         .await
+    }
+
+    /// Closes an agent-owned tab; the extension refuses any other.
+    pub async fn close_tab(&self, tab_id: i64) -> Result<()> {
+        self.request(RelayMsg::CloseTab { tab_id }, |m| match m {
+            RelayMsg::Detached {
+                tab_id: Some(t), ..
+            } if *t == tab_id => Some(Ok(())),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Brings a tab to the front. The extension sends no reply.
+    pub fn activate_tab(&self, tab_id: i64) -> Result<()> {
+        self.inner.post(RelayMsg::ActivateTab { tab_id })
+    }
+
+    /// Detaches the debugger from one tab, leaving it open, and forgets it.
+    pub fn detach(&self, tab_id: i64) -> Result<()> {
+        self.inner.post(RelayMsg::Detach {
+            tab_id: Some(tab_id),
+        })?;
+        lock(&self.inner.tabs).detached(Some(tab_id));
+        Ok(())
     }
 
     pub async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
@@ -243,18 +367,61 @@ impl ExtRelay {
     }
 }
 
+/// Commands without a tab id go to the tab attached last, as before multi-tab.
 #[async_trait]
 impl CdpTransport for ExtRelay {
     async fn send(&self, session_id: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.inner.cdp(None, session_id, method, params).await
+    }
+
+    fn events(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+}
+
+/// One tab of the extension as a `CdpTransport` (`ExtRelay::tab`).
+pub struct ExtTab {
+    inner: Arc<Inner>,
+    tab_id: i64,
+    events: broadcast::Sender<Event>,
+}
+
+impl ExtTab {
+    pub fn tab_id(&self) -> i64 {
+        self.tab_id
+    }
+}
+
+#[async_trait]
+impl CdpTransport for ExtTab {
+    async fn send(&self, session_id: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.inner
+            .cdp(Some(self.tab_id), session_id, method, params)
+            .await
+    }
+
+    fn events(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+}
+
+impl Inner {
+    async fn cdp(
+        &self,
+        tab_id: Option<i64>,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            let mut c = lock(&self.inner.conn);
+            let mut c = lock(&self.conn);
             let Some((_, out)) = &c.active else {
                 return Err(Error::Transport("extension not connected".into()));
             };
             let msg = RelayMsg::Cdp {
-                tab_id: None,
+                tab_id,
                 session_id: session_id.map(String::from),
                 id,
                 method: method.to_string(),
@@ -265,25 +432,19 @@ impl CdpTransport for ExtRelay {
             }
             c.replies.insert(id, tx);
         }
-        let timeout = self.inner.config.command_timeout;
+        let timeout = self.config.command_timeout;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(Error::Transport(format!(
                 "extension disconnected during {method}"
             ))),
             Err(_) => {
-                lock(&self.inner.conn).replies.remove(&id);
+                lock(&self.conn).replies.remove(&id);
                 Err(Error::Timeout(format!("{method} after {timeout:?}")))
             }
         }
     }
 
-    fn events(&self) -> broadcast::Receiver<Event> {
-        self.inner.events.subscribe()
-    }
-}
-
-impl Inner {
     fn welcome_msg(&self) -> RelayMsg {
         let w = lock(&self.welcome).clone();
         RelayMsg::Welcome {
@@ -327,6 +488,8 @@ impl Inner {
         c.active = None;
         c.replies.clear();
         drop(c);
+        // The extension's debugger sessions end with it.
+        lock(&self.tabs).detached(None);
         let _ = self.notices.send(Notice::Disconnected);
     }
 
@@ -357,30 +520,41 @@ impl Inner {
                 let _ = reply.send(res);
             }
             RelayMsg::CdpEvent {
+                tab_id,
                 session_id,
                 method,
                 params,
-                ..
             } => {
-                let _ = self.events.send(Event {
+                let ev = Event {
                     session_id,
                     method,
                     params,
-                });
+                };
+                // No tab id: the tab attached last.
+                let tabs = lock(&self.tabs);
+                let tab = tab_id.or_else(|| tabs.attached.last().copied());
+                if let Some(tx) = tab.and_then(|t| tabs.events.get(&t)) {
+                    let _ = tx.send(ev.clone());
+                }
+                drop(tabs);
+                let _ = self.events.send(ev);
             }
+            RelayMsg::Policy { any_tab } => self.any_tab.store(any_tab, Ordering::SeqCst),
             RelayMsg::Pong => {}
             m @ (RelayMsg::Attached { .. }
+            | RelayMsg::Opened { .. }
             | RelayMsg::Detached { .. }
             | RelayMsg::Tabs { .. }
             | RelayMsg::Error { .. }) => {
                 match &m {
-                    RelayMsg::Attached { tab_id } => *lock(&self.adopted) = Some(*tab_id),
-                    RelayMsg::Detached { tab_id, .. } => {
-                        let mut a = lock(&self.adopted);
-                        if tab_id.is_none() || *tab_id == *a {
-                            *a = None;
-                        }
+                    RelayMsg::Attached { tab_id } => lock(&self.tabs).attached(*tab_id),
+                    RelayMsg::Opened { tab_id } => {
+                        let mut t = lock(&self.tabs);
+                        t.agent.insert(*tab_id);
+                        t.user.remove(tab_id);
+                        t.attached(*tab_id);
                     }
+                    RelayMsg::Detached { tab_id, .. } => lock(&self.tabs).detached(*tab_id),
                     _ => {}
                 }
                 let _ = self.notices.send(Notice::Msg(m));

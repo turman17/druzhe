@@ -43,17 +43,54 @@ enum Source {
     Extension,
 }
 
-struct Conn {
-    source: Option<Source>,
-    cdp: Option<Arc<dyn CdpTransport>>,
-    /// Flat session of the attached tab (direct only), detached on tab switch.
-    session: Option<String>,
+/// Who a tab belongs to: the agent opened it, or the user handed it over (an attach, or the
+/// extension's popup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Agent,
+    User,
+}
+
+impl Owner {
+    fn as_str(self) -> &'static str {
+        match self {
+            Owner::Agent => "agent",
+            Owner::User => "user",
+        }
+    }
+}
+
+/// The key of the embedded browser (`set_browser`), which has no Chrome tab id.
+const EMBEDDED: &str = "embedded";
+
+/// One attached tab.
+struct TabConn {
     tab: Option<Tab>,
+    owner: Option<Owner>,
+    /// What the page is driven over: the tab's relay view, or the browser WebSocket.
+    cdp: Option<Arc<dyn CdpTransport>>,
+    /// Flat session of the tab (direct only).
+    session: Option<String>,
     browser: Arc<dyn Browser>,
     /// The same tab as `browser` when it is a real Chrome page (overlay toggle).
     page: Option<Arc<CdpBrowser>>,
+}
+
+/// One connection per source, with the tabs attached over it and the one the agent works in.
+struct Conn {
+    source: Option<Source>,
+    /// The browser WebSocket (direct) or the relay, shared by every tab.
+    cdp: Option<Arc<dyn CdpTransport>>,
     /// `Browser.getVersion` product, e.g. `Chrome/131.0.6778.86` (direct only).
     chrome_version: Option<String>,
+    tabs: HashMap<String, TabConn>,
+    current: Option<String>,
+}
+
+impl Conn {
+    fn cur(&self) -> Option<&TabConn> {
+        self.current.as_ref().and_then(|id| self.tabs.get(id))
+    }
 }
 
 /// The attached tab, counting ref generations: every snapshot renumbers refs and a navigation
@@ -120,8 +157,9 @@ impl Fence {
     }
 }
 
-/// The screencast runs on the attached tab: its transport and flat session (`None`: the
-/// transport is rooted at the tab). Never connects. A tab showing the dashboard
+/// The screencast runs on the current tab: its transport and flat session (`None`: the
+/// transport is rooted at the tab). Each tab has its own session (direct) or relay view
+/// (extension), so a tab switch changes the key and restarts the cast. Never connects. A tab showing the dashboard
 /// (navigated there after attach) is no target, so it is never cast or recorded.
 struct ConnSource {
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
@@ -133,8 +171,8 @@ impl record::Source for ConnSource {
     async fn target(&self) -> Option<record::PageTarget> {
         let (target, browser) = {
             let conn = self.conn.lock().await;
-            let c = conn.as_ref()?;
-            ((c.cdp.clone()?, c.session.clone()), c.browser.clone())
+            let t = conn.as_ref()?.cur()?;
+            ((t.cdp.clone()?, t.session.clone()), t.browser.clone())
         };
         let url = browser.url().await.ok()?;
         (!self.fence.blocks(&url)).then_some(target)
@@ -289,15 +327,42 @@ impl Service {
 
     /// Uses `browser` as the attached tab, e.g. a test fake or an embedder's own connection.
     pub async fn set_browser(&self, browser: Arc<dyn Browser>) {
+        let tab = TabConn {
+            tab: None,
+            owner: Some(Owner::User),
+            cdp: None,
+            session: None,
+            browser: self.counted(browser),
+            page: None,
+        };
         *self.conn.lock().await = Some(Conn {
             source: None,
             cdp: None,
+            chrome_version: None,
+            tabs: HashMap::from([(EMBEDDED.to_string(), tab)]),
+            current: Some(EMBEDDED.to_string()),
+        });
+    }
+
+    /// Adds a fake tab next to the current one (tests of tab switching).
+    #[cfg(test)]
+    pub(crate) async fn add_test_tab(&self, id: &str, browser: Arc<dyn Browser>, agent: bool) {
+        let t = TabConn {
+            tab: Some(Tab {
+                id: id.into(),
+                ..Tab::default()
+            }),
+            owner: Some(if agent { Owner::Agent } else { Owner::User }),
+            cdp: None,
             session: None,
-            tab: None,
             browser: self.counted(browser),
             page: None,
-            chrome_version: None,
-        });
+        };
+        let mut conn = self.conn.lock().await;
+        conn.as_mut()
+            .expect("set_browser first")
+            .tabs
+            .insert(id.into(), t);
     }
 
     /// The flow store, shared with in-process callers (MCP `flow_save` / `flow_heal`).
@@ -324,8 +389,13 @@ impl Service {
         self.relay.clone()
     }
 
-    fn counted(&self, inner: Arc<dyn Browser>) -> Arc<dyn Browser> {
+    /// Voids every ref handed out so far: the page they came from is no longer current.
+    fn bump(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn counted(&self, inner: Arc<dyn Browser>) -> Arc<dyn Browser> {
+        self.bump();
         Arc::new(Counted {
             inner,
             generation: self.generation.clone(),
@@ -400,6 +470,9 @@ impl Service {
                 .await
             }
             Command::Tabs => self.tabs().await,
+            Command::TabOpen { url } => self.open_tab(&url).await,
+            Command::TabSwitch { tab_id } => self.switch_tab(&tab_id).await,
+            Command::TabClose { tab_id } => self.close_tab(&tab_id).await,
             Command::ExtensionLink => {
                 bail!("extension_link is only served on the daemon socket, to the native host")
             }
@@ -468,7 +541,7 @@ impl Service {
             "mode": *lock(&self.mode),
             "connected": conn.is_some(),
             "transport": transport,
-            "tab": conn.as_ref().and_then(|c| c.tab.clone()),
+            "tab": conn.as_ref().and_then(|c| c.cur()?.tab.clone()),
             "chrome": conn.as_ref().and_then(|c| match &c.source {
                 Some(Source::Direct(ws)) => Some(json!({
                     "version": c.chrome_version,
@@ -559,23 +632,7 @@ impl Service {
     async fn connect(&self, a: AttachArgs) -> Result<Value> {
         let source = self.source(&a).await?;
         let mut conn = self.conn.lock().await;
-        let reuse = conn
-            .as_ref()
-            .filter(|c| c.source.as_ref() == Some(&source))
-            .and_then(|c| c.cdp.clone().map(|cdp| (cdp, c.session.clone())));
-        let known_version = conn
-            .as_ref()
-            .filter(|_| reuse.is_some())
-            .and_then(|c| c.chrome_version.clone());
-        let cdp: Arc<dyn CdpTransport> = match (&reuse, &source) {
-            (Some((cdp, _)), _) => cdp.clone(),
-            (None, Source::Direct(ws)) => Arc::new(
-                WsTransport::connect(ws)
-                    .await
-                    .context("connect to Chrome (did you click Allow?)")?,
-            ),
-            (None, Source::Extension) => self.relay.clone(),
-        };
+        let cdp = self.link(&mut conn, &source).await?;
         let tabs = self.list_tabs(&source, cdp.as_ref()).await?;
         // Our own dashboard pages are never attached (the model could approve its own
         // confirmations there).
@@ -585,74 +642,314 @@ impl Service {
             Source::Direct(_) => None,
         };
         let tab = connect::pick_tab(&tabs, a.tab.as_deref(), adopted.as_deref())?.clone();
-        let (page, session) = match &source {
+        let c = conn.as_mut().context("not connected")?;
+        if !c.tabs.contains_key(&tab.id) {
+            // Direct: a tab the user attached is theirs. Extension: as the extension says.
+            let owner = match source {
+                Source::Direct(_) => Some(Owner::User),
+                Source::Extension => None,
+            };
+            let t = self.attach_tab(&source, &cdp, tab.clone(), owner).await?;
+            c.tabs.insert(tab.id.clone(), t);
+        }
+        c.current = Some(tab.id.clone());
+        self.bump();
+        let transport = match source {
+            Source::Direct(_) => "direct",
+            Source::Extension => "extension",
+        };
+        tracing::info!(transport, tab = %tab.id, "attached");
+        Ok(json!({"transport": transport, "tab": tab, "tabs": tabs}))
+    }
+
+    /// The connection to `source`: the open one, else a new one (dropping the tabs of
+    /// another source).
+    async fn link(
+        &self,
+        conn: &mut Option<Conn>,
+        source: &Source,
+    ) -> Result<Arc<dyn CdpTransport>> {
+        if let Some(c) = conn.as_ref().filter(|c| c.source.as_ref() == Some(source))
+            && let Some(cdp) = &c.cdp
+        {
+            return Ok(cdp.clone());
+        }
+        let cdp: Arc<dyn CdpTransport> = match source {
+            Source::Direct(ws) => Arc::new(
+                WsTransport::connect(ws)
+                    .await
+                    .context("connect to Chrome (did you click Allow?)")?,
+            ),
+            Source::Extension => self.relay.clone(),
+        };
+        let chrome_version = match source {
+            Source::Direct(_) => chrome_version(cdp.as_ref()).await,
+            Source::Extension => None,
+        };
+        *conn = Some(Conn {
+            source: Some(source.clone()),
+            cdp: Some(cdp.clone()),
+            chrome_version,
+            tabs: HashMap::new(),
+            current: None,
+        });
+        Ok(cdp)
+    }
+
+    /// The open connection, else one to the configured source with no tab attached yet.
+    async fn ensure_link(
+        &self,
+        conn: &mut Option<Conn>,
+    ) -> Result<(Source, Arc<dyn CdpTransport>)> {
+        if let Some(c) = conn.as_ref() {
+            return match (&c.source, &c.cdp) {
+                (Some(s), Some(cdp)) => Ok((s.clone(), cdp.clone())),
+                _ => bail!("tabs need a Chrome connection; run `bagent attach`"),
+            };
+        }
+        let source = self.source(&AttachArgs::default()).await?;
+        let cdp = self.link(conn, &source).await?;
+        Ok((source, cdp))
+    }
+
+    /// Attaches the debugger to `tab` and readies its page (upload dirs, overlay).
+    async fn attach_tab(
+        &self,
+        source: &Source,
+        cdp: &Arc<dyn CdpTransport>,
+        tab: Tab,
+        owner: Option<Owner>,
+    ) -> Result<TabConn> {
+        let (tab_cdp, page, session, owner) = match source {
             Source::Direct(_) => {
-                if let Some((_, Some(old))) = &reuse {
-                    let p = json!({"sessionId": old});
-                    let _ = cdp.send(None, "Target.detachFromTarget", p).await;
-                }
                 let s = connect::attach_target(cdp.as_ref(), &tab.id).await?;
                 let b = CdpBrowser::attach(cdp.clone(), Some(&s)).await?;
-                (Arc::new(b), Some(s))
+                (cdp.clone(), b, Some(s), owner)
             }
             Source::Extension => {
-                let id = tab.id.parse().context("extension tab id")?;
-                self.relay.attach(id).await?;
+                let id: i64 = tab.id.parse().context("extension tab id")?;
+                // A tab the extension opened (or the user attached) is attached already.
+                if !self.relay.attached_tabs().contains(&id) {
+                    self.relay.attach(id).await?;
+                }
+                let owner = if self.relay.agent_tabs().contains(&id) {
+                    Some(Owner::Agent)
+                } else if self.relay.user_tabs().contains(&id) {
+                    Some(Owner::User)
+                } else {
+                    owner
+                };
                 // chrome.debugger addresses the tab root without a session id.
-                (Arc::new(CdpBrowser::attach(cdp.clone(), None).await?), None)
+                let view: Arc<dyn CdpTransport> = Arc::new(self.relay.tab(id));
+                let b = CdpBrowser::attach(view.clone(), None).await?;
+                (view, b, None, owner)
             }
         };
+        let page = Arc::new(page);
         page.set_upload_dirs(self.config.guard.upload_dirs()).await;
         if self.host_overlay()
             && let Err(e) = page.set_overlay(true).await
         {
             tracing::warn!("overlay: {e}");
         }
-        let chrome_version = match (&source, known_version) {
-            (Source::Direct(_), None) => chrome_version(cdp.as_ref()).await,
-            (_, v) => v,
-        };
-        let transport = match source {
-            Source::Direct(_) => "direct",
-            Source::Extension => "extension",
-        };
-        tracing::info!(transport, tab = %tab.id, "attached");
-        *conn = Some(Conn {
-            source: Some(source),
-            cdp: Some(cdp),
+        Ok(TabConn {
+            tab: Some(tab),
+            owner,
+            cdp: Some(tab_cdp),
             session,
-            tab: Some(tab.clone()),
             browser: self.counted(page.clone()),
             page: Some(page),
-            chrome_version,
-        });
-        Ok(json!({"transport": transport, "tab": tab, "tabs": tabs}))
+        })
+    }
+
+    /// Opens `url` in a new agent-owned tab (the Druzhe group with the extension) and makes
+    /// it current.
+    pub async fn open_tab(&self, url: &str) -> Result<Value> {
+        let _busy = self.exclusive("a tab change").await?;
+        self.guard(&[])?.check_url(url)?;
+        let mut conn = self.conn.lock().await;
+        let (source, cdp) = self.ensure_link(&mut conn).await?;
+        let id = match &source {
+            Source::Direct(_) => bagent_cdp::create_target(cdp.as_ref(), url).await?,
+            Source::Extension => self.relay.open_tab(url, true).await?.to_string(),
+        };
+        let tab = Tab {
+            id: id.clone(),
+            url: url.to_string(),
+            owner: Some(Owner::Agent.as_str().into()),
+            allowed: true,
+            current: true,
+            ..Tab::default()
+        };
+        let t = self
+            .attach_tab(&source, &cdp, tab.clone(), Some(Owner::Agent))
+            .await?;
+        let c = conn.as_mut().context("not connected")?;
+        c.tabs.insert(id.clone(), t);
+        c.current = Some(id);
+        self.bump();
+        Ok(json!({"tab": tab}))
+    }
+
+    /// Makes `id` the current tab, attaching it first if it is allowed: the agent's own,
+    /// one the user handed over, or any with `any_tab`. Brings it to the front.
+    pub async fn switch_tab(&self, id: &str) -> Result<Value> {
+        let _busy = self.exclusive("a tab change").await?;
+        let mut conn = self.conn.lock().await;
+        if let Some(c) = conn.as_mut() {
+            self.prune(c);
+        }
+        if !conn.as_ref().is_some_and(|c| c.tabs.contains_key(id)) {
+            let (source, cdp) = self.ensure_link(&mut conn).await?;
+            let tabs = self.visible(self.list_tabs(&source, cdp.as_ref()).await?);
+            let tab = tabs
+                .into_iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| anyhow!("no tab {id:?}; see `tabs`"))?;
+            // The extension enforces its own policy on attach.
+            if matches!(source, Source::Direct(_)) && !self.any_tab(&source) {
+                bail!(
+                    "tab not allowed: open your own with tab_open, have the user attach it \
+                     (`bagent attach --tab {id}`), or set `[chrome] any_tab = true`"
+                );
+            }
+            let t = self.attach_tab(&source, &cdp, tab, None).await?;
+            conn.as_mut()
+                .context("not connected")?
+                .tabs
+                .insert(id.to_string(), t);
+        }
+        let c = conn.as_mut().context("not connected")?;
+        c.current = Some(id.to_string());
+        self.bump();
+        let t = &c.tabs[id];
+        let front = match (&c.source, &c.cdp) {
+            (Some(Source::Direct(_)), Some(cdp)) => {
+                bagent_cdp::activate_target(cdp.as_ref(), id).await
+            }
+            (Some(Source::Extension), _) => id
+                .parse()
+                .map_err(|_| bagent_core::Error::Other(format!("bad tab id {id}")))
+                .and_then(|n| self.relay.activate_tab(n)),
+            _ => Ok(()),
+        };
+        if let Err(e) = front {
+            tracing::warn!("activate tab {id}: {e}");
+        }
+        if let Some(p) = &t.page
+            && let Err(e) = p.set_overlay(self.host_overlay()).await
+        {
+            tracing::warn!("overlay: {e}");
+        }
+        Ok(json!({"tab": t.tab}))
+    }
+
+    /// Closes a tab the agent opened. If it was current, no tab is until the next switch,
+    /// open or attach.
+    pub async fn close_tab(&self, id: &str) -> Result<Value> {
+        let _busy = self.exclusive("a tab change").await?;
+        let mut conn = self.conn.lock().await;
+        let c = conn.as_mut().ok_or_else(|| anyhow!("not connected"))?;
+        let ours = c.tabs.get(id).and_then(|t| t.owner) == Some(Owner::Agent);
+        match (&c.source, &c.cdp) {
+            (Some(Source::Direct(_)), Some(cdp)) if ours => {
+                bagent_cdp::close_target(cdp.as_ref(), id).await?
+            }
+            (Some(Source::Extension), _)
+                if ours
+                    || id
+                        .parse()
+                        .is_ok_and(|n| self.relay.agent_tabs().contains(&n)) =>
+            {
+                self.relay.close_tab(id.parse()?).await?
+            }
+            _ => bail!("only tabs Druzhe opened can be closed"),
+        }
+        c.tabs.remove(id);
+        if c.current.as_deref() == Some(id) {
+            c.current = None;
+        }
+        self.bump();
+        Ok(json!({"closed": id, "current": c.current}))
+    }
+
+    /// Whether the agent may switch to tabs that are neither its own nor handed over.
+    fn any_tab(&self, source: &Source) -> bool {
+        match source {
+            Source::Direct(_) => self.live_config().chrome.any_tab,
+            Source::Extension => self.relay.any_tab(),
+        }
+    }
+
+    /// Drops extension tabs the extension no longer has attached (closed, or the user ended
+    /// debugging from the infobar).
+    fn prune(&self, c: &mut Conn) {
+        if c.source != Some(Source::Extension) {
+            return;
+        }
+        let attached = self.relay.attached_tabs();
+        c.tabs
+            .retain(|id, _| id.parse().is_ok_and(|n: i64| attached.contains(&n)));
+        if c.current
+            .as_ref()
+            .is_some_and(|id| !c.tabs.contains_key(id))
+        {
+            c.current = None;
+            self.bump();
+        }
     }
 
     async fn tabs(&self) -> Result<Value> {
-        self.browser().await?;
-        let conn = self.conn.lock().await;
-        let c = conn.as_ref().ok_or_else(|| anyhow!("not connected"))?;
+        if self.conn.lock().await.is_none() {
+            self.browser().await?;
+        }
+        let mut conn = self.conn.lock().await;
+        let c = conn.as_mut().ok_or_else(|| anyhow!("not connected"))?;
+        self.prune(c);
         let (Some(source), Some(cdp)) = (&c.source, &c.cdp) else {
             bail!("tab listing needs a Chrome connection; run `bagent attach`");
         };
         let mut tabs = self.visible(self.list_tabs(source, cdp.as_ref()).await?);
-        let current = c.tab.as_ref().map(|t| t.id.clone());
+        let any = self.any_tab(source);
         for t in &mut tabs {
-            t.active = Some(&t.id) == current.as_ref();
+            let ours = c.tabs.get(&t.id);
+            if t.owner.is_none() {
+                t.owner = ours.and_then(|o| o.owner).map(|o| o.as_str().into());
+            }
+            t.allowed = match source {
+                Source::Direct(_) => t.owner.is_some() || any,
+                // The extension decides, and an attached tab is one it allowed.
+                Source::Extension => t.allowed || ours.is_some(),
+            };
+            t.current = c.current.as_ref() == Some(&t.id);
         }
-        Ok(json!({"tabs": tabs}))
+        Ok(json!({"tabs": tabs, "current": c.current}))
     }
 
-    /// The attached tab, connecting with the config defaults first if needed.
-    /// A tab the user attached from the extension's popup replaces an extension tab.
+    /// The current tab, connecting with the config defaults first if needed.
+    /// A tab the user attached from the extension's popup replaces a current tab that is
+    /// not the agent's own.
     pub async fn browser(&self) -> Result<Arc<dyn Browser>> {
         let mut extension = false;
-        if let Some(c) = self.conn.lock().await.as_ref() {
-            if !self.adopted_elsewhere(c) {
-                return Ok(c.browser.clone());
+        {
+            let mut conn = self.conn.lock().await;
+            if let Some(c) = conn.as_mut() {
+                self.prune(c);
+                if c.tabs.is_empty() && c.source == Some(Source::Extension) {
+                    // The extension lost every tab (or relinked): start over.
+                    *conn = None;
+                } else if !self.adopted_elsewhere(c) {
+                    if let Some(t) = c.cur() {
+                        return Ok(t.browser.clone());
+                    }
+                    bail!(
+                        "no current tab (it was closed or detached): switch to a tab, open one, \
+                         or attach"
+                    );
+                } else {
+                    extension = true;
+                }
             }
-            extension = true;
         }
         self.connect(AttachArgs {
             extension,
@@ -661,30 +958,38 @@ impl Service {
         .await?;
         let conn = self.conn.lock().await;
         conn.as_ref()
-            .map(|c| c.browser.clone())
+            .and_then(|c| c.cur())
+            .map(|t| t.browser.clone())
             .ok_or_else(|| anyhow!("not connected"))
     }
 
-    /// True when `c` is an extension tab but the extension now has another tab attached.
+    /// True when `c` is an extension connection whose current tab is not the agent's own,
+    /// and the user attached another tab from the popup since.
     fn adopted_elsewhere(&self, c: &Conn) -> bool {
-        let adopted = self.relay.adopted().map(|id| id.to_string());
+        let Some(adopted) = self.relay.adopted().map(|id| id.to_string()) else {
+            return false;
+        };
         c.source == Some(Source::Extension)
-            && adopted.is_some()
-            && c.tab.as_ref().map(|t| &t.id) != adopted.as_ref()
+            && !c.tabs.contains_key(&adopted)
+            && c.cur().and_then(|t| t.owner) != Some(Owner::Agent)
     }
 
     pub fn host_overlay(&self) -> bool {
         self.host_overlay.load(Ordering::SeqCst)
     }
 
-    /// Turns the activity overlay on or off for host-driven actions, on the attached tab now
+    /// Turns the activity overlay on or off for host-driven actions, on the attached tabs now
     /// and on every tab attached later.
     pub async fn set_host_overlay(&self, on: bool) {
         self.host_overlay.store(on, Ordering::SeqCst);
-        if let Some(p) = self.page().await
-            && let Err(e) = p.set_overlay(on).await
-        {
-            tracing::warn!("overlay: {e}");
+        let pages: Vec<_> = match self.conn.lock().await.as_ref() {
+            Some(c) => c.tabs.values().filter_map(|t| t.page.clone()).collect(),
+            None => vec![],
+        };
+        for p in pages {
+            if let Err(e) = p.set_overlay(on).await {
+                tracing::warn!("overlay: {e}");
+            }
         }
     }
 
@@ -693,9 +998,9 @@ impl Service {
         self.live.clone()
     }
 
-    /// The attached tab as a Chrome page, when it is one (not a test fake).
+    /// The current tab as a Chrome page, when it is one (not a test fake).
     pub async fn page(&self) -> Option<Arc<CdpBrowser>> {
-        self.conn.lock().await.as_ref().and_then(|c| c.page.clone())
+        self.conn.lock().await.as_ref()?.cur()?.page.clone()
     }
 
     pub fn confirm(&self) -> Arc<dyn Confirm> {
@@ -1127,14 +1432,20 @@ mod tests {
         use crate::record::Source as _;
         let fake = Arc::new(FakeBrowser::new("https://shop.test/"));
         let cdp: Arc<dyn CdpTransport> = crate::record::fake::cdp();
-        let conn = Arc::new(tokio::sync::Mutex::new(Some(Conn {
-            source: None,
+        let tab = TabConn {
+            tab: None,
+            owner: None,
             cdp: Some(cdp),
             session: Some("S".into()),
-            tab: None,
             browser: fake.clone(),
             page: None,
+        };
+        let conn = Arc::new(tokio::sync::Mutex::new(Some(Conn {
+            source: None,
+            cdp: None,
             chrome_version: None,
+            tabs: HashMap::from([("1".to_string(), tab)]),
+            current: Some("1".into()),
         })));
         let fence = Arc::new(Fence::default());
         *lock(&fence.ui_port) = Some(48125);
@@ -1155,8 +1466,7 @@ mod tests {
         let tab = |id: &str, url: &str| Tab {
             id: id.into(),
             url: url.into(),
-            title: String::new(),
-            active: false,
+            ..Tab::default()
         };
         let shown = s.visible(vec![
             tab("1", "http://127.0.0.1:48123/#token=t"),
@@ -1531,6 +1841,195 @@ mod tests {
             "{acts:?}"
         );
         assert_eq!(acts.len(), 3);
+    }
+
+    /// A browser connection that opens tabs `T1`, `T2`... next to the user's tab `U`.
+    #[derive(Default)]
+    struct FakeChrome {
+        sent: Mutex<Vec<(String, Value)>>,
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl FakeChrome {
+        fn sent(&self, method: &str) -> Vec<Value> {
+            lock(&self.sent)
+                .iter()
+                .filter(|(m, _)| m == method)
+                .map(|(_, p)| p.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CdpTransport for FakeChrome {
+        async fn send(
+            &self,
+            _: Option<&str>,
+            method: &str,
+            params: Value,
+        ) -> bagent_core::Result<Value> {
+            lock(&self.sent).push((method.into(), params.clone()));
+            Ok(match method {
+                "Target.createTarget" => {
+                    let mut o = lock(&self.opened);
+                    let id = format!("T{}", o.len() + 1);
+                    o.push(id.clone());
+                    json!({"targetId": id})
+                }
+                "Target.attachToTarget" => {
+                    json!({"sessionId": format!("S-{}", params["targetId"])})
+                }
+                "Target.getTargets" => {
+                    let mut infos = vec![json!({"targetId": "U", "type": "page",
+                                                "url": "https://user.test/", "title": "U"})];
+                    for id in lock(&self.opened).iter() {
+                        infos.push(json!({"targetId": id, "type": "page",
+                                          "url": "https://a.test/", "title": id}));
+                    }
+                    json!({"targetInfos": infos})
+                }
+                _ => json!({}),
+            })
+        }
+        fn events(&self) -> tokio::sync::broadcast::Receiver<bagent_cdp::Event> {
+            tokio::sync::broadcast::channel(1).1
+        }
+    }
+
+    async fn direct(name: &str) -> (Service, Arc<FakeChrome>) {
+        let (s, _, _) = svc(name, Decision::Approve).await;
+        let chrome = Arc::new(FakeChrome::default());
+        *s.conn.lock().await = Some(Conn {
+            source: Some(Source::Direct("ws://127.0.0.1:1/devtools/browser/x".into())),
+            cdp: Some(chrome.clone()),
+            chrome_version: None,
+            tabs: HashMap::new(),
+            current: None,
+        });
+        (s, chrome)
+    }
+
+    async fn ok(s: &Service, cmd: Value) -> Value {
+        let r = call(s, cmd).await;
+        assert!(r.success, "{r:?}");
+        r.data.unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_mode_opens_switches_and_closes_its_own_tabs() {
+        let (s, chrome) = direct("direct-tabs").await;
+        let t = ok(&s, json!({"action": "tab_open", "url": "https://a.test/"})).await;
+        assert_eq!(t["tab"]["id"], "T1");
+        assert_eq!(
+            chrome.sent("Target.createTarget"),
+            [json!({"url": "https://a.test/"})]
+        );
+        ok(&s, json!({"action": "tab_open", "url": "https://a.test/"})).await;
+
+        let list = ok(&s, json!({"action": "tabs"})).await;
+        assert_eq!(list["current"], "T2");
+        let row = |id: &str| {
+            list["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("T1")["owner"], "agent");
+        assert_eq!(row("T1")["allowed"], true);
+        assert_eq!(row("T2")["current"], true);
+        assert!(row("U").get("owner").is_none());
+        assert_eq!(row("U")["allowed"], false);
+
+        // A user tab nobody handed over is refused without any_tab.
+        let r = call(&s, json!({"action": "tab_switch", "tab_id": "U"})).await;
+        assert!(r.error.unwrap().contains("tab not allowed"));
+        assert!(ok(&s, json!({"action": "tab_switch", "tab_id": "T1"})).await["tab"]["id"] == "T1");
+        assert_eq!(
+            chrome.sent("Target.activateTarget"),
+            [json!({"targetId": "T1"})]
+        );
+
+        let r = call(&s, json!({"action": "tab_close", "tab_id": "U"})).await;
+        assert!(r.error.unwrap().contains("only tabs Druzhe opened"));
+        let c = ok(&s, json!({"action": "tab_close", "tab_id": "T1"})).await;
+        assert!(c["current"].is_null(), "{c}");
+        assert_eq!(
+            chrome.sent("Target.closeTarget"),
+            [json!({"targetId": "T1"})]
+        );
+        // The closed tab was current: nothing is until the next switch or open.
+        let r = call(&s, json!({"action": "snapshot"})).await;
+        assert!(r.error.unwrap().contains("no current tab"));
+        ok(&s, json!({"action": "tab_switch", "tab_id": "T2"})).await;
+        assert_eq!(s.conn.lock().await.as_ref().unwrap().tabs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_mode_any_tab_allows_user_tabs() {
+        let (s, _) = direct("direct-any").await;
+        let mut c = s.live_config();
+        c.chrome.any_tab = true;
+        s.reload_config(c);
+        ok(&s, json!({"action": "tab_switch", "tab_id": "U"})).await;
+        let list = ok(&s, json!({"action": "tabs"})).await;
+        assert_eq!(list["tabs"][0]["allowed"], true);
+        assert_eq!(list["current"], "U");
+        // Still not the agent's to close.
+        assert!(
+            !call(&s, json!({"action": "tab_close", "tab_id": "U"}))
+                .await
+                .success
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_open_follows_the_guard() {
+        let (s, chrome) = direct("direct-fence").await;
+        s.set_ui_port(48127);
+        let r = call(
+            &s,
+            json!({"action": "tab_open", "url": "http://127.0.0.1:48127/"}),
+        )
+        .await;
+        assert!(!r.success);
+        assert!(chrome.sent("Target.createTarget").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_switch_refuses_refs_from_the_other_tab() {
+        let (s, a, _) = svc("switch-stale", Decision::Approve).await;
+        let b = Arc::new(FakeBrowser::new("https://b.test/"));
+        {
+            let mut conn = s.conn.lock().await;
+            let c = conn.as_mut().unwrap();
+            let t = TabConn {
+                tab: None,
+                owner: Some(Owner::Agent),
+                cdp: None,
+                session: None,
+                browser: s.counted(b.clone()),
+                page: None,
+            };
+            c.tabs.insert("B".into(), t);
+        }
+        let snap = json!({"action": "snapshot", "opts": {"interactive": true}});
+        let seen = ok(&s, snap.clone()).await["generation"].clone();
+        ok(&s, json!({"action": "tab_switch", "tab_id": "B"})).await;
+        let click = json!({"action": "act", "generation": seen,
+                           "step": {"action": "click", "target": {"ref": "e1"}}});
+        let e = call(&s, click).await.error.unwrap();
+        assert!(e.contains("stale ref"), "{e}");
+        assert!(a.acts.lock().unwrap().is_empty() && b.acts.lock().unwrap().is_empty());
+        // Acts go to the new current tab.
+        let now = ok(&s, snap).await["generation"].clone();
+        let click = json!({"action": "act", "generation": now,
+                           "step": {"action": "click", "target": {"ref": "e1"}}});
+        ok(&s, click).await;
+        assert_eq!(b.acts.lock().unwrap().len(), 1);
+        assert!(a.acts.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -57,6 +57,43 @@ impl BrowserKind {
     }
 }
 
+/// An MCP host app that `setup --host` registers bagent with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Host {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+/// The host's own command that adds `<exe> mcp` as the user-wide `bagent` MCP server.
+pub fn host_add_command(host: Host, exe: &Path) -> Vec<String> {
+    let exe = exe.to_string_lossy();
+    let argv: &[&str] = match host {
+        Host::Claude => &[
+            "claude", "mcp", "add", "--scope", "user", "bagent", "--", &exe, "mcp",
+        ],
+        // Codex keeps one user-wide config.
+        Host::Codex => &["codex", "mcp", "add", "bagent", "--", &exe, "mcp"],
+        Host::Gemini => &[
+            "gemini", "mcp", "add", "--scope", "user", "bagent", &exe, "mcp",
+        ],
+    };
+    argv.iter().map(|s| s.to_string()).collect()
+}
+
+/// `argv` as one line to paste into a shell.
+pub fn shell_line(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            let plain = a
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./=:@".contains(c));
+            if plain { a.clone() } else { sh_quote(a) }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Only this browser; default: every one installed.
@@ -294,5 +331,22 @@ mod tests {
             ..Options::default()
         };
         assert!(install(&home, &home.join("d"), Path::new("/b"), &[], &opts).is_err());
+    }
+
+    #[test]
+    fn host_commands_register_the_absolute_binary() {
+        let exe = Path::new("/opt/my tools/bagent");
+        assert_eq!(
+            shell_line(&host_add_command(Host::Claude, exe)),
+            "claude mcp add --scope user bagent -- '/opt/my tools/bagent' mcp"
+        );
+        assert_eq!(
+            shell_line(&host_add_command(Host::Codex, exe)),
+            "codex mcp add bagent -- '/opt/my tools/bagent' mcp"
+        );
+        assert_eq!(
+            shell_line(&host_add_command(Host::Gemini, exe)),
+            "gemini mcp add --scope user bagent '/opt/my tools/bagent' mcp"
+        );
     }
 }

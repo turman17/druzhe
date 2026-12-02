@@ -4,6 +4,7 @@
 
 mod discover;
 mod launch;
+mod target;
 mod ws;
 
 use std::time::Duration;
@@ -15,6 +16,7 @@ use tokio::sync::broadcast;
 
 pub use discover::{default_user_data_dirs, discover, parse_devtools_active_port};
 pub use launch::{Chrome, find_chrome};
+pub use target::{activate_target, close_target, create_target};
 pub use ws::WsTransport;
 
 /// A CDP event. `params` stays untyped so events from newer Chrome versions never fail to parse.
