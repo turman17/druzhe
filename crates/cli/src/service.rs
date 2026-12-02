@@ -327,6 +327,10 @@ pub struct Parts {
     pub confirm: Arc<dyn Confirm>,
 }
 
+/// How long to wait for the extension link before saying it is not connected: a little
+/// more than the native host's 2 s retry.
+const EXTENSION_GRACE: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Default)]
 pub struct AttachArgs {
     pub ws_url: Option<String>,
@@ -735,14 +739,18 @@ impl Service {
             .user_data_dir
             .as_deref()
             .or(self.config.chrome.user_data_dir.as_deref());
-        let ext_ready = self.relay.is_connected();
+        // Right after this process took the socket the native host is still relinking.
+        let ext_ready = || self.relay.wait_connected(EXTENSION_GRACE);
         match mode {
             ChromeMode::Direct => Ok(Source::Direct(bagent_cdp::discover(dir)?)),
-            ChromeMode::Extension if ext_ready => Ok(Source::Extension),
+            ChromeMode::Extension if ext_ready().await => Ok(Source::Extension),
             ChromeMode::Extension => bail!("extension not connected: {}", extension_hint()),
             ChromeMode::Auto => match bagent_cdp::discover(dir) {
                 Ok(ws) => Ok(Source::Direct(ws)),
-                Err(_) if ext_ready => Ok(Source::Extension),
+                // Without `bagent setup` no extension can link: fail at once.
+                Err(_) if crate::setup::host_installed() && ext_ready().await => {
+                    Ok(Source::Extension)
+                }
                 Err(e) => Err(anyhow!("{e}; or use the extension: {}", extension_hint())),
             },
         }

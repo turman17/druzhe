@@ -116,6 +116,21 @@ async fn connected_only_after_hello_which_gets_a_welcome() {
 }
 
 #[tokio::test]
+async fn wait_connected_sees_a_late_link() {
+    // A new socket owner (mcp taking over from the dashboard) is asked to act before the
+    // native host relinks; waiting briefly beats failing at once.
+    let relay = relay();
+    assert!(!relay.wait_connected(Duration::from_millis(50)).await);
+    let r = relay.clone();
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        connected(&r).await
+    });
+    assert!(relay.wait_connected(Duration::from_secs(3)).await);
+    drop(late.await.unwrap());
+}
+
+#[tokio::test]
 async fn daemon_welcome_has_no_dashboard_url() {
     let r = relay();
     let mut ext = connected(&r).await;

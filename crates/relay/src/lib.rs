@@ -167,6 +167,19 @@ impl ExtRelay {
         lock(&self.inner.conn).active.is_some()
     }
 
+    /// Waits up to `limit` for a link (the native host retries every 2 s after the socket
+    /// changes hands); true once linked.
+    pub async fn wait_connected(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while !self.is_connected() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
     /// The last extension's version and when it was last heard from.
     pub fn extension_info(&self) -> Option<ExtensionInfo> {
         lock(&self.inner.ext).clone()
