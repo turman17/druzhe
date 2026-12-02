@@ -71,6 +71,15 @@ describe("Router", () => {
     expect(sent).toEqual([{ type: "pong" }]);
   });
 
+  it("answers an attach to the tab it already holds", async () => {
+    // The daemon waits for `attached`; staying silent timed it out.
+    await router.handle({ type: "attach", tab_id: 7 });
+    sent.length = 0;
+    await router.handle({ type: "attach", tab_id: 7 });
+    expect(browser.calls.filter((c) => c === "attach 7")).toHaveLength(1);
+    expect(sent).toEqual([{ type: "attached", tab_id: 7 }]);
+  });
+
   it("detaches the previous tab before attaching another", async () => {
     await router.handle({ type: "attach", tab_id: 7 });
     await router.handle({ type: "attach", tab_id: 8 });

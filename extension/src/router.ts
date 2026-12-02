@@ -84,7 +84,10 @@ export class Router {
 
   /** Attaches and announces `attached`; on failure cleans up and throws for the caller to report. */
   async attachTab(tabId: number): Promise<void> {
-    if (this.state.tabId === tabId) return;
+    if (this.state.tabId === tabId) {
+      this.send({ type: "attached", tab_id: tabId });
+      return;
+    }
     await this.detachTab();
     try {
       await this.browser.attach(tabId);
