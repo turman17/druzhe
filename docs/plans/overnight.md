@@ -54,5 +54,5 @@ visible focus states, reduced-motion variants, and consistent states (empty, loa
 
 ## Resume state (written when the usage limit hit)
 - Design is done (docs/plans/v1.status/design.md). Next: tell the `design` agent to rename Druh -> Druzhe (друже) in the Figma file.
-- X5 (build-e, feat/v1-e) finished; its result is not checked or merged yet. Next: read docs/plans/v1.status/x5.md, merge, verify.
-- X6 (build-f, feat/v1-f) is still running. Then merge, verify, the /simplify + docs pass, and the morning report.
+- X5 merged into feat/v1. verify passed on a rerun; the first run failed, likely the known flaky daemon test.
+- X6 is committed on feat/v1-f but not merged (expect a service.rs conflict with X5). Left in X6: L16 (needs service.rs) and L19 (e2e CLI block + irreversible-error test). Then merge, verify, the /simplify + docs pass, and the morning report.
