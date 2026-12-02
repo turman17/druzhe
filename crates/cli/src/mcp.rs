@@ -2,9 +2,12 @@
 //!
 //! Process model: only one process may hold the Chrome connection, so this one runs the
 //! `Service` in-process and also serves the daemon socket, and the CLI shares its connection.
-//! A plain daemon already on the socket is stopped and replaced; another MCP session there
-//! is an error. In-process is what lets confirmations reach the user by MCP elicitation
-//! (else the native dialog, then the terminal); approval is never a tool the model can call.
+//! A plain daemon already on the socket is stopped and replaced; so is a dashboard (`bagent
+//! ui`), whose dashboard this process then serves on the same port with the same token;
+//! another MCP session there is an error. `bagent ui` later asks this process to serve the
+//! dashboard (`ui_start`). In-process is what lets confirmations reach the user by MCP
+//! elicitation, offered next to the dashboard, the popup and the native dialog (first answer
+//! wins); approval is never a tool the model can call.
 //!
 //! Each successful `act` is recorded as a flow step so `flow_save` can store the session.
 
@@ -19,13 +22,11 @@ use bagent_agent::{
     vars_used, with_target,
 };
 use bagent_core::{
-    ActOutcome, Action, Confirm, ConfirmRequest, Decision, Flow, Locator, Postcondition, Snapshot,
+    ActOutcome, Action, ConfirmRequest, Decision, Flow, Locator, Postcondition, Snapshot,
     SnapshotOpts, Step, Target, WaitCond,
 };
 use bagent_flow::{FlowStore, apply_heals};
-use bagent_guard::{
-    PendingConfirm, action_reason, clean, detect_captcha, irreversible_reason, wrap_untrusted,
-};
+use bagent_guard::{action_reason, clean, detect_captcha, irreversible_reason, wrap_untrusted};
 use bagent_page::diff_snapshots;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -42,7 +43,7 @@ use tokio::sync::mpsc;
 use crate::api::{Command, Request};
 use crate::commands::parse_target;
 use crate::config::{Config, Paths};
-use crate::confirm::ask_fallbacks;
+use crate::confirm::Ticket;
 use crate::daemon::{self, Client};
 use crate::fetchira::Fetchira;
 use crate::lock;
@@ -395,6 +396,7 @@ impl Mcp {
                 user_data_dir: None,
                 extension: a.extension,
                 tab: a.tab,
+                host: true,
             })
             .await?;
         self.forget_page();
@@ -897,21 +899,23 @@ struct Approval {
 }
 rmcp::elicit_safe!(Approval);
 
-/// Answers queued confirmations: MCP elicitation first; when the client can't elicit, the
-/// fallbacks in order; nobody to ask is a deny.
+/// Asks each confirmation by MCP elicitation, next to the hub's other channels. A question
+/// answered elsewhere drops its elicitation.
 async fn answer_confirms(
-    mut rx: mpsc::Receiver<PendingConfirm>,
+    mut rx: mpsc::UnboundedReceiver<Ticket>,
     peer: Peer<RoleServer>,
-    fallbacks: Vec<Arc<dyn Confirm>>,
     timeout: Duration,
 ) {
-    while let Some(p) = rx.recv().await {
-        // Its run was cancelled while it waited in the queue.
-        if p.is_withdrawn() {
-            continue;
-        }
-        let d = decide(&peer, &p.req, &fallbacks, timeout).await;
-        p.respond(d);
+    while let Some(t) = rx.recv().await {
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                d = decide(&peer, &t.req, timeout) => if let Some(d) = d {
+                    t.respond(d);
+                },
+                () = t.withdrawn() => {}
+            }
+        });
     }
 }
 
@@ -927,37 +931,49 @@ fn elicit_text(req: &ConfirmRequest) -> String {
     )
 }
 
+/// The user's answer by elicitation; None when the client can't elicit (the hub's other
+/// channels still ask).
 async fn decide(
     peer: &Peer<RoleServer>,
     req: &ConfirmRequest,
-    fallbacks: &[Arc<dyn Confirm>],
     timeout: Duration,
-) -> Decision {
+) -> Option<Decision> {
     match peer
         .elicit_with_timeout::<Approval>(elicit_text(req), Some(timeout))
         .await
     {
-        Ok(Some(Approval { approve: true })) => return Decision::Approve,
+        Ok(Some(Approval { approve: true })) => Some(Decision::Approve),
         Ok(_)
         | Err(
             ElicitationError::UserDeclined
             | ElicitationError::UserCancelled
             | ElicitationError::NoContent
-            | ElicitationError::ParseError { .. }
-            | ElicitationError::Service(ServiceError::Timeout { .. }),
-        ) => return Decision::Deny,
-        // No elicitation (capability, protocol 2026-07-28, transport): ask another way.
-        Err(e) => tracing::info!("elicitation unavailable ({e}); using the dialog"),
+            | ElicitationError::ParseError { .. },
+        ) => Some(Decision::Deny),
+        // Timed out: the hub's own timeout denies.
+        Err(ElicitationError::Service(ServiceError::Timeout { .. })) => None,
+        // No elicitation (capability, protocol 2026-07-28, transport).
+        Err(e) => {
+            tracing::info!("elicitation unavailable ({e}); the other channels ask");
+            None
+        }
     }
-    ask_fallbacks(fallbacks, req).await
 }
 
-/// Takes the daemon socket: stops a plain `bagent daemon` holding it and waits for it to
-/// exit (it holds the socket until then). Refuses a dashboard (`bagent ui`: stopping it
-/// would close the user's dashboard) and another MCP session (each would hold its own
-/// Chrome connection).
-async fn claim_socket(paths: &Paths) -> Result<UnixListener> {
+/// The daemon socket, and the dashboard (port, token) of a `bagent ui` taken over.
+#[derive(Debug)]
+struct Claimed {
+    listener: UnixListener,
+    dashboard: Option<(u16, Option<String>)>,
+}
+
+/// Takes the daemon socket: stops a plain `bagent daemon` or a dashboard (`bagent ui`)
+/// holding it and waits for it to exit (it holds the socket until then). A dashboard's port
+/// and token are read first, to serve it again from here. Refuses another MCP session (each
+/// would hold its own Chrome connection).
+async fn claim_socket(paths: &Paths) -> Result<Claimed> {
     let socket = paths.socket();
+    let mut dashboard = None;
     if let Ok(mut c) = Client::connect(&socket).await {
         let status = c.call(Command::Status).await?.data.unwrap_or_default();
         let pid = status["pid"].as_u64();
@@ -969,10 +985,16 @@ async fn claim_socket(paths: &Paths) -> Result<UnixListener> {
         match status["mode"].as_str() {
             Some("daemon") => {}
             None if pid.is_some() && pid == daemon_pid => {}
-            Some("ui") => bail!(
-                "the bagent dashboard (`bagent ui`, pid {shown}) holds the Chrome connection; \
-                 close it (Ctrl-C or `bagent stop`) before starting `bagent mcp`"
-            ),
+            Some("ui") => {
+                let port = std::fs::read_to_string(paths.ui_port_file())
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u16>().ok());
+                let token = std::fs::read_to_string(crate::ui::token_file(paths))
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                dashboard = port.map(|p| (p, token));
+            }
             _ => bail!(
                 "another bagent MCP session (pid {shown}) holds the Chrome connection; \
                  only one session at a time"
@@ -987,7 +1009,10 @@ async fn claim_socket(paths: &Paths) -> Result<UnixListener> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    daemon::bind(&socket).await
+    Ok(Claimed {
+        listener: daemon::bind(&socket).await?,
+        dashboard,
+    })
 }
 
 /// `bagent mcp`: serves MCP on stdio until the client disconnects.
@@ -1001,33 +1026,45 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
         .with_writer(std::io::stderr)
         .try_init();
 
-    let listener = claim_socket(&paths).await?;
+    let claimed = claim_socket(&paths).await?;
     let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
     let overlay = config.chrome.overlay;
     let svc = Arc::new(Service::open(paths.clone(), config).await?);
     svc.set_mode("mcp");
     svc.set_host_overlay(overlay).await;
-    let confirms = svc.take_confirm_queue();
-    let sock = tokio::spawn(daemon::serve(listener, svc.clone(), Duration::MAX));
+    let confirms = svc.confirm_hub().map(|h| h.subscribe());
+    // The user's open dashboard tab reconnects to the same port with the same token.
+    let dashboard = match claimed.dashboard {
+        Some((port, token)) => match crate::ui::serve_dashboard(svc.clone(), port, token).await {
+            Ok(d) => Some(d.server),
+            Err(e) => {
+                tracing::warn!("dashboard not served again: {e:#}");
+                None
+            }
+        },
+        None => None,
+    };
+    let sock = tokio::spawn(daemon::serve(claimed.listener, svc.clone(), Duration::MAX));
     let result = async {
         let running = Mcp::new(svc.clone(), Fetchira::from_env())
             .serve(rmcp::transport::stdio())
             .await
             .context("MCP handshake")?;
         if let Some(rx) = confirms {
-            tokio::spawn(answer_confirms(
-                rx,
-                running.peer().clone(),
-                crate::service::fallbacks(timeout),
-                timeout,
-            ));
+            tokio::spawn(answer_confirms(rx, running.peer().clone(), timeout));
         }
         running.waiting().await?;
         anyhow::Ok(())
     }
     .await;
     sock.abort();
+    if let Some(d) = dashboard {
+        d.abort();
+    }
     let _ = std::fs::remove_file(paths.socket());
+    if svc.dashboard_url().is_some() {
+        crate::ui::forget_dashboard(&paths);
+    }
     result
 }
 
@@ -1205,11 +1242,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_refuses_to_replace_a_dashboard() {
-        // M13: `bagent ui` holds the socket; `bagent mcp` must not shut it down.
+    async fn mcp_refuses_to_replace_another_mcp_session() {
+        // Each would hold its own Chrome connection.
         let (m, _) = mcp("mcp-claim", Decision::Deny).await;
         let paths = m.svc.paths.clone();
-        m.svc.set_mode("ui");
+        m.svc.set_mode("mcp");
         let listener = daemon::bind(&paths.socket()).await.unwrap();
         tokio::spawn(daemon::serve(
             listener,
@@ -1217,12 +1254,69 @@ mod tests {
             Duration::from_secs(60),
         ));
         let e = claim_socket(&paths).await.unwrap_err();
-        assert!(e.to_string().contains("dashboard"), "{e}");
-        m.svc.set_mode("mcp");
-        let e = claim_socket(&paths).await.unwrap_err();
         assert!(e.to_string().contains("MCP session"), "{e}");
         // Still serving: nothing was shut down.
         assert!(Client::connect(&paths.socket()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn mcp_takes_over_from_the_dashboard_keeping_its_port_and_token() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = temp_dir("mcp-takeover");
+        let paths = Paths {
+            config_dir: dir.join("c"),
+            data_dir: dir.join("d"),
+            runtime_dir: dir.join("r"),
+        };
+        // A stand-in `bagent ui` process: a child to stop, its pid file, port and token.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let listener = daemon::bind(&paths.socket()).await.unwrap();
+        std::fs::write(paths.pid_file(), format!("{pid}\n")).unwrap();
+        std::fs::write(paths.ui_port_file(), "48133\n").unwrap();
+        std::fs::write(crate::ui::token_file(&paths), "s3cret").unwrap();
+        let p = paths.clone();
+        let (stopped, on_stop) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    let req: Value = serde_json::from_str(&l).unwrap();
+                    let data = match req["action"].as_str() {
+                        Some("status") => json!({"mode": "ui", "pid": pid}),
+                        _ => json!({"stopping": true}),
+                    };
+                    let resp = json!({"id": req["id"], "success": true, "data": data});
+                    w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    if req["action"] == "shutdown" {
+                        // As `bagent ui` exits: its files go, then the process.
+                        drop(lines);
+                        crate::ui::forget_dashboard(&p);
+                        let _ = std::fs::remove_file(p.pid_file());
+                        let _ = std::fs::remove_file(p.socket());
+                        let _ = stopped.send(());
+                        return;
+                    }
+                }
+            }
+        });
+        let claiming = tokio::spawn({
+            let paths = paths.clone();
+            async move { claim_socket(&paths).await }
+        });
+        on_stop.await.unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let claimed = claiming.await.unwrap().unwrap();
+        assert_eq!(claimed.dashboard, Some((48133, Some("s3cret".into()))));
+        // The socket is ours now.
+        assert!(Client::connect(&paths.socket()).await.is_ok());
+        drop(claimed);
     }
 
     #[tokio::test]

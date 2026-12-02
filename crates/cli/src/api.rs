@@ -94,6 +94,12 @@ pub enum Command {
     /// Native messaging host only: after the ok response, the connection carries `RelayMsg`
     /// JSON lines between the daemon and the extension until either side closes.
     ExtensionLink,
+    /// `bagent ui` while another process (`bagent mcp`) holds the socket: that process serves
+    /// the dashboard on `port` (0: any free one) and returns its `url`.
+    UiStart {
+        #[serde(default)]
+        port: u16,
+    },
 }
 
 /// `bagent run`: the task and its overrides.
@@ -231,6 +237,13 @@ mod tests {
         let r: Request =
             serde_json::from_value(json!({"action": "tab_close", "tab_id": "7"})).unwrap();
         assert!(matches!(r.cmd, Command::TabClose { .. }));
+    }
+
+    #[test]
+    fn ui_start_wire_format() {
+        let r: Request =
+            serde_json::from_value(json!({"action": "ui_start", "port": 3100})).unwrap();
+        assert_eq!(r.cmd, Command::UiStart { port: 3100 });
     }
 
     #[test]

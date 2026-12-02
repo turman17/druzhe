@@ -515,3 +515,80 @@ async fn only_unrequested_attaches_are_user_tabs() {
     })
     .await;
 }
+
+fn ask(id: u64) -> bagent_core::relay::RelayMsg {
+    bagent_core::relay::RelayMsg::ConfirmAsk {
+        id,
+        summary: "click \"Publish now\"".into(),
+        origin: "https://x.test".into(),
+        reason: "publishes".into(),
+        keys: vec!["{{profile.email}}".into()],
+        expires_at: 1_796_000_000_000,
+    }
+}
+
+#[tokio::test]
+async fn confirm_ask_answer_and_cancel() {
+    let relay = relay();
+    let mut answers = relay.confirm_answers();
+    let mut ext = connected(&relay).await;
+    relay.confirm_ask(ask(3));
+    let m = ext.recv_cmd().await.unwrap();
+    assert_eq!(m["type"], "confirm_ask", "{m}");
+    assert_eq!(m["id"], 3);
+    assert_eq!(m["keys"], json!(["{{profile.email}}"]));
+
+    ext.send(json!({"type": "confirm_answer", "id": 3, "approve": true}))
+        .await;
+    let a = tokio::time::timeout(Duration::from_secs(5), answers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a, (3, true));
+
+    relay.confirm_cancel(3);
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "confirm_cancel", "id": 3})
+    );
+}
+
+#[tokio::test]
+async fn an_answer_to_an_unknown_ask_is_ignored() {
+    let relay = relay();
+    let mut answers = relay.confirm_answers();
+    let mut ext = connected(&relay).await;
+    relay.confirm_ask(ask(4));
+    ext.recv_cmd().await.unwrap();
+    relay.confirm_cancel(4);
+    ext.recv_cmd().await.unwrap();
+    // Finished and never-asked ids both reach nobody.
+    ext.send(json!({"type": "confirm_answer", "id": 4, "approve": true}))
+        .await;
+    ext.send(json!({"type": "confirm_answer", "id": 99, "approve": true}))
+        .await;
+    relay.confirm_ask(ask(5));
+    ext.recv_cmd().await.unwrap();
+    ext.send(json!({"type": "confirm_answer", "id": 5, "approve": false}))
+        .await;
+    let a = tokio::time::timeout(Duration::from_secs(5), answers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a, (5, false));
+}
+
+#[tokio::test]
+async fn open_asks_are_sent_again_to_a_new_link() {
+    // The popup's service worker sleeps and relinks; a question asked meanwhile must reach it.
+    let relay = relay();
+    relay.confirm_ask(ask(6));
+    relay.confirm_ask(ask(7));
+    relay.confirm_cancel(6);
+    let mut ext = connected(&relay).await;
+    let m = ext.recv_cmd().await.unwrap();
+    assert_eq!(
+        (m["type"].as_str(), m["id"].as_u64()),
+        (Some("confirm_ask"), Some(7))
+    );
+}

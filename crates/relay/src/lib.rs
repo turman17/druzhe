@@ -7,7 +7,7 @@
 //! `allowed_origins`, and only the same user can open the 0600 daemon socket. A link counts as
 //! connected once the extension said `hello`; a newer link replaces an older one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -108,6 +108,10 @@ struct Inner {
     /// The user lets the agent attach any tab (the extension's `policy`).
     any_tab: AtomicBool,
     next_id: AtomicU64,
+    /// Open `ConfirmAsk`s by id, sent again to each new link.
+    asks: Mutex<BTreeMap<u64, RelayMsg>>,
+    /// The popup's answers: (ask id, approve).
+    answers: broadcast::Sender<(u64, bool)>,
 }
 
 /// What the last extension reported, for status displays.
@@ -143,6 +147,8 @@ impl ExtRelay {
                 tabs: Mutex::default(),
                 any_tab: AtomicBool::new(false),
                 next_id: AtomicU64::new(1),
+                asks: Mutex::default(),
+                answers: broadcast::channel(EVENT_CAPACITY).0,
             }),
         }
     }
@@ -194,6 +200,29 @@ impl ExtRelay {
     /// Whether the user lets the agent use any tab (the popup's "Any tab").
     pub fn any_tab(&self) -> bool {
         self.inner.any_tab.load(Ordering::SeqCst)
+    }
+
+    /// Shows a `ConfirmAsk` in the popup, now if the extension is linked and again on every
+    /// new link until `confirm_cancel`. Other messages are ignored.
+    pub fn confirm_ask(&self, ask: RelayMsg) {
+        let RelayMsg::ConfirmAsk { id, .. } = &ask else {
+            return;
+        };
+        lock(&self.inner.asks).insert(*id, ask.clone());
+        // Not linked: the next link gets it.
+        let _ = self.inner.post(ask);
+    }
+
+    /// Withdraws ask `id` from the popup (answered elsewhere, timed out or withdrawn).
+    pub fn confirm_cancel(&self, id: u64) {
+        if lock(&self.inner.asks).remove(&id).is_some() {
+            let _ = self.inner.post(RelayMsg::ConfirmCancel { id });
+        }
+    }
+
+    /// The popup's answers to open asks, as (id, approve).
+    pub fn confirm_answers(&self) -> broadcast::Receiver<(u64, bool)> {
+        self.inner.answers.subscribe()
     }
 
     /// The CDP transport of one attached tab: commands carry its id and only its events
@@ -249,6 +278,12 @@ impl ExtRelay {
                                 generation = Some(inner.activate(o));
                             }
                             if let Err(e) = send_line(&mut writer, &inner.welcome_msg()).await {
+                                break Err(e);
+                            }
+                            // Questions asked while no popup was linked.
+                            let asks: Vec<RelayMsg> =
+                                lock(&inner.asks).values().cloned().collect();
+                            if let Err(e) = send_all(&mut writer, &asks).await {
                                 break Err(e);
                             }
                         }
@@ -540,6 +575,13 @@ impl Inner {
                 let _ = self.events.send(ev);
             }
             RelayMsg::Policy { any_tab } => self.any_tab.store(any_tab, Ordering::SeqCst),
+            RelayMsg::ConfirmAnswer { id, approve } => {
+                if lock(&self.asks).contains_key(&id) {
+                    let _ = self.answers.send((id, approve));
+                } else {
+                    tracing::debug!("relay: answer to unknown or finished ask {id}");
+                }
+            }
             RelayMsg::Pong => {}
             m @ (RelayMsg::Attached { .. }
             | RelayMsg::Opened { .. }
@@ -562,6 +604,13 @@ impl Inner {
             other => tracing::debug!("relay: unexpected message from extension: {other:?}"),
         }
     }
+}
+
+async fn send_all<W: AsyncWrite + Unpin>(w: &mut W, msgs: &[RelayMsg]) -> Result<()> {
+    for m in msgs {
+        send_line(w, m).await?;
+    }
+    Ok(())
 }
 
 async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, msg: &RelayMsg) -> Result<()> {

@@ -133,6 +133,13 @@ async fn handle_conn(
                 tracing::info!("extension unlinked");
                 return Ok(res?);
             }
+            Ok(Request {
+                id,
+                cmd: Command::UiStart { port },
+            }) => match crate::ui::start_for(svc.clone(), port).await {
+                Ok(data) => Response::ok(id, data),
+                Err(e) => Response::err(id, format!("{e:#}")),
+            },
             Ok(req) => {
                 inflight.fetch_add(1, Ordering::SeqCst);
                 let resp = handle_streaming(&svc, req, &mut w).await;

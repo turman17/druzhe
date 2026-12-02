@@ -1,58 +1,262 @@
-//! How the daemon asks the user. Action confirmations go to a queue when a UI or MCP client
-//! is listening, else to the fallbacks in order (native dialog, then the terminal).
+//! How the daemon asks the user. A [`ConfirmHub`] offers each confirmation to every place the
+//! user can answer at once: subscribers (the dashboard, MCP elicitation) get a [`Ticket`],
+//! the extension popup gets a `confirm_ask`, and the fallbacks run (native dialog, then the
+//! terminal). The first answer wins and the rest are withdrawn: tickets report it, the popup
+//! gets `confirm_cancel`, and the dialog's future is dropped (which kills it). No answer
+//! within the timeout is a deny. Only the user reaches these channels, never a tool or page.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use bagent_core::relay::RelayMsg;
 use bagent_core::{Confirm, ConfirmRequest, Decision, Result};
-use bagent_guard::ChannelConfirm;
+use bagent_guard::clean;
+use bagent_relay::ExtRelay;
+use tokio::sync::{mpsc, oneshot, watch};
 
-pub struct ConfirmChain {
-    pub channel: ChannelConfirm,
-    /// Set once someone took the queue's receiver (dashboard, MCP elicitation).
-    pub listening: Arc<AtomicBool>,
-    pub fallbacks: Vec<Arc<dyn Confirm>>,
+use crate::{lock, now_ms};
+
+pub struct ConfirmHub {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    timeout: Duration,
+    fallbacks: Vec<Arc<dyn Confirm>>,
+    next_id: AtomicU64,
+    /// Questions waiting for an answer, by id.
+    open: Mutex<HashMap<u64, Open>>,
+    subscribers: Mutex<Vec<mpsc::UnboundedSender<Ticket>>>,
+    popup: Mutex<Option<Arc<ExtRelay>>>,
+}
+
+struct Open {
+    answer: oneshot::Sender<Decision>,
+    /// Dropped when the question ends, which tells every ticket.
+    _done: watch::Sender<()>,
+}
+
+/// One question as a subscriber sees it. Answering a finished one does nothing.
+#[derive(Debug)]
+pub struct Ticket {
+    pub id: u64,
+    pub req: ConfirmRequest,
+    /// Unix ms after which the question counts as denied.
+    pub expires_at: u64,
+    done: watch::Receiver<()>,
+    hub: Weak<Inner>,
+}
+
+impl Ticket {
+    /// Answers the question; false if it was already answered, timed out or withdrawn.
+    pub fn respond(&self, d: Decision) -> bool {
+        self.hub.upgrade().is_some_and(|h| h.answer(self.id, d))
+    }
+
+    /// The question ended (answered anywhere, timed out, or its run was cancelled).
+    pub fn is_withdrawn(&self) -> bool {
+        self.done.has_changed().is_err()
+    }
+
+    /// Resolves once the question has ended.
+    pub fn withdrawn(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut done = self.done.clone();
+        async move { while done.changed().await.is_ok() {} }
+    }
+}
+
+impl ConfirmHub {
+    pub fn new(timeout: Duration, fallbacks: Vec<Arc<dyn Confirm>>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(Inner {
+                timeout,
+                fallbacks,
+                next_id: AtomicU64::new(1),
+                open: Mutex::default(),
+                subscribers: Mutex::default(),
+                popup: Mutex::default(),
+            }),
+        })
+    }
+
+    /// Every question from now on arrives here until the receiver is dropped.
+    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<Ticket> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        lock(&self.inner.subscribers).push(tx);
+        rx
+    }
+
+    /// Asks in the extension popup too, and takes its answers.
+    pub fn set_popup(&self, relay: Arc<ExtRelay>) {
+        let mut answers = relay.confirm_answers();
+        *lock(&self.inner.popup) = Some(relay);
+        let hub = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                match answers.recv().await {
+                    Ok((id, approve)) => {
+                        let Some(hub) = hub.upgrade() else { return };
+                        let d = if approve {
+                            Decision::Approve
+                        } else {
+                            Decision::Deny
+                        };
+                        hub.answer(id, d);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+    }
+}
+
+impl Inner {
+    fn answer(&self, id: u64, d: Decision) -> bool {
+        match lock(&self.open).remove(&id) {
+            Some(o) => o.answer.send(d).is_ok(),
+            None => {
+                tracing::debug!("confirm: answer to unknown or finished question {id}");
+                false
+            }
+        }
+    }
+
+    fn popup(&self) -> Option<Arc<ExtRelay>> {
+        lock(&self.popup).clone()
+    }
+}
+
+/// Ends question `id` however the ask ends (answer, timeout, or the asker dropped).
+struct Asking<'a> {
+    hub: &'a Inner,
+    id: u64,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        lock(&self.hub.open).remove(&self.id);
+        if let Some(p) = self.hub.popup() {
+            p.confirm_cancel(self.id);
+        }
+    }
 }
 
 #[async_trait]
-impl Confirm for ConfirmChain {
+impl Confirm for ConfirmHub {
     async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision> {
-        if self.listening.load(Ordering::SeqCst) {
-            return self.channel.confirm(req).await;
+        let hub = &*self.inner;
+        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+        let expires_at = now_ms() + hub.timeout.as_millis() as u64;
+        let (answer, answered) = oneshot::channel();
+        let (done_tx, done) = watch::channel(());
+        lock(&hub.open).insert(
+            id,
+            Open {
+                answer,
+                _done: done_tx,
+            },
+        );
+        let _asking = Asking { hub, id };
+
+        let mut listeners = false;
+        lock(&hub.subscribers).retain(|s| {
+            let t = Ticket {
+                id,
+                req: req.clone(),
+                expires_at,
+                done: done.clone(),
+                hub: Arc::downgrade(&self.inner),
+            };
+            let up = s.send(t).is_ok();
+            listeners |= up;
+            up
+        });
+        if let Some(p) = hub.popup() {
+            listeners |= p.is_connected();
+            p.confirm_ask(ask_msg(id, req, expires_at));
         }
-        Ok(ask_fallbacks(&self.fallbacks, req).await)
+
+        let fallbacks = async {
+            match ask_fallbacks(&hub.fallbacks, req).await {
+                Some(d) => d,
+                // Nobody else to ask either: deny now, never act without a human.
+                None if !listeners => Decision::Deny,
+                None => std::future::pending().await,
+            }
+        };
+        let decision = tokio::time::timeout(hub.timeout, async {
+            tokio::select! {
+                Ok(d) = answered => d,
+                d = fallbacks => d,
+            }
+        })
+        .await;
+        Ok(decision.unwrap_or(Decision::Deny))
     }
 }
 
-/// Asks each of `fallbacks` in order until one answers. Nobody could be asked: deny, never
-/// act without a human.
+/// The popup's question. Page-derived text is cleaned as for every other channel.
+fn ask_msg(id: u64, req: &ConfirmRequest, expires_at: u64) -> RelayMsg {
+    RelayMsg::ConfirmAsk {
+        id,
+        summary: clean(&req.summary),
+        origin: clean(&req.origin),
+        reason: clean(&req.reason),
+        keys: profile_keys(&req.action),
+        expires_at,
+    }
+}
+
+/// The `{{profile.x}}` placeholders an action would fill, in order, each once.
+fn profile_keys(action: &bagent_core::Action) -> Vec<String> {
+    let text = serde_json::to_string(action).unwrap_or_default();
+    let mut keys = BTreeSet::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("{{profile.") {
+        rest = &rest[start..];
+        let Some(end) = rest.find("}}") else { break };
+        keys.insert(rest[..end + 2].to_string());
+        rest = &rest[end + 2..];
+    }
+    keys.into_iter().collect()
+}
+
+/// Asks each of `fallbacks` in order until one answers; None if none could ask.
 pub(crate) async fn ask_fallbacks(
     fallbacks: &[Arc<dyn Confirm>],
     req: &ConfirmRequest,
-) -> Decision {
+) -> Option<Decision> {
     for f in fallbacks {
         match f.confirm(req).await {
-            Ok(d) => return d,
+            Ok(d) => return Some(d),
             Err(e) => tracing::warn!("confirm fallback failed: {e}"),
         }
     }
-    Decision::Deny
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bagent_core::Error;
-    use std::time::Duration;
+    use bagent_relay::RelayConfig;
+    use serde_json::{Value, json};
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     fn req() -> ConfirmRequest {
         ConfirmRequest {
-            summary: "click \"Submit\"".into(),
+            summary: "click \"Submit\"\u{202E}".into(),
             origin: "https://x.test".into(),
             reason: "submit".into(),
-            action: bagent_core::Action::Click {
+            action: bagent_core::Action::Fill {
                 target: bagent_core::Ref(2).into(),
+                value: "{{profile.email}} {{profile.name}} {{profile.email}}".into(),
             },
             run_id: None,
             task_id: "act".into(),
@@ -75,42 +279,169 @@ mod tests {
         }
     }
 
-    fn chain(
-        fallbacks: Vec<Arc<dyn Confirm>>,
-    ) -> (
-        ConfirmChain,
-        tokio::sync::mpsc::Receiver<bagent_guard::PendingConfirm>,
-    ) {
-        let (channel, rx) = ChannelConfirm::new(Duration::from_secs(5));
-        let c = ConfirmChain {
-            channel,
-            listening: Arc::default(),
-            fallbacks,
+    /// A dialog nobody answers; records being dropped (the real one is then killed).
+    #[derive(Default)]
+    struct Waiting(Arc<AtomicBool>);
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    #[async_trait]
+    impl Confirm for Waiting {
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Decision> {
+            let _guard = SetOnDrop(self.0.clone());
+            std::future::pending().await
+        }
+    }
+
+    fn hub(fallbacks: Vec<Arc<dyn Confirm>>) -> Arc<ConfirmHub> {
+        ConfirmHub::new(Duration::from_secs(5), fallbacks)
+    }
+
+    fn ask(h: &Arc<ConfirmHub>) -> tokio::task::JoinHandle<Decision> {
+        let h = h.clone();
+        tokio::spawn(async move { h.confirm(&req()).await.unwrap() })
+    }
+
+    #[tokio::test]
+    async fn the_first_answer_wins_and_the_rest_are_withdrawn() {
+        let dialog = Waiting::default();
+        let killed = dialog.0.clone();
+        let h = hub(vec![Arc::new(dialog)]);
+        let (mut dash, mut mcp) = (h.subscribe(), h.subscribe());
+        let asked = ask(&h);
+        let (a, b) = (dash.recv().await.unwrap(), mcp.recv().await.unwrap());
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.req.reason, "submit");
+        assert!(!a.is_withdrawn());
+
+        assert!(a.respond(Decision::Approve));
+        assert_eq!(asked.await.unwrap(), Decision::Approve);
+        tokio::time::timeout(Duration::from_secs(1), b.withdrawn())
+            .await
+            .unwrap();
+        assert!(b.is_withdrawn() && a.is_withdrawn());
+        assert!(killed.load(Ordering::SeqCst), "the dialog was not dropped");
+        // A late answer from the other channel changes nothing.
+        assert!(!b.respond(Decision::Deny));
+    }
+
+    #[tokio::test]
+    async fn a_dialog_answer_withdraws_the_tickets() {
+        let h = hub(vec![Arc::new(Failing), Arc::new(Always(Decision::Deny))]);
+        let mut dash = h.subscribe();
+        let asked = ask(&h);
+        let t = dash.recv().await.unwrap();
+        assert_eq!(asked.await.unwrap(), Decision::Deny);
+        assert!(t.is_withdrawn());
+        assert!(!t.respond(Decision::Approve));
+    }
+
+    #[tokio::test]
+    async fn the_timeout_denies() {
+        let h = ConfirmHub::new(Duration::from_millis(50), vec![Arc::new(Failing)]);
+        let mut dash = h.subscribe();
+        let asked = ask(&h);
+        let t = dash.recv().await.unwrap();
+        assert_eq!(asked.await.unwrap(), Decision::Deny);
+        assert!(t.is_withdrawn());
+    }
+
+    #[tokio::test]
+    async fn nobody_to_ask_denies_at_once() {
+        let h = hub(vec![Arc::new(Failing)]);
+        assert_eq!(ask(&h).await.unwrap(), Decision::Deny);
+        // A subscriber that went away does not count.
+        drop(h.subscribe());
+        assert_eq!(ask(&h).await.unwrap(), Decision::Deny);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_ask_is_withdrawn() {
+        // M6: a cancelled run's prompt stayed queued and could still be approved.
+        let h = hub(vec![Arc::new(Failing)]);
+        let mut dash = h.subscribe();
+        let asked = ask(&h);
+        let t = dash.recv().await.unwrap();
+        asked.abort();
+        let _ = asked.await;
+        assert!(t.is_withdrawn());
+        assert!(!t.respond(Decision::Approve));
+    }
+
+    #[test]
+    fn profile_keys_are_listed_once() {
+        assert_eq!(
+            profile_keys(&req().action),
+            ["{{profile.email}}", "{{profile.name}}"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_popup_is_asked_and_its_answer_counts() {
+        let relay = Arc::new(ExtRelay::new(RelayConfig::default()));
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(theirs);
+        let serving = relay.clone();
+        tokio::spawn(async move { serving.serve(r, w).await });
+        let (r, mut w) = tokio::io::split(ours);
+        let mut lines = BufReader::new(r).lines();
+        let mut recv = async || -> Value {
+            loop {
+                let l = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let v: Value = serde_json::from_str(&l).unwrap();
+                if v["type"] != "ping" {
+                    return v;
+                }
+            }
         };
-        (c, rx)
-    }
+        w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.2.0\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(recv().await["type"], "welcome");
 
-    #[tokio::test]
-    async fn falls_back_in_order() {
-        let (c, _rx) = chain(vec![Arc::new(Failing), Arc::new(Always(Decision::Approve))]);
-        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Approve);
-    }
+        let dialog = Waiting::default();
+        let killed = dialog.0.clone();
+        let h = hub(vec![Arc::new(dialog)]);
+        h.set_popup(relay.clone());
+        let mut dash = h.subscribe();
+        let asked = ask(&h);
+        let t = dash.recv().await.unwrap();
+        let m = recv().await;
+        assert_eq!(m["type"], "confirm_ask", "{m}");
+        assert_eq!(m["id"], t.id);
+        assert_eq!(m["summary"], "click \"Submit\" ");
+        assert_eq!(m["keys"], json!(["{{profile.email}}", "{{profile.name}}"]));
+        assert_eq!(m["expires_at"], t.expires_at);
 
-    #[tokio::test]
-    async fn no_working_fallback_denies() {
-        let (c, _rx) = chain(vec![Arc::new(Failing)]);
-        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Deny);
-    }
+        // An answer to another id approves nothing.
+        let other = format!(
+            "{{\"type\":\"confirm_answer\",\"id\":{},\"approve\":true}}\n",
+            t.id + 7
+        );
+        w.write_all(other.as_bytes()).await.unwrap();
+        let yes = format!(
+            "{{\"type\":\"confirm_answer\",\"id\":{},\"approve\":true}}\n",
+            t.id
+        );
+        w.write_all(yes.as_bytes()).await.unwrap();
+        assert_eq!(asked.await.unwrap(), Decision::Approve);
+        assert!(t.is_withdrawn());
+        assert!(killed.load(Ordering::SeqCst));
+        assert_eq!(recv().await, json!({"type": "confirm_cancel", "id": t.id}));
 
-    #[tokio::test]
-    async fn listener_gets_the_request() {
-        let (c, mut rx) = chain(vec![Arc::new(Always(Decision::Deny))]);
-        c.listening.store(true, Ordering::SeqCst);
-        tokio::spawn(async move {
-            let p = rx.recv().await.unwrap();
-            assert_eq!(p.req.reason, "submit");
-            p.respond(Decision::Approve);
-        });
-        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Approve);
+        // Answered on the dashboard: the popup's copy is cancelled.
+        let asked = ask(&h);
+        let t = dash.recv().await.unwrap();
+        assert_eq!(recv().await["type"], "confirm_ask");
+        assert!(t.respond(Decision::Deny));
+        assert_eq!(asked.await.unwrap(), Decision::Deny);
+        assert_eq!(recv().await, json!({"type": "confirm_cancel", "id": t.id}));
     }
 }

@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::http::{Request as HttpRequest, StatusCode, header};
 use bagent_core::{Action, Flow, Locator, Step};
 use bagent_flow::FlowStore;
-use bagent_guard::{AuditEntry, AuditLog, ChannelConfirm, Vault};
+use bagent_guard::{AuditEntry, AuditLog, Vault};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -39,20 +39,20 @@ async fn env(name: &str) -> Env {
     };
     std::fs::create_dir_all(&paths.data_dir).unwrap();
     let store = FlowStore::in_memory().await.unwrap();
-    let (channel, rx) = ChannelConfirm::new(Duration::from_secs(30));
+    let hub = crate::confirm::ConfirmHub::new(Duration::from_secs(30), vec![]);
     let svc = Service::from_parts(Parts {
         paths: paths.clone(),
         config: Config::default(),
         store: store.clone(),
         audit: AuditLog::open(&paths.audit_log()).unwrap(),
         vault: Vault::from_toml("").unwrap(),
-        confirm: Arc::new(channel),
+        confirm: hub.clone(),
     });
     let fake = Arc::new(FakeBrowser::new("https://shop.test/form"));
     svc.set_browser(fake.clone()).await;
     let (cdp, _, live) = cast::live(&dir.join("rec"));
     let ui = Ui::with_live(Arc::new(svc), store, TOKEN.into(), PORT, live);
-    ui.spawn_workers(Some(rx));
+    ui.spawn_workers(Some(hub.subscribe()));
     let app = ui.router();
     Env {
         ui,
@@ -1041,4 +1041,97 @@ async fn usage_counts_every_agent_run_once_with_output_tokens() {
         (today["runs"].as_u64(), today["output_tokens"].as_u64()),
         (Some(2), Some(40))
     );
+}
+
+fn plain_paths(name: &str) -> Paths {
+    let dir = temp_dir(name);
+    Paths {
+        config_dir: dir.join("c"),
+        data_dir: dir.join("d"),
+        runtime_dir: dir.join("r"),
+    }
+}
+
+async fn plain_svc(paths: &Paths) -> Arc<Service> {
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    Arc::new(Service::from_parts(Parts {
+        paths: paths.clone(),
+        config: Config::default(),
+        store: FlowStore::in_memory().await.unwrap(),
+        audit: AuditLog::open(&paths.audit_log()).unwrap(),
+        vault: Vault::from_toml("").unwrap(),
+        confirm: crate::confirm::ConfirmHub::new(Duration::from_secs(30), vec![]),
+    }))
+}
+
+async fn status_with(url: &str) -> reqwest::StatusCode {
+    let (base, token) = url.split_once("/#token=").unwrap();
+    reqwest::Client::new()
+        .get(format!("{base}/api/status"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn ui_start_serves_the_dashboard_from_the_mcp_process() {
+    let paths = plain_paths("ui-start");
+    let svc = plain_svc(&paths).await;
+    let listener = daemon::bind(&paths.socket()).await.unwrap();
+    tokio::spawn(daemon::serve(
+        listener,
+        svc.clone(),
+        Duration::from_secs(60),
+    ));
+    let mut c = Client::connect(&paths.socket()).await.unwrap();
+
+    // A plain daemon exits when idle: it does not serve one.
+    let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
+    assert!(r.error.unwrap().contains("bagent stop"));
+
+    svc.set_mode("mcp");
+    let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
+    let url = r.data.unwrap()["url"].as_str().unwrap().to_string();
+    assert_eq!(status_with(&url).await, reqwest::StatusCode::OK);
+    assert_eq!(svc.dashboard_url().as_deref(), Some(url.as_str()));
+    // The token is kept for a takeover, readable only by the user.
+    let token = url.split_once("#token=").unwrap().1;
+    let f = token_file(&paths);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), token);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+    // Asked again: the same dashboard.
+    let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
+    assert_eq!(r.data.unwrap()["url"], url.as_str());
+    // The process's own `ask_owner` path, as `bagent ui` takes it.
+    let got = ask_owner(&paths.socket(), 0).await.unwrap().unwrap();
+    assert_eq!(got, url);
+}
+
+#[tokio::test]
+async fn ui_does_not_ask_a_daemon_or_nobody() {
+    let paths = plain_paths("ui-ask-none");
+    assert!(ask_owner(&paths.socket(), 0).await.is_none());
+    let svc = plain_svc(&paths).await;
+    let listener = daemon::bind(&paths.socket()).await.unwrap();
+    tokio::spawn(daemon::serve(listener, svc, Duration::from_secs(60)));
+    assert!(ask_owner(&paths.socket(), 0).await.is_none());
+}
+
+#[tokio::test]
+async fn a_dashboard_keeps_a_given_token() {
+    let paths = plain_paths("ui-token");
+    let svc = plain_svc(&paths).await;
+    let d = serve_dashboard(svc, 0, Some("feedc0de".into()))
+        .await
+        .unwrap();
+    assert!(d.url.ends_with("/#token=feedc0de"), "{}", d.url);
+    assert_eq!(status_with(&d.url).await, reqwest::StatusCode::OK);
+    let wrong = d.url.replace("feedc0de", "other");
+    assert_eq!(status_with(&wrong).await, reqwest::StatusCode::UNAUTHORIZED);
+    forget_dashboard(&paths);
+    assert!(!token_file(&paths).exists() && !paths.ui_port_file().exists());
 }

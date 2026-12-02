@@ -129,6 +129,16 @@ fn approved(os: Os, success: bool, stdout: &str) -> bool {
         }
 }
 
+/// Runs the dialog. Dropping the future kills it, so a question answered elsewhere closes.
+async fn dialog_output(prog: &str, args: &[String]) -> std::io::Result<std::process::Output> {
+    tokio::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+}
+
 #[async_trait]
 impl Confirm for NativeDialogConfirm {
     async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision> {
@@ -140,11 +150,7 @@ impl Confirm for NativeDialogConfirm {
             return Err(Error::Other("no native dialog on this OS".into()));
         };
         let (prog, args) = dialog_command(os, &message(req), self.timeout);
-        let out = tokio::process::Command::new(prog)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await?;
+        let out = dialog_output(prog, &args).await?;
         let ok = approved(
             os,
             out.status.success(),
@@ -310,6 +316,38 @@ mod tests {
         assert!(!approved(Os::Mac, false, ""));
         assert!(approved(Os::Linux, true, ""));
         assert!(!approved(Os::Linux, false, ""));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_dialog_is_killed() {
+        // Answered elsewhere: the hub drops the dialog's future and the window must go away.
+        let dir = std::env::temp_dir().join(format!("bagent-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let script = format!("echo $$ > {}; exec sleep 30", dir.display());
+        let args = ["-c".to_string(), script];
+        let ask = dialog_output("sh", &args);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), ask)
+                .await
+                .is_err()
+        );
+        let pid = std::fs::read_to_string(&dir).unwrap().trim().to_string();
+        let _ = std::fs::remove_file(&dir);
+        let gone = || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout);
+            stat.trim().is_empty() || stat.starts_with('Z')
+        };
+        for _ in 0..100 {
+            if gone() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("dialog process {pid} still runs");
     }
 
     #[tokio::test]
