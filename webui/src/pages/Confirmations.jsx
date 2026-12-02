@@ -1,7 +1,7 @@
 /* Confirmations: the pending queue of irreversible actions. Only a human click here resolves one. */
 (function () {
   const { Button, Badge, Card, Empty, PageHead } = window.BA.ui;
-  const { fmtAgo, actionLabel } = window.BA.view;
+  const { fmtAgo, actionLabel, rememberFor, siteOf } = window.BA.view;
 
   function Row({ label, children }) {
     return (
@@ -14,10 +14,12 @@
 
   function Item({ c, api, toast }) {
     const [busy, setBusy] = React.useState(null);
+    const [choice, setChoice] = React.useState(null);
+    const site = siteOf(c.origin);
     const decide = async (decision) => {
       setBusy(decision);
       try {
-        await api.decide(c.id, decision);
+        await api.decide(c.id, decision, rememberFor(choice, decision));
         toast(decision === 'approve' ? `approved · ${c.summary}` : `denied · ${c.summary}`);
       } catch (e) {
         toast(e.message, 'danger');
@@ -43,6 +45,14 @@
             <Button variant="danger" onClick={() => decide('deny')} disabled={!!busy}>{busy === 'deny' ? 'Denying…' : '✕ Deny'}</Button>
             <Button variant="ok" onClick={() => decide('approve')} disabled={!!busy}>{busy === 'approve' ? 'Approving…' : '✓ Approve'}</Button>
           </div>
+        </div>
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 8, fontSize: 'var(--fs-sm)', color: 'var(--text-mid)' }}>
+          {[['allow', `Always allow on ${site}`], ['ask', `Always ask on ${site}`]].map(([k, label]) => (
+            <label key={k} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input type="checkbox" checked={choice === k} disabled={!!busy} onChange={(e) => setChoice(e.target.checked ? k : null)} />
+              {label}
+            </label>
+          ))}
         </div>
         {c.unresolved.length > 0 && (
           <div className="ba-hint" style={{ marginTop: 8, color: 'var(--warn)' }}>⚠ some values are still placeholders; approving runs the action with them unresolved. Deny and fill the vault or flow vars if that is wrong.</div>

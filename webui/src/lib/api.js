@@ -183,7 +183,8 @@
       screenshotUrl: (id) => blobUrl(`/api/runs/${seg(id)}/screenshot`),
       recordingUrl: (id) => blobUrl(`/api/runs/${seg(id)}/recording`),
       confirmations: () => request('GET', '/api/confirmations'),
-      decide: (id, decision) => request('POST', `/api/confirmations/${seg(id)}`, { decision }),
+      // remember: 'allow' | 'ask' saves a per-site choice for this element (see view.rememberFor).
+      decide: (id, decision, remember) => request('POST', `/api/confirmations/${seg(id)}`, remember ? { decision, remember } : { decision }),
       flows: () => request('GET', '/api/flows'),
       flow: (id) => request('GET', `/api/flows/${seg(id)}`),
       setVarDefaults: (id, defaults) => request('PUT', `/api/flows/${seg(id)}/vars`, { defaults }),
@@ -195,6 +196,8 @@
       usage: (days) => request('GET', '/api/usage' + query({ days })),
       settings: () => request('GET', '/api/settings'),
       saveSettings: (s) => request('PUT', '/api/settings', s),
+      learned: () => request('GET', '/api/learned'),
+      forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),

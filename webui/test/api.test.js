@@ -61,6 +61,18 @@ test('requests send the Bearer header, never the token in the URL', async () => 
   assert.equal(f.calls[0].init.body, undefined);
 });
 
+test('decide sends remember only when given', async () => {
+  const f = fakeFetch([[200, {}], [200, {}], [200, {}]]);
+  const api = createClient({ fetch: f });
+  await api.decide('c1', 'approve', 'allow');
+  await api.decide('c1', 'deny', undefined);
+  await api.forgetLearned('https://a.test|button|publish now');
+  assert.deepEqual(JSON.parse(f.calls[0].init.body), { decision: 'approve', remember: 'allow' });
+  assert.deepEqual(JSON.parse(f.calls[1].init.body), { decision: 'deny' });
+  assert.equal(f.calls[2].init.method, 'DELETE');
+  assert.equal(f.calls[2].url, '/api/learned/https%3A%2F%2Fa.test%7Cbutton%7Cpublish%20now');
+});
+
 test('path segments are encoded', async () => {
   const f = fakeFetch([[200, {}]]);
   await createClient({ fetch: f }).flow('a/b c');

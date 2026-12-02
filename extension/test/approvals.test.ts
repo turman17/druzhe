@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Approvals, approvalKey, indicator } from "../src/approvals";
+import { Approvals, approvalKey, indicator, rememberFor } from "../src/approvals";
 import type { RelayMsg } from "../src/protocol";
 import { view, type PopupState } from "../src/view";
 
@@ -41,6 +41,18 @@ describe("Approvals", () => {
     expect(a.list).toEqual([]);
   });
 
+  it("carries remember in the answer only when given", () => {
+    const { a, sent } = setup();
+    a.ask(ask(1));
+    a.ask(ask(2));
+    a.answer(1, true, "allow");
+    a.answer(2, false, "ask");
+    expect(sent).toEqual([
+      { type: "confirm_answer", id: 1, approve: true, remember: "allow" },
+      { type: "confirm_answer", id: 2, approve: false, remember: "ask" },
+    ]);
+  });
+
   it("never answers an id it was not asked", () => {
     const { a, sent } = setup();
     a.ask(ask(1));
@@ -69,6 +81,16 @@ describe("Approvals", () => {
     a.clear();
     expect(a.list).toEqual([]);
     expect(sent).toEqual([]);
+  });
+});
+
+describe("rememberFor", () => {
+  it("always allow only counts with Approve, always ask with either", () => {
+    expect(rememberFor("allow", true)).toBe("allow");
+    expect(rememberFor("allow", false)).toBeUndefined();
+    expect(rememberFor("ask", true)).toBe("ask");
+    expect(rememberFor("ask", false)).toBe("ask");
+    expect(rememberFor(undefined, true)).toBeUndefined();
   });
 });
 
@@ -106,6 +128,7 @@ describe("view with approvals", () => {
       origin: "https://x.test",
       reason: "publishes",
       keys: ["{{profile.email}}"],
+      site: "x.test",
       focus: "deny",
     });
   });
@@ -113,6 +136,11 @@ describe("view with approvals", () => {
   it("shows 1 of N when several wait", () => {
     const m = view({ ...base, approvals: [pending(4), pending(5), pending(6)] });
     expect(m.body).toMatchObject({ kind: "approval", id: 4, position: "1 of 3" });
+  });
+
+  it("names the site for the remember options and shows the reason as is", () => {
+    const m = view({ ...base, approvals: [{ ...pending(4), origin: "https://editor.test:8080", reason: "publishes · last time sent POST /publish" }] });
+    expect(m.body).toMatchObject({ site: "editor.test:8080", reason: "publishes · last time sent POST /publish" });
   });
 
   it("goes back to the tabs when nothing waits", () => {

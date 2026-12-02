@@ -59,6 +59,28 @@ test('confirmations resolve once', async () => {
   await assert.rejects(api.decide(c.id, 'approve'), (e) => e.status === 404);
 });
 
+test('confirmations take a remember choice', async () => {
+  const api = client();
+  const [a, b] = await api.confirmations();
+  await assert.rejects(api.decide(a.id, 'approve', 'never'), (e) => e.status === 400);
+  assert.deepEqual(await api.decide(a.id, 'approve', 'allow'), { id: a.id, decision: 'approve' });
+  assert.deepEqual(await api.decide(b.id, 'deny', 'ask'), { id: b.id, decision: 'deny' });
+});
+
+test('learned buttons list and forget', async () => {
+  const api = client();
+  const list = await api.learned();
+  assert.equal(list.length, fixtures.learned.length);
+  for (const l of list) {
+    has(l, ['key', 'origin', 'role', 'name', 'kind', 'seen']);
+    assert.ok(['ui_only', 'commits'].includes(l.kind));
+    assert.ok(l.user === undefined || ['allow', 'ask'].includes(l.user));
+  }
+  await api.forgetLearned(list[1].key);
+  assert.ok(!(await api.learned()).some((l) => l.key === list[1].key));
+  await assert.rejects(api.forgetLearned(list[1].key), (e) => e.status === 404);
+});
+
 test('audit filters server-side', async () => {
   const api = client();
   const all = await api.audit({});

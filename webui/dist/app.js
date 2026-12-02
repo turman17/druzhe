@@ -194,6 +194,28 @@
     return TONE[status] || 'off';
   }
 
+  // What an approval remembers for the element on its site. "Always allow" only counts with
+  // approve, so a deny never stops the asking; "always ask" counts with either decision.
+  function rememberFor(choice, decision) {
+    if (choice === 'allow') return decision === 'approve' ? 'allow' : undefined;
+    return choice === 'ask' ? 'ask' : undefined;
+  }
+
+  // "https://substack.com:8080" -> "substack.com:8080"; anything unparsable as is.
+  function siteOf(origin) {
+    try { return new URL(origin).host || origin; } catch (e) { return origin; }
+  }
+
+  // One remembered button as Settings shows it: what it did and the user's choice.
+  function learnedRow(l) {
+    return {
+      site: siteOf(l.origin),
+      button: `${l.role} "${l.name}"`,
+      did: l.kind === 'commits' ? (l.last ? `sent ${l.last}` : 'sends data') : 'only changes the page',
+      choice: l.user === 'allow' ? 'always allow' : l.user === 'ask' ? 'always ask' : l.kind === 'commits' ? 'asks (learned)' : 'allowed (learned)',
+    };
+  }
+
   // Applies one SSE event to the live state {run, confirmations, connection}; returns a new state.
   function applyEvent(state, type, data) {
     switch (type) {
@@ -234,6 +256,7 @@
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
     sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
+    rememberFor, siteOf, learnedRow,
   };
 });
 
@@ -423,7 +446,8 @@
       screenshotUrl: (id) => blobUrl(`/api/runs/${seg(id)}/screenshot`),
       recordingUrl: (id) => blobUrl(`/api/runs/${seg(id)}/recording`),
       confirmations: () => request('GET', '/api/confirmations'),
-      decide: (id, decision) => request('POST', `/api/confirmations/${seg(id)}`, { decision }),
+      // remember: 'allow' | 'ask' saves a per-site choice for this element (see view.rememberFor).
+      decide: (id, decision, remember) => request('POST', `/api/confirmations/${seg(id)}`, remember ? { decision, remember } : { decision }),
       flows: () => request('GET', '/api/flows'),
       flow: (id) => request('GET', `/api/flows/${seg(id)}`),
       setVarDefaults: (id, defaults) => request('PUT', `/api/flows/${seg(id)}/vars`, { defaults }),
@@ -435,6 +459,8 @@
       usage: (days) => request('GET', '/api/usage' + query({ days })),
       settings: () => request('GET', '/api/settings'),
       saveSettings: (s) => request('PUT', '/api/settings', s),
+      learned: () => request('GET', '/api/learned'),
+      forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
@@ -507,6 +533,7 @@
     if (s.run && s.run.started_at) rebase(s, now() - 120 - s.run.started_at);
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
+    s.learned = s.learned || [];
     let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection };
     const subs = new Set();
     let script = (s.events || []).slice();
@@ -599,6 +626,7 @@
         const c = live.confirmations.find((x) => x.id === m[1]);
         if (!c) return err(404, 'confirmation not found or already resolved');
         if (body.decision !== 'approve' && body.decision !== 'deny') return err(400, 'decision must be approve or deny');
+        if (body.remember != null && body.remember !== 'allow' && body.remember !== 'ask') return err(400, 'remember must be allow or ask');
         emit('confirmation_resolved', { id: c.id, decision: body.decision });
         if (live.run && live.run.id === c.run_id) {
           emit('run_status', { run_id: c.run_id, status: body.decision === 'approve' ? 'running' : 'stopped', totals: live.run.totals });
@@ -669,6 +697,12 @@
         if (first) return err(400, `${first[0]}: ${first[1]}`);
         s.settings = body;
         return json(200, s.settings);
+      }],
+      ['GET', /^\/api\/learned$/, () => json(200, s.learned)],
+      ['DELETE', /^\/api\/learned\/(.+)$/, (m) => {
+        if (!s.learned.some((x) => x.key === m[1])) return err(404, 'not remembered');
+        s.learned = s.learned.filter((x) => x.key !== m[1]);
+        return json(200, { key: m[1] });
       }],
       ['GET', /^\/api\/connection$/, () => json(200, live.connection)],
       ['PUT', /^\/api\/connection$/, (m, q, body) => {
@@ -1565,7 +1599,9 @@ window.BA.ui = {
   } = window.BA.ui;
   const {
     fmtAgo,
-    actionLabel
+    actionLabel,
+    rememberFor,
+    siteOf
   } = window.BA.view;
   function Row({
     label,
@@ -1594,10 +1630,12 @@ window.BA.ui = {
     toast
   }) {
     const [busy, setBusy] = React.useState(null);
+    const [choice, setChoice] = React.useState(null);
+    const site = siteOf(c.origin);
     const decide = async decision => {
       setBusy(decision);
       try {
-        await api.decide(c.id, decision);
+        await api.decide(c.id, decision, rememberFor(choice, decision));
         toast(decision === 'approve' ? `approved · ${c.summary}` : `denied · ${c.summary}`);
       } catch (e) {
         toast(e.message, 'danger');
@@ -1679,7 +1717,28 @@ window.BA.ui = {
       variant: "ok",
       onClick: () => decide('approve'),
       disabled: !!busy
-    }, busy === 'approve' ? 'Approving…' : '✓ Approve'))), c.unresolved.length > 0 && /*#__PURE__*/React.createElement("div", {
+    }, busy === 'approve' ? 'Approving…' : '✓ Approve'))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 16,
+        flexWrap: 'wrap',
+        marginTop: 8,
+        fontSize: 'var(--fs-sm)',
+        color: 'var(--text-mid)'
+      }
+    }, [['allow', `Always allow on ${site}`], ['ask', `Always ask on ${site}`]].map(([k, label]) => /*#__PURE__*/React.createElement("label", {
+      key: k,
+      style: {
+        display: 'flex',
+        gap: 6,
+        alignItems: 'center'
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      checked: choice === k,
+      disabled: !!busy,
+      onChange: e => setChoice(e.target.checked ? k : null)
+    }), label))), c.unresolved.length > 0 && /*#__PURE__*/React.createElement("div", {
       className: "ba-hint",
       style: {
         marginTop: 8,
@@ -2542,7 +2601,8 @@ function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t =
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
-/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults. */
+/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults,
+   and the buttons the guard has learned per site. */
 (function () {
   const {
     Button,
@@ -2551,13 +2611,15 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     Input,
     Select,
     Dot,
+    Empty,
     Loading,
     ErrorLine,
     PageHead,
     useAsync
   } = window.BA.ui;
   const {
-    settingsErrors
+    settingsErrors,
+    learnedRow
   } = window.BA.view;
   const KINDS = ['anthropic', 'openai', 'openrouter', 'ollama', 'gemini'];
   const TIERS = [['cheap', 'single actions, form fills'], ['top', 'planning, recovery'], ['vision', 'screenshots when the AX tree is not enough']];
@@ -2608,6 +2670,57 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       "aria-label": `${tier} model`,
       onChange: e => onChange(`${pid}/${e.target.value}`)
     })));
+  }
+
+  // What each button did when clicked, and whether the user overrode it. Forget makes it unknown again.
+  function Remembered({
+    api,
+    toast
+  }) {
+    const res = useAsync(() => api.learned(), [api]);
+    const [busy, setBusy] = React.useState(null);
+    const forget = async l => {
+      setBusy(l.key);
+      try {
+        await api.forgetLearned(l.key);
+        res.setData(res.data.filter(x => x.key !== l.key));
+        toast(`forgot ${l.name}`);
+      } catch (e) {
+        toast(e.message, 'danger');
+      }
+      setBusy(null);
+    };
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Remembered buttons",
+      meta: "learned from what each click sent; forget one to ask about it again",
+      pad: false
+    }, !res.data ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: 12
+      }
+    }, /*#__PURE__*/React.createElement(ErrorLine, {
+      error: res.error,
+      onRetry: res.reload
+    }), !res.error && /*#__PURE__*/React.createElement(Loading, null)) : res.data.length === 0 ? /*#__PURE__*/React.createElement(Empty, null, "nothing remembered yet") : /*#__PURE__*/React.createElement("div", {
+      className: "ba-table-wrap"
+    }, /*#__PURE__*/React.createElement("table", {
+      className: "ba-table"
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "Site"), /*#__PURE__*/React.createElement("th", null, "Button"), /*#__PURE__*/React.createElement("th", null, "What it did"), /*#__PURE__*/React.createElement("th", null, "Your choice"), /*#__PURE__*/React.createElement("th", null))), /*#__PURE__*/React.createElement("tbody", null, res.data.map(l => {
+      const r = learnedRow(l);
+      return /*#__PURE__*/React.createElement("tr", {
+        key: l.key
+      }, /*#__PURE__*/React.createElement("td", {
+        className: "mono"
+      }, r.site), /*#__PURE__*/React.createElement("td", {
+        className: "mono"
+      }, r.button), /*#__PURE__*/React.createElement("td", null, r.did), /*#__PURE__*/React.createElement("td", null, r.choice), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(Button, {
+        size: "sm",
+        variant: "ghost",
+        onClick: () => forget(l),
+        disabled: busy === l.key,
+        "aria-label": `Forget ${l.name} on ${r.site}`
+      }, "Forget")));
+    })))));
   }
   function Settings({
     api,
@@ -2800,7 +2913,10 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
           ask_on_new_origin: e.target.checked
         })
       }))
-    }), "Ask before visiting an origin outside the list (otherwise block it)")))));
+    }), "Ask before visiting an origin outside the list (otherwise block it)"))), /*#__PURE__*/React.createElement(Remembered, {
+      api: api,
+      toast: toast
+    })));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
     Settings

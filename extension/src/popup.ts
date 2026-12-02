@@ -1,6 +1,6 @@
 // Thin DOM layer: asks the service worker for state, renders view(state), forwards clicks.
 
-import { approvalKey } from "./approvals";
+import { approvalKey, rememberFor, type Remember } from "./approvals";
 import type { PopupRequest } from "./background";
 import { view, type Body, type PopupState, type TabRow } from "./view";
 
@@ -104,18 +104,41 @@ function body(b: Body, currentTabId?: number): Node[] {
   }
 }
 
+/** The remember choice for the approval on screen; kept here so a re-render does not reset it. */
+let remember: { id: number; choice?: Remember } | undefined;
+
 function approval(b: Extract<Body, { kind: "approval" }>): Node[] {
-  const deny = act("Deny", "secondary", { kind: "answer", id: b.id, approve: false });
-  deny.id = "deny";
-  const approve = act("Approve", "primary", { kind: "answer", id: b.id, approve: true });
-  approve.id = "approve";
-  for (const button of [deny, approve]) button.addEventListener("click", () => ((deny.disabled = true), (approve.disabled = true)));
+  if (remember?.id !== b.id) remember = { id: b.id };
+  const answer = (label: string, className: string, approve: boolean): HTMLButtonElement =>
+    el("button", {
+      className,
+      id: approve ? "approve" : "deny",
+      onclick: () => {
+        error = "";
+        deny.disabled = approve_.disabled = true;
+        const r = rememberFor(remember?.choice, approve);
+        void request({ kind: "answer", id: b.id, approve, ...(r !== undefined && { remember: r }) });
+      },
+    }, label);
+  const deny = answer("Deny", "secondary", false);
+  const approve_ = answer("Approve", "primary", true);
+  const option = (choice: Remember, label: string): HTMLElement => {
+    const input = el("input", { type: "checkbox", id: `remember-${choice}`, checked: remember?.choice === choice });
+    input.onchange = () => {
+      remember = { id: b.id, ...(input.checked && { choice }) };
+      // The two are exclusive: ticking one clears the other.
+      const other = document.getElementById(`remember-${choice === "allow" ? "ask" : "allow"}`);
+      if (input.checked && other instanceof HTMLInputElement) other.checked = false;
+    };
+    return el("label", { className: "check", htmlFor: input.id }, input, label);
+  };
   return [
     el("h1", {}, "Needs approval", ...(b.position !== undefined ? [el("span", { className: "position" }, b.position)] : [])),
     el("p", { className: "summary" }, b.summary),
     el("dl", {}, row("Origin", b.origin), row("Why", b.reason)),
     ...(b.keys.length > 0 ? [el("ul", { className: "chips", ariaLabel: "Profile values it fills" }, ...b.keys.map((k) => el("li", { className: "chip" }, k)))] : []),
-    el("div", { className: "actions" }, deny, approve),
+    el("div", { className: "remember" }, option("allow", `Always allow on ${b.site}`), option("ask", `Always ask on ${b.site}`)),
+    el("div", { className: "actions" }, deny, approve_),
     el("p", { className: "note" }, "Enter denies · ⌘/Ctrl+Enter approves"),
   ];
 }

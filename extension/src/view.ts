@@ -45,6 +45,8 @@ export type Body =
       origin: string;
       reason: string;
       keys: string[];
+      /** The origin's host, for "Always allow on <site>". */
+      site: string;
       /** "1 of N" when more than one waits. */
       position?: string;
       /** Deny is focused, so a stray Enter never approves. */
@@ -104,6 +106,7 @@ export function view(s: PopupState, currentTabId?: number): ViewModel {
             origin: first.origin,
             reason: first.reason,
             keys: first.keys,
+            site: origin(first.origin),
             ...(n > 1 && { position: `1 of ${n}` }),
             focus: "deny",
           },
