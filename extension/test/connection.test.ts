@@ -1,43 +1,59 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RelayMsg } from "../src/protocol";
-import { Connection, backoffMs, type SocketEvents, type SocketLike } from "../src/connection";
+import { Connection, HOST_NAME, backoffMs, needsSetup, type ConnStatus, type PortLike } from "../src/connection";
 
-class FakeSocket implements SocketLike {
-  sent: string[] = [];
-  closed = false;
-  constructor(
-    public url: string,
-    public ev: SocketEvents,
-  ) {}
-  send(data: string) {
-    this.sent.push(data);
+const NOT_FOUND = "Specified native messaging host not found.";
+
+class FakePort implements PortLike {
+  posted: unknown[] = [];
+  disconnected = false;
+  private msgCbs: ((m: unknown) => void)[] = [];
+  private discCbs: (() => void)[] = [];
+  constructor(public host: string) {}
+  postMessage(m: unknown) {
+    this.posted.push(m);
   }
-  close() {
-    this.closed = true;
-    this.ev.onClose();
+  disconnect() {
+    // Like Chrome: our own disconnect() does not fire our onDisconnect.
+    this.disconnected = true;
+  }
+  onMessage = { addListener: (cb: (m: unknown) => void) => void this.msgCbs.push(cb) };
+  onDisconnect = { addListener: (cb: () => void) => void this.discCbs.push(cb) };
+  /** The host side: send a message to the extension. */
+  emit(m: unknown) {
+    this.msgCbs.forEach((cb) => cb(m));
+  }
+  /** The host side: close the port with `error` as chrome.runtime.lastError. */
+  drop(error?: string) {
+    lastError = error;
+    this.discCbs.forEach((cb) => cb());
+    lastError = undefined;
   }
 }
 
-let sockets: FakeSocket[];
+let ports: FakePort[];
 let received: RelayMsg[];
+let statuses: ConnStatus[];
+let lastError: string | undefined;
 let conn: Connection;
-const hello: RelayMsg = { type: "hello", ext_version: "0.1.0" };
+const hello: RelayMsg = { type: "hello", ext_version: "0.2.0" };
 
 beforeEach(() => {
   vi.useFakeTimers();
-  sockets = [];
+  ports = [];
   received = [];
+  statuses = [];
   conn = new Connection(
-    (url, ev) => {
-      const s = new FakeSocket(url, ev);
-      sockets.push(s);
-      return s;
+    (host) => {
+      const p = new FakePort(host);
+      ports.push(p);
+      return p;
     },
+    () => lastError,
     {
-      hello: async () => hello,
-      onMessage: (m) => {
-        received.push(m);
-      },
+      hello: () => hello,
+      onMessage: (m) => received.push(m),
+      onStatus: (s) => statuses.push(s),
     },
   );
 });
@@ -52,52 +68,108 @@ describe("backoffMs", () => {
   });
 });
 
+describe("needsSetup", () => {
+  it("is true for a missing or forbidden host only", () => {
+    expect(needsSetup(NOT_FOUND)).toBe(true);
+    expect(needsSetup("Access to the specified native messaging host is forbidden.")).toBe(true);
+    expect(needsSetup("Native host has exited.")).toBe(false);
+    expect(needsSetup(undefined)).toBe(false);
+  });
+});
+
 describe("Connection", () => {
-  it("sends hello first once open", async () => {
-    conn.connect("ws://127.0.0.1:47321/extension");
-    expect(sockets[0].url).toBe("ws://127.0.0.1:47321/extension");
+  it("connects to the druzhe host and says hello on open", () => {
+    conn.connect();
+    expect(ports[0].host).toBe(HOST_NAME);
+    expect(HOST_NAME).toBe("com.druzhe.bridge");
+    expect(ports[0].posted).toEqual([hello]);
     expect(conn.status).toBe("connecting");
-    sockets[0].ev.onOpen();
-    await vi.runAllTicks();
-    expect(sockets[0].sent).toEqual([JSON.stringify(hello)]);
-    expect(conn.status).toBe("open");
   });
 
-  it("parses incoming frames and skips malformed ones", () => {
-    conn.connect("ws://x/extension");
-    sockets[0].ev.onMessage('{"type":"bogus"}');
-    sockets[0].ev.onMessage('{"type":"attach","tab_id":7}');
+  it("goes connected and says hello again when the bridge reaches the daemon", () => {
+    conn.connect();
+    ports[0].emit({ type: "host_status", daemon: true });
+    expect(conn.status).toBe("connected");
+    expect(ports[0].posted).toEqual([hello, hello]);
+    expect(received).toEqual([]);
+  });
+
+  it("shows offline while the bridge has no daemon, and sends nothing but hello", () => {
+    conn.connect();
+    ports[0].emit({ type: "host_status", daemon: false });
+    expect(conn.status).toBe("offline");
+    conn.send({ type: "pong" });
+    expect(ports[0].posted).toEqual([hello]);
+  });
+
+  it("stops sending when the daemon goes away behind the bridge", () => {
+    conn.connect();
+    ports[0].emit({ type: "host_status", daemon: true });
+    ports[0].emit({ type: "host_status", daemon: false });
+    conn.send({ type: "pong" });
+    expect(ports[0].posted).toEqual([hello, hello]);
+    expect(statuses).toEqual(["connected", "offline"]);
+  });
+
+  it("validates messages and passes on the rest", () => {
+    conn.connect();
+    ports[0].emit({ type: "host_status", daemon: true });
+    ports[0].emit({ type: "bogus" });
+    ports[0].emit("not an object");
+    ports[0].emit({ type: "attach", tab_id: 7 });
     expect(received).toEqual([{ type: "attach", tab_id: 7 }]);
+    conn.send({ type: "pong" });
+    expect(ports[0].posted.at(-1)).toEqual({ type: "pong" });
   });
 
-  it("reconnects with growing backoff, reset after a successful open", async () => {
-    conn.connect("ws://x/extension");
-    sockets[0].ev.onClose();
-    expect(conn.status).toBe("closed");
-    vi.advanceTimersByTime(499);
-    expect(sockets).toHaveLength(1);
-    vi.advanceTimersByTime(1);
-    expect(sockets).toHaveLength(2);
-    sockets[1].ev.onClose();
-    vi.advanceTimersByTime(1000);
-    expect(sockets).toHaveLength(3);
-    sockets[2].ev.onOpen();
-    sockets[2].ev.onClose();
+  it("maps a missing host to setup and keeps retrying without flashing connecting", () => {
+    conn.connect();
+    ports[0].drop(NOT_FOUND);
+    expect(conn.status).toBe("setup");
     vi.advanceTimersByTime(500);
-    expect(sockets).toHaveLength(4);
+    expect(ports).toHaveLength(2);
+    expect(conn.status).toBe("setup");
+    ports[1].drop(NOT_FOUND);
+    vi.advanceTimersByTime(1000);
+    expect(ports).toHaveLength(3);
+    // After `bagent setup` the next attempt finds the host.
+    ports[2].emit({ type: "host_status", daemon: true });
+    expect(statuses).toEqual(["setup", "connected"]);
   });
 
-  it("drops sends while not open", () => {
-    conn.connect("ws://x/extension");
-    conn.send(hello);
-    expect(sockets[0].sent).toEqual([]);
+  it("maps any other disconnect to offline and reconnects with backoff, reset by a message", () => {
+    conn.connect();
+    ports[0].drop("Native host has exited.");
+    expect(conn.status).toBe("offline");
+    vi.advanceTimersByTime(499);
+    expect(ports).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(ports).toHaveLength(2);
+    ports[1].drop();
+    vi.advanceTimersByTime(1000);
+    expect(ports).toHaveLength(3);
+    ports[2].emit({ type: "host_status", daemon: false });
+    ports[2].drop();
+    vi.advanceTimersByTime(500);
+    expect(ports).toHaveLength(4);
   });
 
-  it("connecting to a new url closes the old socket without a stray reconnect", () => {
-    conn.connect("ws://127.0.0.1:1/extension");
-    conn.connect("ws://127.0.0.1:2/extension");
-    expect(sockets[0].closed).toBe(true);
-    vi.advanceTimersByTime(60000);
-    expect(sockets.map((s) => s.url)).toEqual(["ws://127.0.0.1:1/extension", "ws://127.0.0.1:2/extension"]);
+  it("a manual connect drops the old port with no stray reconnect", () => {
+    conn.connect();
+    conn.connect();
+    expect(ports[0].disconnected).toBe(true);
+    ports[0].drop("Native host has exited.");
+    vi.advanceTimersByTime(60_000);
+    expect(ports).toHaveLength(2);
+    expect(conn.status).toBe("connecting");
+  });
+
+  it("a manual retry cancels the pending backoff", () => {
+    conn.connect();
+    ports[0].drop(NOT_FOUND);
+    conn.connect();
+    expect(conn.status).toBe("connecting");
+    vi.advanceTimersByTime(60_000);
+    expect(ports).toHaveLength(2);
   });
 });

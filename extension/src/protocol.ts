@@ -14,11 +14,7 @@ export interface CdpError {
 }
 
 export type RelayMsg =
-  | { type: "hello"; nonce?: string; ext_version: string }
-  | { type: "challenge"; nonce: string; proof: string }
-  | { type: "auth"; proof: string }
-  | { type: "pair"; code: string }
-  | { type: "paired"; token: string }
+  | { type: "hello"; ext_version: string }
   | { type: "attach"; tab_id: number }
   | { type: "attached"; tab_id: number }
   | { type: "detached"; tab_id?: number; reason: string }
@@ -63,20 +59,15 @@ function tab(v: unknown): TabInfo {
 
 /** Parses one JSON text frame; throws on unknown types or missing fields, like core's serde. */
 export function parseMsg(text: string): RelayMsg {
-  const o = obj(JSON.parse(text), "frame must be an object");
+  return parseObj(JSON.parse(text));
+}
+
+/** Validates an already-decoded message, such as one from a native messaging port. */
+export function parseObj(value: unknown): RelayMsg {
+  const o = obj(value, "frame must be an object");
   switch (o.type) {
-    case "hello": {
-      const nonce = optStr(o, "nonce");
-      return { type: "hello", ...(nonce !== undefined && { nonce }), ext_version: str(o, "ext_version") };
-    }
-    case "challenge":
-      return { type: "challenge", nonce: str(o, "nonce"), proof: str(o, "proof") };
-    case "auth":
-      return { type: "auth", proof: str(o, "proof") };
-    case "pair":
-      return { type: "pair", code: str(o, "code") };
-    case "paired":
-      return { type: "paired", token: str(o, "token") };
+    case "hello":
+      return { type: "hello", ext_version: str(o, "ext_version") };
     case "attach":
       return { type: "attach", tab_id: int(o, "tab_id") };
     case "attached":
