@@ -66,6 +66,20 @@
   const attach = () => {
     if (!host.isConnected && document.documentElement) document.documentElement.appendChild(host);
   };
+  // Where the cursor waits before its first move: a little right of and below the middle, so it
+  // is in view and glides to the first target from there.
+  const home = () => ({ x: Math.round(innerWidth * 0.6), y: Math.round(innerHeight * 0.62) });
+  // Puts the cursor at home at once and fades it in; it floats from then on.
+  const appear = () => {
+    if (s.cursor) return;
+    const h = home();
+    cursor.style.transition = 'none';
+    cursor.style.opacity = '0';
+    moveCursor(h.x, h.y);
+    void cursor.offsetWidth;
+    cursor.style.transition = '';
+    requestAnimationFrame(() => { cursor.style.opacity = ''; });
+  };
   const moveCursor = (x, y) => {
     cursor.style.transform = `translate(${x}px, ${y}px)`;
     s.cursor = { x, y };
@@ -95,8 +109,9 @@
 
   const off = new AbortController();
   addEventListener('pointerdown', () => { s.down = drawn(); }, { capture: true, signal: off.signal });
-  if (document.documentElement) attach();
-  else document.addEventListener('readystatechange', attach, { once: true });
+  const show = () => { attach(); appear(); };
+  if (document.documentElement) show();
+  else document.addEventListener('readystatechange', show, { once: true });
 
   globalThis[KEY] = {
     // Glides the cursor to the center of `r` (viewport rect) and returns how long the glide
@@ -107,12 +122,7 @@
       say(text);
       const x = Math.round(r.x + r.w / 2);
       const y = Math.round(r.y + r.h / 2);
-      if (!s.cursor) {
-        cursor.style.transition = 'none';
-        moveCursor(innerWidth / 2, innerHeight / 2);
-        void cursor.offsetWidth;
-        cursor.style.transition = '';
-      }
+      appear();
       const dist = Math.hypot(x - s.cursor.x, y - s.cursor.y);
       if (dist === 0 || reduced()) {
         moveCursor(x, y);
@@ -147,12 +157,7 @@
     // Waiting for the user (a CAPTCHA): the cursor breathes and the caption stays until cleared.
     waiting(text) {
       attach();
-      if (!s.cursor) {
-        cursor.style.transition = 'none';
-        moveCursor(innerWidth / 2, innerHeight / 2);
-        void cursor.offsetWidth;
-        cursor.style.transition = '';
-      }
+      appear();
       clearTimeout(s.idle);
       cursor.classList.remove('idle');
       cursor.classList.toggle('waiting', !!text);

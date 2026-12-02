@@ -214,6 +214,19 @@ async fn overlay_on_ats_form() {
     assert_eq!(e.eval("typeof __bagentOverlay").await, "undefined");
     assert_eq!(e.snapshots().await, off, "overlay leaked into the snapshot");
 
+    // Before any action the cursor is already in view, right of and below the middle, floating.
+    let st = e.overlay().await;
+    let (w, h) = (
+        e.eval("innerWidth").await.as_f64().unwrap(),
+        e.eval("innerHeight").await.as_f64().unwrap(),
+    );
+    assert!(
+        close(st["cursor"]["x"].as_f64().unwrap(), (w * 0.6).round())
+            && close(st["cursor"]["y"].as_f64().unwrap(), (h * 0.62).round()),
+        "{st} in {w}x{h}"
+    );
+    assert_eq!(st["floating"], true, "{st}");
+
     // fill: highlight on the field, caption names the field, never the value.
     let first = Locator {
         label: Some("First Name *".into()),
