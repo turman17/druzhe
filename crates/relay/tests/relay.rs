@@ -746,3 +746,46 @@ async fn a_dead_extension_is_dropped_within_15s() {
     assert!(t.elapsed() < Duration::from_secs(1));
     reader.await.unwrap();
 }
+
+fn attention(id: u64) -> bagent_core::relay::RelayMsg {
+    bagent_core::relay::RelayMsg::Attention {
+        id,
+        kind: "captcha".into(),
+        tab_id: Some(7),
+        site: "x.test".into(),
+        message: "Solve the check on x.test".into(),
+    }
+}
+
+#[tokio::test]
+async fn attention_is_sent_and_cleared() {
+    let relay = relay();
+    let mut ext = connected(&relay).await;
+    relay.attention(attention(2));
+    let m = ext.recv_cmd().await.unwrap();
+    assert_eq!(
+        m,
+        json!({"type": "attention", "id": 2, "kind": "captcha", "tab_id": 7,
+               "site": "x.test", "message": "Solve the check on x.test"})
+    );
+    relay.attention_clear(2);
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "attention_clear", "id": 2})
+    );
+}
+
+#[tokio::test]
+async fn open_attention_is_sent_again_to_a_new_link() {
+    // Raised while the service worker slept: the next link must still show it.
+    let relay = relay();
+    relay.attention(attention(3));
+    relay.attention(attention(4));
+    relay.attention_clear(3);
+    let mut ext = connected(&relay).await;
+    let m = ext.recv_cmd().await.unwrap();
+    assert_eq!(
+        (m["type"].as_str(), m["id"].as_u64()),
+        (Some("attention"), Some(4))
+    );
+}

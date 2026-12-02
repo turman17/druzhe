@@ -99,6 +99,7 @@ async fn initialize_list_tools_and_call() {
             "tab_switch",
             "tabs",
             "wait",
+            "wait_for_user",
             "web_read",
             "web_search"
         ]

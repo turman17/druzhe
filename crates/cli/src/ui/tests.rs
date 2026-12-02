@@ -453,6 +453,37 @@ async fn send_raw_stream(app: &Router) -> EventLog {
     EventLog(log)
 }
 
+#[tokio::test]
+async fn attention_is_served_and_streamed_until_resolved() {
+    let e = env("ui-attention").await;
+    assert_eq!(get_ok(&e.app, "/api/attention").await, Value::Null);
+    let events = send_raw_stream(&e.app).await;
+    let svc = e.ui.svc.clone();
+    svc.attention().set_poll(Duration::from_millis(10));
+    e.fake
+        .captcha
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let waiting = tokio::spawn(async move {
+        svc.handover(None, Duration::from_secs(30), "act:mcp-1")
+            .await
+            .unwrap()
+    });
+    let item = wait_for(&e.app, "/api/attention", |v| !v.is_null()).await;
+    assert_eq!(
+        item,
+        json!({"id": 1, "kind": "captcha", "site": "shop.test",
+               "message": "Solve the check on shop.test. Druzhe continues by itself.",
+               "tab_id": null})
+    );
+    events.collect_until(&["attention"]).await;
+    e.fake
+        .captcha
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(waiting.await.unwrap());
+    events.collect_until(&["attention_resolved"]).await;
+    assert_eq!(get_ok(&e.app, "/api/attention").await, Value::Null);
+}
+
 fn summary_mock() -> Value {
     // flows.json holds FlowDetail; the summary shape is the documented one.
     json!({"id": "", "name": "", "version": 1, "url_patterns": [""], "vars": [""], "step_count": 1,
