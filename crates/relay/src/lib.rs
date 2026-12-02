@@ -284,56 +284,68 @@ impl ExtRelay {
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         let mut heard = tokio::time::Instant::now();
         let mut reason = DISCONNECTED;
-        let res = loop {
-            tokio::select! {
-                msg = out_rx.recv() => match msg {
-                    Some(m) => if let Err(e) = send_line(&mut writer, &m).await { break Err(e) },
-                    None => break Ok(()),
-                },
-                _ = ping.tick(), if generation.is_some() => {
-                    if let Err(e) = send_line(&mut writer, &RelayMsg::Ping).await { break Err(e) }
-                }
-                // Ended here, the native host sees the stream close and links again.
-                _ = tokio::time::sleep_until(heard + inner.config.dead_after), if generation.is_some() => {
-                    tracing::warn!("relay: no message from the extension in {:?}; dropping the link",
-                        inner.config.dead_after);
-                    reason = STOPPED;
-                    break Err(Error::Transport(STOPPED.into()));
-                }
-                line = lines.next_line() => {
-                    heard = tokio::time::Instant::now();
-                    match line {
-                    Ok(Some(l)) if l.trim().is_empty() => {}
-                    Ok(Some(l)) => match serde_json::from_str::<RelayMsg>(&l) {
-                        Ok(RelayMsg::Hello { ext_version }) => {
-                            *lock(&inner.ext) = Some(ExtensionInfo {
-                                version: ext_version,
-                                last_seen: SystemTime::now(),
-                            });
-                            if let Some(o) = out.take() {
-                                generation = Some(inner.activate(o));
-                            }
-                            if let Err(e) = send_line(&mut writer, &inner.welcome_msg()).await {
-                                break Err(e);
-                            }
-                            // Questions asked while no popup was linked.
-                            let asks: Vec<RelayMsg> =
-                                lock(&inner.asks).values().cloned().collect();
-                            if let Err(e) = send_all(&mut writer, &asks).await {
-                                break Err(e);
-                            }
-                        }
-                        Ok(m) => match generation {
-                            Some(g) => inner.dispatch(g, m),
-                            None => tracing::debug!("relay: message before hello: {m:?}"),
-                        },
-                        Err(e) => tracing::warn!("relay: unparsable message: {e}"),
+        // Writes go through their own queue and future: a write blocked on a full pipe must
+        // never stop the reading below, or both ends wait on each other forever.
+        let (wtx, mut wrx) = mpsc::unbounded_channel::<RelayMsg>();
+        let write = async {
+            while let Some(m) = wrx.recv().await {
+                send_line(&mut writer, &m).await?;
+            }
+            Ok::<(), Error>(())
+        };
+        let send = |m: RelayMsg| {
+            let _ = wtx.send(m);
+        };
+        let read = async {
+            loop {
+                tokio::select! {
+                    msg = out_rx.recv() => match msg {
+                        Some(m) => send(m),
+                        None => break Ok(()),
                     },
-                    Ok(None) => break Ok(()),
-                    Err(e) => break Err(e.into()),
+                    _ = ping.tick(), if generation.is_some() => send(RelayMsg::Ping),
+                    // Ended here, the native host sees the stream close and links again.
+                    _ = tokio::time::sleep_until(heard + inner.config.dead_after), if generation.is_some() => {
+                        tracing::warn!("relay: no message from the extension in {:?}; dropping the link",
+                            inner.config.dead_after);
+                        reason = STOPPED;
+                        break Err(Error::Transport(STOPPED.into()));
+                    }
+                    line = lines.next_line() => {
+                        heard = tokio::time::Instant::now();
+                        match line {
+                        Ok(Some(l)) if l.trim().is_empty() => {}
+                        Ok(Some(l)) => match serde_json::from_str::<RelayMsg>(&l) {
+                            Ok(RelayMsg::Hello { ext_version }) => {
+                                *lock(&inner.ext) = Some(ExtensionInfo {
+                                    version: ext_version,
+                                    last_seen: SystemTime::now(),
+                                });
+                                if let Some(o) = out.take() {
+                                    generation = Some(inner.activate(o));
+                                }
+                                send(inner.welcome_msg());
+                                // Questions asked while no popup was linked.
+                                let asks: Vec<RelayMsg> =
+                                    lock(&inner.asks).values().cloned().collect();
+                                asks.into_iter().for_each(send);
+                            }
+                            Ok(m) => match generation {
+                                Some(g) => inner.dispatch(g, m),
+                                None => tracing::debug!("relay: message before hello: {m:?}"),
+                            },
+                            Err(e) => tracing::warn!("relay: unparsable message: {e}"),
+                        },
+                        Ok(None) => break Ok(()),
+                        Err(e) => break Err(e.into()),
+                        }
                     }
                 }
             }
+        };
+        let res = tokio::select! {
+            r = read => r,
+            r = write => r,
         };
         if let Some(g) = generation {
             inner.deactivate(Some(g), reason);
@@ -650,13 +662,6 @@ impl Inner {
             other => tracing::debug!("relay: unexpected message from extension: {other:?}"),
         }
     }
-}
-
-async fn send_all<W: AsyncWrite + Unpin>(w: &mut W, msgs: &[RelayMsg]) -> Result<()> {
-    for m in msgs {
-        send_line(w, m).await?;
-    }
-    Ok(())
 }
 
 async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, msg: &RelayMsg) -> Result<()> {

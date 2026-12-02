@@ -122,6 +122,39 @@ async fn connected_only_after_hello_which_gets_a_welcome() {
 }
 
 #[tokio::test]
+async fn a_flood_of_events_while_pings_are_unread_does_not_deadlock() {
+    // A busy page (network events) filled both directions of a small pipe: the relay blocked
+    // writing a ping while the extension blocked writing events, and nothing moved again.
+    let relay = relay_with(|c| c.ping_interval = Duration::from_millis(1));
+    let (ours, theirs) = tokio::io::duplex(1024);
+    let (r, w) = tokio::io::split(theirs);
+    let rl = relay.clone();
+    tokio::spawn(async move { rl.serve(r, w).await });
+    let (r, mut w) = tokio::io::split(ours);
+    w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.2.0\"}\n")
+        .await
+        .unwrap();
+    // Flood without reading anything the relay sends (welcome, pings).
+    let event = json!({"type": "cdp_event", "tab_id": 1, "method": "Network.requestWillBeSent",
+                       "params": {"pad": "x".repeat(200)}})
+    .to_string()
+        + "\n";
+    let flood = async {
+        for i in 0..2000 {
+            w.write_all(event.as_bytes()).await.unwrap();
+            if i % 50 == 0 {
+                // Spread over time, so unread pings pile up as on a real busy page.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), flood)
+        .await
+        .expect("the relay stopped reading while its writes were blocked");
+    drop(r);
+}
+
+#[tokio::test]
 async fn wait_connected_sees_a_late_link() {
     // A new socket owner (mcp taking over from the dashboard) is asked to act before the
     // native host relinks; waiting briefly beats failing at once.
