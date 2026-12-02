@@ -18,6 +18,16 @@
     .cursor { position: fixed; left: 0; top: 0; transition-property: transform, opacity;
       transition-timing-function: cubic-bezier(.22, .61, .36, 1), ease; transition-duration: ${GLIDE_MIN}ms, 400ms; }
     .cursor.idle { opacity: .45; }
+    /* The cursor floats: a bob and tilt on the inner part only, so the wrapper's translate (where
+       a click lands) stays exact. Gliding pauses it. */
+    .float { animation: float 2.4s ease-in-out infinite; transform-origin: 3px 2px; }
+    .cursor.gliding .float { animation-play-state: paused; }
+    .cursor.waiting .arrow { animation: breathe 1.6s ease-in-out infinite; }
+    @keyframes float { 0%, 100% { transform: translate(0, 0) rotate(0deg); }
+      50% { transform: translate(1px, -4px) rotate(-4deg); } }
+    @keyframes breathe { 0%, 100% { filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .35))
+        drop-shadow(0 0 6px rgba(${ACCENT}, .35)); }
+      50% { filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .35)) drop-shadow(0 0 16px rgba(${ACCENT}, .85)); } }
     .arrow { display: block; width: 30px; height: 30px; transform-origin: 3px 2px;
       transition: transform 120ms ease; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .35))
         drop-shadow(0 0 10px rgba(${ACCENT}, .45)); }
@@ -46,11 +56,12 @@
     'display: block !important; pointer-events: none !important; z-index: 2147483647 !important;';
   const root = host.attachShadow({ mode: 'closed' });
   root.innerHTML = `<style>${CSS}</style><div class="border"></div>` +
-    `<div class="cursor">${ARROW}<span class="tag">Druzhe</span></div><div class="chip"></div>`;
+    `<div class="cursor"><div class="float">${ARROW}<span class="tag">Druzhe</span></div></div>` +
+    `<div class="chip"></div>`;
   const [border, cursor, arrow, tag, chip] = ['.border', '.cursor', '.arrow', '.tag', '.chip']
     .map((s) => root.querySelector(s));
   const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const s = { cursor: null, down: null, idle: 0, glide: 0 };
+  const s = { cursor: null, down: null, idle: 0, glide: 0, glideEnd: 0 };
 
   const attach = () => {
     if (!host.isConnected && document.documentElement) document.documentElement.appendChild(host);
@@ -110,6 +121,9 @@
       }
       const ms = Math.round(Math.min(GLIDE_MAX, Math.max(GLIDE_MIN, GLIDE_MIN + dist * 0.6)));
       cursor.style.transitionDuration = `${ms}ms, 400ms`;
+      cursor.classList.add('gliding');
+      clearTimeout(s.glideEnd);
+      s.glideEnd = setTimeout(() => cursor.classList.remove('gliding'), ms);
       moveCursor(x, y);
       s.glide = ms;
       return ms;
@@ -118,6 +132,8 @@
     // click must land under the drawn cursor.
     land() {
       if (!s.cursor) return;
+      clearTimeout(s.glideEnd);
+      cursor.classList.remove('gliding');
       cursor.style.transition = 'none';
       moveCursor(s.cursor.x, s.cursor.y);
       void cursor.offsetWidth;
@@ -127,6 +143,21 @@
       attach();
       busy();
       say(text);
+    },
+    // Waiting for the user (a CAPTCHA): the cursor breathes and the caption stays until cleared.
+    waiting(text) {
+      attach();
+      if (!s.cursor) {
+        cursor.style.transition = 'none';
+        moveCursor(innerWidth / 2, innerHeight / 2);
+        void cursor.offsetWidth;
+        cursor.style.transition = '';
+      }
+      clearTimeout(s.idle);
+      cursor.classList.remove('idle');
+      cursor.classList.toggle('waiting', !!text);
+      border.classList.toggle('on', !!text);
+      say(text || '');
     },
     ripple() {
       if (!s.cursor) return;
@@ -152,6 +183,8 @@
         down: s.down,
         // How long the last move glided (ms); 0 when it jumped.
         glide: s.glide,
+        floating: !reduced() && getComputedStyle(root.querySelector('.float')).animationName === 'float',
+        waiting: cursor.classList.contains('waiting'),
         caption: chip.style.display !== 'block' ? '' : chip.textContent,
       };
     },

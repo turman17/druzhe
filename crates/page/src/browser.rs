@@ -259,6 +259,16 @@ impl CdpBrowser {
         Ok(())
     }
 
+    /// Shows (`Some`) or ends (`None`) the overlay's "waiting for you" state; a no-op without the
+    /// overlay.
+    pub async fn overlay_waiting(&self, caption: Option<&str>) {
+        let st = self.state.lock().await;
+        if let Some(o) = &st.overlay {
+            o.waiting(self.cdp.as_ref(), self.top.as_deref(), caption)
+                .await;
+        }
+    }
+
     /// Current frames; also registers new and drops detached OOPIF sessions on the page.
     fn frames(&self, st: &mut State) -> Frames {
         let frames = lock(&self.oopifs).clone();

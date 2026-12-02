@@ -85,6 +85,13 @@ impl Overlay {
     pub async fn clicked(&self, cdp: &dyn CdpTransport, top: Option<&str>) {
         let _ = run(cdp, top, "__bagentOverlay.ripple()").await;
     }
+
+    /// While Druzhe waits for the user (a CAPTCHA): the cursor breathes and `caption` stays
+    /// shown; `None` ends it.
+    pub async fn waiting(&self, cdp: &dyn CdpTransport, top: Option<&str>, caption: Option<&str>) {
+        let op = format!("__bagentOverlay.waiting({})", json!(caption.unwrap_or("")));
+        let _ = run(cdp, top, &op).await;
+    }
 }
 
 /// Runs `op` in the overlay world of `top`'s current document, installing the overlay first

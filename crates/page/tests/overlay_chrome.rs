@@ -261,8 +261,21 @@ async fn overlay_on_ats_form() {
         "Ada"
     );
 
-    // A move across the page glides, and the glide grows with distance.
+    // A move across the page glides, and the glide grows with distance; the cursor floats.
     assert!(st["glide"].as_u64().unwrap() >= 250, "{st}");
+    assert_eq!(st["floating"], true, "{st}");
+
+    // Waiting for the user: the cursor breathes and the caption stays; then it ends.
+    e.b.overlay_waiting(Some("Waiting for you: solve the check"))
+        .await;
+    let w = e.overlay().await;
+    assert_eq!(
+        (w["waiting"].clone(), w["caption"].clone()),
+        (json!(true), json!("Waiting for you: solve the check")),
+        "{w}"
+    );
+    e.b.overlay_waiting(None).await;
+    assert_eq!(e.overlay().await["waiting"], false);
 
     // reduced motion: the cursor jumps, so there is no glide to wait for.
     e.send(
@@ -276,6 +289,7 @@ async fn overlay_on_ats_form() {
     .await;
     let st = e.overlay().await;
     assert_eq!(st["glide"], 0, "{st}");
+    assert_eq!(st["floating"], false, "{st}");
     assert_points_at(&st, e.rect("#phone").await);
 
     // idle: the glow and the caption fade out on their own.
