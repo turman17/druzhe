@@ -21,6 +21,10 @@ const WORDS: &[&str] = &[
     "subscribe",
     "unsubscribe",
     "tweet",
+    "book",
+    "reserve",
+    "donate",
+    "withdraw",
     // es / pt
     "enviar",
     "publicar",
@@ -78,9 +82,12 @@ const WORDS: &[&str] = &[
     "підтвердити",
 ];
 
-/// Phrases matched as consecutive tokens.
+/// Phrases matched in order, with up to [`PHRASE_GAP`] other tokens between words ("Place
+/// your order").
 const PHRASES: &[&[&str]] = &[
     &["place", "order"],
+    &["order", "now"],
+    &["complete", "order"],
     &["check", "out"],
     &["sign", "and", "submit"],
     &["jetzt", "kaufen"],
@@ -94,14 +101,26 @@ fn tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
+const PHRASE_GAP: usize = 2;
+
+/// True when `phrase` occurs in `t` starting at `start`, its words at most `PHRASE_GAP`
+/// tokens apart.
+fn phrase_at(t: &[String], start: usize, phrase: &[&str]) -> bool {
+    let Some((first, rest)) = phrase.split_first() else {
+        return true;
+    };
+    t.get(start).is_some_and(|w| w == first)
+        && (rest.is_empty()
+            || (start + 1..=start + 1 + PHRASE_GAP).any(|next| phrase_at(t, next, rest)))
+}
+
 /// True when a button, link or form label reads like an irreversible commit.
 pub fn is_irreversible_text(s: &str) -> bool {
     let t = tokens(s);
     t.iter().any(|w| WORDS.contains(&w.as_str()))
-        || PHRASES.iter().any(|p| {
-            t.windows(p.len())
-                .any(|w| w.iter().zip(p.iter()).all(|(a, b)| a == b))
-        })
+        || PHRASES
+            .iter()
+            .any(|p| (0..t.len()).any(|i| phrase_at(&t, i, p)))
 }
 
 /// Roles that hold form input; Enter or Space there may submit the form.
@@ -209,11 +228,15 @@ fn is_field(e: &Element) -> bool {
         || matches!(e.tag.as_str(), "input" | "textarea" | "select")
 }
 
-/// A click (or the same by keyboard) on `el`.
+/// A click (or the same by keyboard) on `el`. A form's submit button commits whatever it
+/// is called ("Continue" on a checkout form), unless the form is a search.
 fn activate_reason(el: Option<&Element>) -> Option<String> {
     let Some(e) = el else {
         return Some("the target could not be checked on the page".into());
     };
+    if e.submits && !e.search {
+        return Some(format!("{} submits a form", element_label(e)));
+    }
     let name = e.name.trim();
     if name.is_empty() {
         return Some(format!(
@@ -377,6 +400,29 @@ mod tests {
         ] {
             assert!(is_irreversible_text(s), "{s}");
         }
+    }
+
+    #[test]
+    fn real_commit_labels() {
+        // H3: labels from live checkout, booking, donation and banking pages.
+        for s in [
+            "Place your order",
+            "Place your order and pay",
+            "Book now",
+            "Reserve",
+            "Reserve a table",
+            "Order now",
+            "Donate $25",
+            "Complete order",
+            "Complete your order",
+            "Withdraw funds",
+            "Transfer money",
+        ] {
+            assert!(is_irreversible_text(s), "{s}");
+        }
+        // Gaps are bounded: the words must stay close.
+        assert!(!is_irreversible_text("Place to see your past order"));
+        assert!(!is_irreversible_text("Order history"));
     }
 
     #[test]
@@ -608,6 +654,32 @@ mod tests {
         let mut hidden = el("button", "Next", "button");
         hidden.text = "Pay $20".into();
         assert!(live_reason(&click(), Some(&hidden), None).is_some());
+    }
+
+    #[test]
+    fn a_submit_button_in_a_form_asks_whatever_its_name() {
+        // H3: `<button type=submit>Continue</button>` in a checkout form never asked.
+        let mut cont = el("button", "Continue", "button");
+        cont.submits = true;
+        cont.in_form = true;
+        assert!(live_reason(&click(), Some(&cont), None).is_some());
+        // Enter on it, or in that form's fields, asks too.
+        let enter = Action::Press {
+            key: "Enter".into(),
+        };
+        assert!(live_reason(&enter, None, Some(&cont)).is_some());
+        let mut zip = el("textbox", "ZIP code", "input");
+        zip.in_form = true;
+        assert!(live_reason(&enter, None, Some(&zip)).is_some());
+        // A search form's submit button does not.
+        let mut go = el("button", "Go", "button");
+        go.submits = true;
+        go.in_form = true;
+        go.search = true;
+        assert!(live_reason(&click(), Some(&go), None).is_none());
+        // A plain button outside a form is judged by its name.
+        let next = el("button", "Continue", "button");
+        assert!(live_reason(&click(), Some(&next), None).is_none());
     }
 
     #[test]

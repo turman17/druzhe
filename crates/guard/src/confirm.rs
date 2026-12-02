@@ -170,6 +170,12 @@ impl PendingConfirm {
         // The asker may have timed out already; that is a deny either way.
         let _ = self.reply.send(d);
     }
+
+    /// Nobody waits for the answer any more (its run was cancelled, or the ask timed out):
+    /// drop it instead of showing it.
+    pub fn is_withdrawn(&self) -> bool {
+        self.reply.is_closed()
+    }
 }
 
 /// Queues requests for another task to answer. No answer within `timeout`, a dropped
@@ -221,6 +227,18 @@ mod tests {
             run_id: Some("run-1".into()),
             task_id: "flow:apply".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_waits_for_is_withdrawn() {
+        // M6: a cancelled run's prompt stayed queued and could still be approved.
+        let (c, mut rx) = ChannelConfirm::new(Duration::from_secs(5));
+        let ask = tokio::spawn(async move { c.confirm(&req()).await });
+        let p = rx.recv().await.unwrap();
+        assert!(!p.is_withdrawn());
+        ask.abort();
+        let _ = ask.await;
+        assert!(p.is_withdrawn());
     }
 
     #[test]

@@ -76,7 +76,15 @@ impl AuditLog {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        // Lines can hold filled values: only the user may read them, as vault grants.
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.open(path)?;
+        // A log created before this (with the umask) is tightened too.
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         Ok(Self {
             file: Mutex::new(file),
         })
@@ -109,6 +117,23 @@ mod tests {
             target: Ref(1).into(),
             value: "{{profile.password}}".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_the_log() {
+        // L14: the log was created with the umask (0644) but holds filled values.
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp("mode");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        AuditLog::open(&p).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&p), 0o600);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        AuditLog::open(&p).unwrap();
+        assert_eq!(mode(&p), 0o600);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 
     #[test]
