@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bagent_core::relay::RelayMsg;
+use bagent_core::relay::{RelayMsg, Remember};
 use bagent_core::{Confirm, ConfirmRequest, Decision, Result};
 use bagent_guard::clean;
 use bagent_relay::ExtRelay;
@@ -35,7 +35,7 @@ struct Inner {
 }
 
 struct Open {
-    answer: oneshot::Sender<Decision>,
+    answer: oneshot::Sender<(Decision, Option<Remember>)>,
     /// Dropped when the question ends, which tells every ticket.
     _done: watch::Sender<()>,
 }
@@ -54,7 +54,15 @@ pub struct Ticket {
 impl Ticket {
     /// Answers the question; false if it was already answered, timed out or withdrawn.
     pub fn respond(&self, d: Decision) -> bool {
-        self.hub.upgrade().is_some_and(|h| h.answer(self.id, d))
+        self.respond_remembering(d, None)
+    }
+
+    /// [`Self::respond`], with the user's choice to always allow or always ask for this
+    /// element on this site.
+    pub fn respond_remembering(&self, d: Decision, remember: Option<Remember>) -> bool {
+        self.hub
+            .upgrade()
+            .is_some_and(|h| h.answer(self.id, d, remember))
     }
 
     /// The question ended (answered anywhere, timed out, or its run was cancelled).
@@ -98,14 +106,14 @@ impl ConfirmHub {
         tokio::spawn(async move {
             loop {
                 match answers.recv().await {
-                    Ok((id, approve)) => {
+                    Ok((id, approve, remember)) => {
                         let Some(hub) = hub.upgrade() else { return };
                         let d = if approve {
                             Decision::Approve
                         } else {
                             Decision::Deny
                         };
-                        hub.answer(id, d);
+                        hub.answer(id, d, remember);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -116,9 +124,9 @@ impl ConfirmHub {
 }
 
 impl Inner {
-    fn answer(&self, id: u64, d: Decision) -> bool {
+    fn answer(&self, id: u64, d: Decision, remember: Option<Remember>) -> bool {
         match lock(&self.open).remove(&id) {
-            Some(o) => o.answer.send(d).is_ok(),
+            Some(o) => o.answer.send((d, remember)).is_ok(),
             None => {
                 tracing::debug!("confirm: answer to unknown or finished question {id}");
                 false
@@ -191,7 +199,13 @@ impl Confirm for ConfirmHub {
         };
         let decision = tokio::time::timeout(hub.timeout, async {
             tokio::select! {
-                Ok(d) = answered => d,
+                Ok((d, remember)) = answered => {
+                    // The guard that asked keeps it for the element it asked about.
+                    if let Some(r) = remember {
+                        bagent_guard::remember_answer(r);
+                    }
+                    d
+                }
                 d = fallbacks => d,
             }
         })
@@ -444,5 +458,53 @@ mod tests {
         assert!(t.respond(Decision::Deny));
         assert_eq!(asked.await.unwrap(), Decision::Deny);
         assert_eq!(recv().await, json!({"type": "confirm_cancel", "id": t.id}));
+    }
+
+    #[tokio::test]
+    async fn the_popups_always_allow_reaches_the_guard_that_asked() {
+        let relay = Arc::new(ExtRelay::new(RelayConfig::default()));
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(theirs);
+        let serving = relay.clone();
+        tokio::spawn(async move { serving.serve(r, w).await });
+        let (r, mut w) = tokio::io::split(ours);
+        let mut lines = BufReader::new(r).lines();
+        w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.2.0\"}\n")
+            .await
+            .unwrap();
+        let h = hub(vec![]);
+        h.set_popup(relay.clone());
+        let memory = Arc::new(bagent_guard::EffectsMemory::in_memory());
+        let page = Arc::new(crate::testkit::FakeBrowser::new("https://shop.test/form"));
+        let g = bagent_guard::Guard::new(h.clone())
+            .effects(memory.clone())
+            .wrap(page, "t");
+        let submit = bagent_core::Action::Click {
+            target: bagent_core::Ref(2).into(),
+        };
+        let acting = tokio::spawn(async move {
+            let first = bagent_core::Browser::act(&g, &submit).await.is_ok();
+            (first, bagent_core::Browser::act(&g, &submit).await.is_ok())
+        });
+        let id = loop {
+            let l = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&l).unwrap();
+            if v["type"] == "confirm_ask" {
+                break v["id"].as_u64().unwrap();
+            }
+        };
+        let yes = format!(
+            "{{\"type\":\"confirm_answer\",\"id\":{id},\"approve\":true,\"remember\":\"allow\"}}\n"
+        );
+        w.write_all(yes.as_bytes()).await.unwrap();
+        // The second click is not asked: nobody answers it, and it still runs.
+        assert_eq!(acting.await.unwrap(), (true, true));
+        let l = memory.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].learned.user, Some(Remember::Allow));
     }
 }

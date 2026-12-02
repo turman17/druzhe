@@ -8,6 +8,7 @@ mod audit;
 mod captcha;
 mod classify;
 mod confirm;
+mod effects;
 mod guarded;
 mod untrusted;
 mod vault;
@@ -17,7 +18,8 @@ pub use audit::{AuditDecision, AuditEntry, AuditLog};
 pub use captcha::{CaptchaKind, detect_captcha};
 pub use classify::{action_reason, irreversible_reason};
 pub use confirm::{ChannelConfirm, NativeDialogConfirm, PendingConfirm, TtyConfirm, clean};
-pub use guarded::{Guard, Guarded, is_local_service};
+pub use effects::{EffectsMemory, Kind, Learned, LearnedEntry};
+pub use guarded::{Guard, Guarded, is_local_service, remember_answer};
 pub use untrusted::wrap_untrusted;
 pub use vault::{Resolved, Vault, VaultGrants};
 

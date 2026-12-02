@@ -7,6 +7,7 @@ mod ax;
 mod browser;
 mod capture;
 mod diff;
+mod effects;
 pub mod overlay;
 mod page;
 mod read;

@@ -553,13 +553,13 @@ async fn confirm_ask_answer_and_cancel() {
     assert_eq!(m["id"], 3);
     assert_eq!(m["keys"], json!(["{{profile.email}}"]));
 
-    ext.send(json!({"type": "confirm_answer", "id": 3, "approve": true}))
+    ext.send(json!({"type": "confirm_answer", "id": 3, "approve": true, "remember": "allow"}))
         .await;
     let a = tokio::time::timeout(Duration::from_secs(5), answers.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(a, (3, true));
+    assert_eq!(a, (3, true, Some(bagent_core::relay::Remember::Allow)));
 
     relay.confirm_cancel(3);
     assert_eq!(
@@ -590,7 +590,7 @@ async fn an_answer_to_an_unknown_ask_is_ignored() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(a, (5, false));
+    assert_eq!(a, (5, false, None));
 }
 
 #[tokio::test]

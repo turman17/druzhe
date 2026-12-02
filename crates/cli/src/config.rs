@@ -79,6 +79,11 @@ impl Paths {
         self.data_dir.join("vault-grants.json")
     }
 
+    /// What buttons were seen to do, and the user's choices for them (learned approvals).
+    pub fn learned(&self) -> PathBuf {
+        self.data_dir.join("effects.json")
+    }
+
     /// The dashboard's saved flow variable defaults.
     pub fn flow_vars(&self) -> PathBuf {
         self.data_dir.join("flow-vars.json")

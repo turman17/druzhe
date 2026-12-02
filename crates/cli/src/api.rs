@@ -88,6 +88,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allow: Vec<String>,
     },
+    /// Learned approvals: what buttons were seen to do, and the user's choices.
+    LearnedList,
+    /// Forgets one remembered button by its key (from `LearnedList`).
+    LearnedForget {
+        key: String,
+    },
     /// Runs a task with the standalone agent. Streams `{"id", "event"}` lines before the
     /// final response.
     Run(RunArgs),

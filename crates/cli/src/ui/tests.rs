@@ -138,8 +138,9 @@ fn mock(name: &str) -> Value {
 
 /// Same object keys as the mock, recursively (first element of arrays). Optional keys and
 /// opaque values (core `action`/`flow`, the `var_defaults` map) are skipped; nulls match anything.
+/// `learned` (a confirmation's learned-approval line) is new and may be missing from the mock.
 fn same_shape(actual: &Value, mock: &Value, at: &str) {
-    const OPTIONAL: [&str; 2] = ["error", "restart_required"];
+    const OPTIONAL: [&str; 3] = ["error", "restart_required", "learned"];
     const OPAQUE: [&str; 3] = ["action", "flow", "var_defaults"];
     match (actual, mock) {
         (Value::Object(a), Value::Object(m)) => {
@@ -1135,4 +1136,76 @@ async fn a_dashboard_keeps_a_given_token() {
     assert_eq!(status_with(&wrong).await, reqwest::StatusCode::UNAUTHORIZED);
     forget_dashboard(&paths);
     assert!(!token_file(&paths).exists() && !paths.ui_port_file().exists());
+}
+
+#[tokio::test]
+async fn always_allow_from_the_dashboard_is_remembered_listed_and_forgotten() {
+    let e = env("ui-learned").await;
+    let click = |id: &str| {
+        let svc = e.ui.svc.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            svc.handle(
+                serde_json::from_value(json!({"id": id, "action": "act",
+                    "step": {"action": "click", "target": {"ref": "e2"}}}))
+                .unwrap(),
+            )
+            .await
+        })
+    };
+    let first = click("78-1");
+    let pending = wait_for(&e.app, "/api/confirmations", |v| {
+        v.as_array().is_some_and(|a| !a.is_empty())
+    })
+    .await;
+    assert_eq!(
+        pending[0]["learned"],
+        "first time: Druzhe will learn what this does"
+    );
+    let path = format!("/api/confirmations/{}", pending[0]["id"].as_str().unwrap());
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &path,
+        Some(json!({"decision": "approve", "remember": "allow"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(first.await.unwrap().success);
+
+    let list = get_ok(&e.app, "/api/learned").await;
+    assert_eq!(
+        list,
+        json!([{
+            "key": "https://shop.test button \"submit\"",
+            "origin": "https://shop.test", "role": "button", "name": "submit", "form": false,
+            "kind": "ui_only", "last": null, "seen": 1, "user": "allow",
+        }])
+    );
+    // Not asked again.
+    assert!(click("78-2").await.unwrap().success);
+    assert_eq!(get_ok(&e.app, "/api/confirmations").await, json!([]));
+
+    let enc: String = list[0]["key"]
+        .as_str()
+        .unwrap()
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'0'..=b'9' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let (s, _) = call(&e.app, "DELETE", &format!("/api/learned/{enc}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(get_ok(&e.app, "/api/learned").await, json!([]));
+    let (s, _) = call(&e.app, "DELETE", &format!("/api/learned/{enc}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &path,
+        Some(json!({"decision": "approve", "remember": "never"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
