@@ -72,7 +72,7 @@ Branch `feat/tabs` off `feat/ext-v2`.
 ## Tasks (herdr panes; F first by the lead, then A and B in parallel, then D)
 - [x] **F (S), contract.** core `relay.rs`, `protocol.ts` and `fixtures/relay.json`, with tab_id fields and the new messages and round-trip tests.
   - verify: `cargo test -p bagent-core`, `npm --prefix extension test`
-- [ ] **A (L), Rust.**
+- [x] **A (L), Rust.**
   - Per-tab relay view.
   - Multi-tab `Service` (open, switch, close, current; generation; overlay; screencast key).
   - cdp target helpers; MCP tools and instructions; the `any_tab` config for direct mode.
@@ -82,14 +82,14 @@ Branch `feat/tabs` off `feat/ext-v2`.
     - unit: relay routing by tab over duplex; service switch refuses stale refs; open, switch and close in direct mode against a fake transport; MCP tools wired.
     - live (`#[ignore]`, Chrome): open 2 tabs, act in each, close own.
     - `scripts/verify.sh`.
-- [ ] **B (M), extension.**
+- [x] **B (M), extension.**
   - The multi-tab router (Map of tabs and owners), the tab group (adds the `tabGroups` permission),
     the access policy plus the `any_tab` storage and the `policy` message.
   - The open, close and activate handlers; events tagged by tab.
   - Popup: the tab list and the Any tab switch, plus the stuck-Connecting fix.
   - owns: extension/** (except protocol.ts and the fixture)
   - verify: `npm --prefix extension test`, covering the policy (allowed and refused), owner tracking, group creation, close of a user tab refused, view states, and the forbidden-host mapping.
-- [ ] **D (M), lead.**
+- [x] **D (M), lead.**
   - Merge and verify.
   - An e2e block in which the extension opens a second tab, the agent acts in both, a user tab is
     refused until attached, and its own tab closes.

@@ -6,6 +6,17 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 The first v1 build. Not released yet.
 
+### Added
+- Multi-tab: the agent opens its own tabs in a "Druzhe" tab group and switches between them (MCP
+  `tab_open`, `tab_switch`, `tab_close`; CLI `bagent tab open|switch|close`). Your tabs are used only
+  when attached from the popup or with **Any tab** on (`[chrome] any_tab` in direct mode). The popup
+  lists the tabs Druzhe can use. `bagent setup --host claude|codex|gemini` registers the MCP server.
+
+### Fixed
+- An attach to the tab the extension already held never answered, so the daemon timed out.
+- `bagent tabs` failed when no tab was allowed, because it attached one before listing.
+- The popup no longer hangs on a blank "Connecting" when Chrome refuses the native host.
+
 ### Changed
 - The extension relay now uses Chrome native messaging (`com.druzhe.bridge`). Run `bagent setup` once, load the
   extension, and it connects with no pairing. The dashboard Connection page shows Connected, Not set up

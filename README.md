@@ -40,7 +40,8 @@ browser, start Chrome with `--remote-debugging-port=9222 --user-data-dir=/tmp/ba
 
 ## Use it from an MCP host
 
-All four hosts start the same command, `bagent mcp`, over stdio.
+All four hosts start the same command, `bagent mcp`, over stdio. `bagent setup --host claude` (or
+`codex`, `gemini`) runs the matching command below for you; add `--print` to only show it.
 
 **Claude Code**
 
@@ -72,6 +73,16 @@ args = ["mcp"]
 
 These snippets were checked against each host's docs on 2026-12-01. The Claude Desktop snippet comes
 from the MCP project's local-server guide (modelcontextprotocol.io), not from Anthropic's own docs.
+
+### Tabs
+
+Ask for anything in the host app ("check which Jira tasks are assigned to me", "write a post and
+publish it on Hacker Noon"). The agent opens its **own tabs** in a "Druzhe" tab group and works there
+(`tab_open`, `tab_switch`, `tab_close`). It uses one of your tabs only when you attach it from the
+Druzhe popup, or when you turn on **Any tab** there. The extension enforces this, so the model can't
+change it. It closes only tabs it opened. For open-ended requests it reports what it found and asks
+which items to start, and it always asks before publishing, sending, submitting, paying or deleting.
+In direct mode (no extension) the same rule comes from `[chrome] any_tab` in the config.
 
 ### Tools
 
