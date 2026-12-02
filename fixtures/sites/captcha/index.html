@@ -11,4 +11,11 @@
   </div>
   <p><button type="submit">Continue</button></p>
 </form>
+<script>
+  addEventListener('message', (e) => {
+    if (e.data !== 'fixture-captcha-solved') return;
+    document.title = 'Application';
+    document.body.innerHTML = '<h1>Thanks, you are verified</h1><p>Continue to the application.</p>';
+  });
+</script>
 </body></html>
