@@ -11,7 +11,7 @@
 //!
 //! Each successful `act` is recorded as a flow step so `flow_save` can store the session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,6 +73,63 @@ struct Session {
     /// URL before the first recorded step; `flow_save` starts the flow there.
     start: Option<String>,
     steps: Vec<Step>,
+    /// Browser tab id to the flow's alias for it (`t1`, ...), for the tabs the steps use.
+    tabs: HashMap<String, String>,
+    /// Alias of the current tab.
+    here: Option<String>,
+    /// Aliases handed out so far.
+    named: u32,
+}
+
+impl Session {
+    /// Starts naming tabs for a new recording: `home`, the current tab, is `t1`, which is
+    /// the tab current when the flow replays.
+    fn home(&mut self, home: Option<String>) {
+        self.tabs.clear();
+        self.named = 0;
+        self.here = home.map(|id| self.name(id));
+    }
+
+    fn name(&mut self, id: String) -> String {
+        self.named += 1;
+        let alias = format!("t{}", self.named);
+        self.tabs.insert(id, alias.clone());
+        alias
+    }
+
+    /// The step for making tab `id` (showing `url`) current, `opened` by the agent just now.
+    /// A tab this recording has not seen becomes a navigate of the current tab, as a replay
+    /// has no such tab; with no current tab it becomes an open.
+    fn entered(&mut self, id: &str, url: &str, opened: bool) -> Action {
+        let known = self.tabs.get(id).cloned().filter(|_| !opened);
+        let (action, alias) = match (known, self.here.clone()) {
+            (Some(tab), _) => (Action::SwitchTab { tab: tab.clone() }, tab),
+            (None, Some(here)) if !opened => {
+                self.tabs.retain(|_, a| *a != here);
+                self.tabs.insert(id.into(), here.clone());
+                (Action::Navigate { url: url.into() }, here)
+            }
+            (None, _) => {
+                let tab = self.name(id.into());
+                let open = Action::OpenTab {
+                    url: url.into(),
+                    tab: tab.clone(),
+                };
+                (open, tab)
+            }
+        };
+        self.here = Some(alias);
+        action
+    }
+
+    /// The step for closing tab `id`, when the recording knows it.
+    fn closed(&mut self, id: &str) -> Option<Action> {
+        let tab = self.tabs.remove(id)?;
+        if self.here.as_ref() == Some(&tab) {
+            self.here = None;
+        }
+        Some(Action::CloseTab { tab })
+    }
 }
 
 #[derive(Clone)]
@@ -412,17 +469,38 @@ impl Mcp {
         Ok(tab_list(&v["tabs"], v["current"].as_str()))
     }
 
-    /// Makes a tab current, then snapshots it. Recorded as a navigate to its URL: a flow
-    /// replays in one tab.
-    async fn enter_tab(&self, cmd: Command, url: Option<&str>) -> Result<String> {
+    /// Before the first recorded step: the current tab becomes the recording's `t1`.
+    async fn begin(&self) {
+        if !lock(&self.session).steps.is_empty() {
+            return;
+        }
+        let home = self.svc.current_tab_id().await;
+        let mut s = lock(&self.session);
+        if s.steps.is_empty() {
+            s.home(home);
+        }
+    }
+
+    /// Makes a tab current (`open`: a new one at `url`), then snapshots it. Recorded as an
+    /// open or a switch by the flow's alias for the tab (see `Session::entered`).
+    async fn enter_tab(&self, cmd: Command, open: bool) -> Result<String> {
+        self.begin().await;
         let before = lock(&self.session).last.clone();
+        let asked = match &cmd {
+            Command::TabSwitch { tab_id } => Some(tab_id.clone()),
+            _ => None,
+        };
         let v: Value = self.call(cmd).await?;
         self.forget_page();
         let (after, _, _) = self.see(&interactive()).await?;
-        let url = url.unwrap_or(&after.url).to_string();
+        let id = asked.as_deref().or(v["tab"]["id"].as_str()).unwrap_or("?");
+        let url = match &v["tab"]["url"] {
+            Value::String(u) if open => u.clone(),
+            _ => after.url.clone(),
+        };
+        let action = lock(&self.session).entered(id, &url, open);
         let before = before.unwrap_or_else(|| after.clone());
-        self.record(&Action::Navigate { url }, &before, &after);
-        let id = v["tab"]["id"].as_str().unwrap_or("?");
+        self.record(&action, &before, &after);
         Ok(format!(
             "current tab id={id}\n{}",
             page_block(&after, &after.text)
@@ -430,8 +508,27 @@ impl Mcp {
     }
 
     async fn do_tab_close(&self, tab_id: String) -> Result<String> {
-        let v: Value = self.call(Command::TabClose { tab_id }).await?;
+        let v: Value = self
+            .call(Command::TabClose {
+                tab_id: tab_id.clone(),
+            })
+            .await?;
         self.forget_page();
+        {
+            let mut s = lock(&self.session);
+            // A flow never starts by closing a tab.
+            if !s.steps.is_empty()
+                && let Some(action) = s.closed(&tab_id)
+            {
+                s.steps.push(Step {
+                    action,
+                    locators: vec![],
+                    postcondition: None,
+                    irreversible: false,
+                    note: None,
+                });
+            }
+        }
         Ok(match v["current"].as_str() {
             Some(c) => format!("closed; current tab id={c}"),
             None => "closed; no current tab: tab_switch or tab_open next".into(),
@@ -460,6 +557,7 @@ impl Mcp {
 
     /// Runs `action` through the guard, then snapshots the result. Recorded unless a wait.
     async fn do_act(&self, action: Action) -> Result<String> {
+        self.begin().await;
         let cached = {
             let s = lock(&self.session);
             s.last.clone().zip(s.generation)
@@ -512,8 +610,15 @@ impl Mcp {
         };
         let stored = with_target(action, locators.first());
         let prev = lock(&self.session).steps.last().cloned();
+        let postcondition = match action {
+            // The tab it lands on shows the page it showed when recorded.
+            Action::OpenTab { .. } | Action::SwitchTab { .. } => {
+                Some(Postcondition::UrlMatches(url_pattern(&after.url)))
+            }
+            _ => derive_postcondition(&stored, locators.first(), before, after),
+        };
         let step = Step {
-            postcondition: derive_postcondition(&stored, locators.first(), before, after),
+            postcondition,
             irreversible: action_reason(action, &locators, prev.as_ref(), Some(before)).is_some(),
             action: stored,
             locators,
@@ -662,7 +767,11 @@ impl Mcp {
             bail!("nothing recorded yet: act or navigate first");
         }
         let start = start.unwrap_or_default();
-        if !matches!(steps[0].action, Action::Navigate { .. }) && !start.is_empty() {
+        let opens = matches!(
+            steps[0].action,
+            Action::Navigate { .. } | Action::OpenTab { .. }
+        );
+        if !opens && !start.is_empty() {
             steps.insert(
                 0,
                 Step {
@@ -675,7 +784,7 @@ impl Mcp {
             );
         }
         let first_url = match &steps[0].action {
-            Action::Navigate { url } => url.clone(),
+            Action::Navigate { url } | Action::OpenTab { url, .. } => url.clone(),
             _ => start,
         };
         let steps = template(&steps, &a.vars);
@@ -747,14 +856,13 @@ impl Mcp {
         description = "Open a URL in a new tab of your own (the Druzhe group); it becomes current."
     )]
     async fn tab_open(&self, Parameters(a): Parameters<TabOpenArgs>) -> Result<String, String> {
-        let r = self.enter_tab(Command::TabOpen { url: a.url.clone() }, Some(&a.url));
-        to_tool(r.await)
+        to_tool(self.enter_tab(Command::TabOpen { url: a.url }, true).await)
     }
 
     #[tool(description = "Make an allowed tab current (see tabs) and bring it to the front.")]
     async fn tab_switch(&self, Parameters(a): Parameters<TabIdArgs>) -> Result<String, String> {
         to_tool(
-            self.enter_tab(Command::TabSwitch { tab_id: a.tab_id }, None)
+            self.enter_tab(Command::TabSwitch { tab_id: a.tab_id }, false)
                 .await,
         )
     }
@@ -1544,6 +1652,115 @@ mod tests {
         m.do_act(Action::Press { key: "Tab".into() }).await.unwrap();
         assert_eq!(b.acts.lock().unwrap().len(), 1);
         assert!(a.acts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recording_names_tabs_by_alias() {
+        let mut s = Session::default();
+        s.home(Some("A".into()));
+        let open = |url: &str, tab: &str| Action::OpenTab {
+            url: url.into(),
+            tab: tab.into(),
+        };
+        let switch = |tab: &str| Action::SwitchTab { tab: tab.into() };
+        assert_eq!(
+            s.entered("B", "https://b.test/", true),
+            open("https://b.test/", "t2")
+        );
+        assert_eq!(s.entered("A", "https://a.test/", false), switch("t1"));
+        assert_eq!(s.entered("B", "https://b.test/x", false), switch("t2"));
+        assert_eq!(s.closed("B"), Some(Action::CloseTab { tab: "t2".into() }));
+        assert_eq!(s.closed("B"), None);
+        // No current tab: entering one opens it again on replay.
+        assert_eq!(
+            s.entered("U", "https://u.test/", false),
+            open("https://u.test/", "t3")
+        );
+        // A tab the recording never had: on replay the current tab goes to its page, so the
+        // tab takes over the current alias.
+        assert_eq!(
+            s.entered("V", "https://v.test/", false),
+            Action::Navigate {
+                url: "https://v.test/".into()
+            }
+        );
+        assert_eq!(s.entered("A", "https://a.test/", false), switch("t1"));
+        assert_eq!(s.entered("V", "https://v.test/", false), switch("t3"));
+        assert_eq!(
+            s.entered("U", "https://u.test/", false),
+            Action::Navigate {
+                url: "https://u.test/".into()
+            }
+        );
+        // A new recording numbers from t1 again.
+        s.home(None);
+        assert_eq!(
+            s.entered("C", "https://c.test/", true),
+            open("https://c.test/", "t1")
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_steps_are_recorded_with_the_current_tab_as_t1() {
+        let (m, _) = mcp("mcp-alias", Decision::Approve).await;
+        let b = Arc::new(FakeBrowser::new("https://b.test/editor"));
+        m.svc.add_test_tab("B", b, true).await;
+        m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        m.do_act(Action::Press { key: "Tab".into() }).await.unwrap();
+        // B was never entered by this recording: the replay navigates t1 there.
+        m.tab_switch(Parameters(TabIdArgs { tab_id: "B".into() }))
+            .await
+            .unwrap();
+        m.tab_switch(Parameters(TabIdArgs {
+            tab_id: "embedded".into(),
+        }))
+        .await
+        .unwrap();
+        let s = lock(&m.session);
+        let actions: Vec<_> = s.steps.iter().map(|s| s.action.clone()).collect();
+        assert!(matches!(actions[1], Action::Navigate { .. }), "{actions:?}");
+        assert!(matches!(actions[2], Action::Navigate { .. }), "{actions:?}");
+        assert_eq!(s.tabs.get("embedded").map(String::as_str), Some("t1"));
+        assert_eq!(
+            s.steps[2].postcondition,
+            Some(Postcondition::UrlMatches(url_pattern(
+                "https://shop.test/form"
+            )))
+        );
+    }
+
+    #[tokio::test]
+    async fn flow_save_keeps_an_open_tab_first_step() {
+        let (m, _) = mcp("mcp-save-tab", Decision::Approve).await;
+        let page = m.svc.take_snapshot(&interactive()).await.unwrap();
+        let open = Action::OpenTab {
+            url: "https://mail.test/inbox?q=rustacean".into(),
+            tab: "t2".into(),
+        };
+        m.record(&open, &page, &page);
+        m.record(&Action::CloseTab { tab: "t2".into() }, &page, &page);
+        m.do_flow_save(FlowSaveArgs {
+            name: "mail".into(),
+            vars: BTreeMap::from([("q".into(), "rustacean".into())]),
+            ..FlowSaveArgs::default()
+        })
+        .await
+        .unwrap();
+        let f = m.store.by_name("mail").await.unwrap().unwrap();
+        assert_eq!(
+            f.steps.len(),
+            2,
+            "no navigate before the open: {:?}",
+            f.steps
+        );
+        assert_eq!(
+            f.steps[0].action,
+            Action::OpenTab {
+                url: "https://mail.test/inbox?q=%q%".into(),
+                tab: "t2".into()
+            }
+        );
+        assert_eq!(f.url_patterns, vec!["https://mail.test/inbox*".to_string()]);
     }
 
     #[tokio::test]

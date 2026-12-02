@@ -1144,3 +1144,168 @@ async fn concatenated_vars_cannot_form_a_vault_placeholder() {
     .unwrap();
     assert_eq!(r.outcome, Outcome::Done);
 }
+
+// ---- multi-tab ---------------------------------------------------------------------------
+
+/// Tabs by flow alias, each with its own URL. Tab actions open, switch and close them; every
+/// other action lands in the current tab, which snapshots, URLs and checks also read.
+struct FakeTabs {
+    tabs: Mutex<HashMap<String, String>>,
+    current: Mutex<Option<String>>,
+    acts: Mutex<Vec<(String, Action)>>,
+}
+
+impl FakeTabs {
+    fn new(alias: &str, url: &str) -> Self {
+        Self {
+            tabs: Mutex::new(HashMap::from([(alias.into(), url.into())])),
+            current: Mutex::new(Some(alias.into())),
+            acts: Mutex::default(),
+        }
+    }
+    fn here(&self) -> bagent_core::Result<(String, String)> {
+        let cur = self.current.lock().unwrap().clone();
+        let cur = cur.ok_or_else(|| Error::Other("no current tab".into()))?;
+        let url = self.tabs.lock().unwrap()[&cur].clone();
+        Ok((cur, url))
+    }
+}
+
+#[async_trait]
+impl Browser for FakeTabs {
+    async fn snapshot(&self, _: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
+        let (_, url) = self.here()?;
+        Ok(Snapshot { url, ..page() })
+    }
+    async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
+        let missing = |t: &str| Error::Other(format!("no tab {t}"));
+        match action {
+            Action::OpenTab { url, tab } => {
+                self.tabs.lock().unwrap().insert(tab.clone(), url.clone());
+                *self.current.lock().unwrap() = Some(tab.clone());
+            }
+            Action::SwitchTab { tab } => {
+                if !self.tabs.lock().unwrap().contains_key(tab) {
+                    return Err(missing(tab));
+                }
+                *self.current.lock().unwrap() = Some(tab.clone());
+            }
+            Action::CloseTab { tab } => {
+                self.tabs
+                    .lock()
+                    .unwrap()
+                    .remove(tab)
+                    .ok_or_else(|| missing(tab))?;
+                let mut cur = self.current.lock().unwrap();
+                if cur.as_deref() == Some(tab) {
+                    *cur = None;
+                }
+            }
+            a => {
+                let (cur, _) = self.here()?;
+                if let Action::Navigate { url } = a {
+                    self.tabs.lock().unwrap().insert(cur.clone(), url.clone());
+                }
+                self.acts.lock().unwrap().push((cur, a.clone()));
+            }
+        }
+        Ok(ActOutcome {
+            url: self.here().map(|h| h.1).unwrap_or_default(),
+            navigated: true,
+        })
+    }
+    async fn read_text(&self, _: Option<&Target>) -> bagent_core::Result<String> {
+        Ok(PAGE.into())
+    }
+    async fn url(&self) -> bagent_core::Result<String> {
+        Ok(self.here()?.1)
+    }
+    async fn check(&self, cond: &Postcondition) -> bagent_core::Result<bool> {
+        let (_, url) = self.here()?;
+        Ok(match cond {
+            Postcondition::UrlMatches(p) => url.contains(p.trim_matches('*')),
+            _ => true,
+        })
+    }
+}
+
+fn tab_step(action: Action, url_has: Option<&str>) -> Step {
+    Step {
+        action,
+        locators: vec![],
+        postcondition: url_has.map(|u| Postcondition::UrlMatches(format!("*{u}*"))),
+        irreversible: false,
+        note: None,
+    }
+}
+
+#[tokio::test]
+async fn multi_tab_flow_opens_acts_switches_acts_and_closes() {
+    let b = FakeTabs::new("t1", "https://jobs.test/apply");
+    let f = flow(vec![
+        tab_step(
+            Action::OpenTab {
+                url: "https://mail.test/inbox".into(),
+                tab: "t2".into(),
+            },
+            Some("mail.test"),
+        ),
+        fill(label("Email"), "in t2"),
+        // Postconditions are checked on the tab the step leaves current.
+        tab_step(Action::SwitchTab { tab: "t1".into() }, Some("jobs.test")),
+        fill(label("Email"), "in t1"),
+        tab_step(Action::CloseTab { tab: "t2".into() }, None),
+    ]);
+    let store = stored(&f).await;
+    let confirm = FakeConfirm::new(Decision::Deny);
+    let report = Replayer::new(&b, &confirm, &NoHeal, &store, &irreversible_reason)
+        .timing(TIMEOUT, TICK)
+        .run(&f, &HashMap::new())
+        .await
+        .unwrap();
+
+    assert_eq!(report.outcome, Outcome::Done, "{:?}", report.run.error);
+    let fill_in = |tab: &str, value: &str| {
+        (
+            tab.to_string(),
+            Action::Fill {
+                target: Ref(3).into(),
+                value: value.into(),
+            },
+        )
+    };
+    assert_eq!(
+        *b.acts.lock().unwrap(),
+        vec![fill_in("t2", "in t2"), fill_in("t1", "in t1")]
+    );
+    assert_eq!(
+        b.tabs.lock().unwrap().keys().collect::<Vec<_>>(),
+        vec!["t1"]
+    );
+    // Tab changes are never irreversible: nothing asked.
+    assert!(confirm.asked.lock().unwrap().is_empty());
+    assert_eq!(report.run.llm_calls, 0);
+}
+
+#[tokio::test]
+async fn switching_to_a_tab_the_flow_never_opened_needs_heal() {
+    let b = FakeTabs::new("t1", "https://jobs.test/apply");
+    let f = flow(vec![tab_step(Action::SwitchTab { tab: "t9".into() }, None)]);
+    let store = stored(&f).await;
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &HashMap::new())
+    .await
+    .unwrap();
+    assert!(
+        matches!(&report.outcome, Outcome::NeedsHeal(r) if r.step_index == 0),
+        "{:?}",
+        report.outcome
+    );
+}
