@@ -49,7 +49,7 @@ visible focus states, reduced-motion variants, and consistent states (empty, loa
       webui components.
 
 ## 5. Morning report
-- [ ] Short summary for the user: what merged, audit results, Figma link, decisions needing approval
+- [x] Short summary for the user: what merged, audit results, Figma link, decisions needing approval
       (name/rename, H2 targets, push/PR).
 
 ## Resume state (written when the usage limit hit)
