@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixtures from "./fixtures/relay.json";
-import { encodeMsg, parseMsg } from "../src/protocol";
+import { encodeMsg, parseMsg, parseObj } from "../src/protocol";
 
 // Fixtures are copied from the serde round-trip tests in crates/core/src/relay.rs.
 describe("protocol", () => {
@@ -24,5 +24,19 @@ describe("protocol", () => {
 
   it("rejects a missing required field", () => {
     expect(() => parseMsg('{"type":"attach"}')).toThrow();
+  });
+
+  it("parses an already-decoded object, as native messaging delivers it", () => {
+    expect(parseObj({ type: "host_status", daemon: true })).toEqual({ type: "host_status", daemon: true });
+    expect(() => parseObj("text")).toThrow();
+    expect(() => parseObj({ type: "host_status", daemon: "yes" })).toThrow();
+  });
+
+  it.each(["challenge", "auth", "pair", "paired"])("no longer knows the pairing message %s", (type) => {
+    expect(() => parseObj({ type, nonce: "n", proof: "p", code: "1", token: "t" })).toThrow();
+  });
+
+  it("drops a hello nonce", () => {
+    expect(parseObj({ type: "hello", nonce: "n", ext_version: "0.2.0" })).toEqual({ type: "hello", ext_version: "0.2.0" });
   });
 });

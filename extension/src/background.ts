@@ -1,10 +1,9 @@
-// MV3 service worker: wires chrome.* into the Router and keeps the daemon connection up.
+// MV3 service worker: wires chrome.* into the Router and keeps the native port to the bridge up.
 // Runs again on every worker start, so it reconnects whenever Chrome wakes it.
 
 import { Connection, type ConnStatus } from "./connection";
-import { Router, type Browser, type Store } from "./router";
-
-export const DEFAULT_PORT = 47321;
+import { Router, errorMessage, type Browser } from "./router";
+import type { PopupState } from "./view";
 
 const browser: Browser = {
   async queryTabs() {
@@ -19,70 +18,70 @@ const browser: Browser = {
     chrome.debugger.sendCommand(target, method, (params ?? undefined) as { [key: string]: unknown } | undefined),
 };
 
-const store: Store = {
-  async getToken() {
-    const { token } = await chrome.storage.local.get("token");
-    return typeof token === "string" ? token : undefined;
-  },
-  setToken: (token) => chrome.storage.local.set({ token }),
-  clearToken: () => chrome.storage.local.remove("token"),
-};
+const SIZES = [16, 32, 48, 128] as const;
 
-async function getPort(): Promise<number> {
-  const { port } = await chrome.storage.local.get("port");
-  return typeof port === "number" ? port : DEFAULT_PORT;
+function iconPaths(name: "idle" | "active"): Record<number, string> {
+  return Object.fromEntries(SIZES.map((s) => [s, `icons/${name}-${s}.png`]));
 }
 
-// Tell an open popup to refresh; no listener when it is closed, which is fine.
-function notifyPopup(): void {
+let iconTabId: number | undefined;
+
+/** Tells an open popup to refresh (no listener when it is closed, which is fine) and syncs the toolbar icon. */
+function changed(): void {
   chrome.runtime.sendMessage({ kind: "state_changed" }).catch(() => {});
+  const { tabId } = router.state;
+  if (tabId === iconTabId) return;
+  iconTabId = tabId;
+  chrome.action.setIcon({ path: iconPaths(tabId === undefined ? "idle" : "active") }).catch(() => {});
 }
 
-let status: ConnStatus = "closed";
-const router = new Router(browser, store, (m) => conn.send(m), chrome.runtime.getManifest().version, notifyPopup);
-const conn = new Connection((url, ev) => {
-  const ws = new WebSocket(url);
-  ws.onopen = () => ev.onOpen();
-  ws.onmessage = (m) => ev.onMessage(m.data);
-  ws.onclose = () => ev.onClose();
-  return ws;
-}, {
-  hello: () => router.hello(),
-  onMessage: (m) => {
-    router.handle(m).catch((e) => console.error("relay: handler failed", e));
+let welcome: { mode?: string; dashboardUrl?: string } = {};
+let lastSeen: number | undefined;
+
+const router = new Router(browser, (m) => conn.send(m), chrome.runtime.getManifest().version, changed);
+const conn = new Connection(
+  (host) => chrome.runtime.connectNative(host),
+  () => chrome.runtime.lastError?.message,
+  {
+    hello: () => router.hello(),
+    onMessage: (m) => {
+      if (m.type === "welcome") {
+        welcome = { mode: m.mode, ...(m.dashboard_url !== undefined && { dashboardUrl: m.dashboard_url }) };
+        // A restarted daemon does not know the tab we kept attached; let it adopt it again.
+        if (router.state.tabId !== undefined) conn.send({ type: "attached", tab_id: router.state.tabId });
+        changed();
+        return;
+      }
+      router.handle(m).catch((e) => console.error("relay: handler failed", e));
+    },
+    onStatus: (s: ConnStatus) => {
+      if (s !== "connected") {
+        if (welcome.mode !== undefined) lastSeen = Date.now();
+        welcome = {};
+      }
+      changed();
+    },
   },
-  onStatus: (s) => {
-    status = s;
-    notifyPopup();
-  },
-});
+);
 
 chrome.debugger.onEvent.addListener((source, method, params) => router.onEvent(source, method, params));
 chrome.debugger.onDetach.addListener((source, reason) => router.onDetach(source, reason));
 
-export type PopupRequest =
-  | { kind: "get_state" }
-  | { kind: "attach_tab"; tabId: number }
-  | { kind: "detach_tab" }
-  | { kind: "set_port"; port: number }
-  | { kind: "forget_pairing" }
-  | { kind: "confirm_code"; code: string };
-
-export interface PopupState {
-  status: ConnStatus;
-  port: number;
-  paired: boolean;
-  pairCode?: string;
-  tabId?: number;
-  authed?: boolean;
-}
+export type PopupRequest = { kind: "get_state" } | { kind: "attach_tab"; tabId: number } | { kind: "detach_tab" } | { kind: "retry" };
 
 async function popupState(): Promise<PopupState> {
+  const { tabId } = router.state;
+  let tab: PopupState["tab"];
+  if (tabId !== undefined) {
+    const t = await chrome.tabs.get(tabId).catch(() => undefined);
+    tab = { id: tabId, title: t?.title ?? "", url: t?.url ?? "" };
+  }
   return {
-    status,
-    port: await getPort(),
-    paired: (await store.getToken()) !== undefined,
-    ...router.state,
+    status: conn.status,
+    version: chrome.runtime.getManifest().version,
+    ...welcome,
+    ...(tab !== undefined && { tab }),
+    ...(lastSeen !== undefined && { lastSeen }),
   };
 }
 
@@ -94,16 +93,8 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
     case "detach_tab":
       await router.detachTab("popup");
       break;
-    case "set_port":
-      await chrome.storage.local.set({ port: req.port });
-      conn.connect(relayUrl(req.port));
-      break;
-    case "confirm_code":
-      await router.confirmPairCode(req.code);
-      break;
-    case "forget_pairing":
-      await router.forgetPairing();
-      conn.connect(relayUrl(await getPort()));
+    case "retry":
+      conn.connect();
       break;
   }
   return popupState();
@@ -111,12 +102,8 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
 
 chrome.runtime.onMessage.addListener((req: PopupRequest, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || !("kind" in req) || (req.kind as string) === "state_changed") return false;
-  onPopupRequest(req).then(sendResponse, (e) => sendResponse({ error: String(e) }));
+  onPopupRequest(req).then(sendResponse, (e) => sendResponse({ error: errorMessage(e) }));
   return true;
 });
 
-function relayUrl(port: number): string {
-  return `ws://127.0.0.1:${port}/extension`;
-}
-
-getPort().then((port) => conn.connect(relayUrl(port)));
+conn.connect();
