@@ -173,6 +173,8 @@ pub struct Service {
     vault: Arc<Vault>,
     confirm: Arc<dyn Confirm>,
     relay: Option<Arc<ExtRelay>>,
+    /// Why the relay did not start, when `chrome.mode` wanted it.
+    relay_error: Option<String>,
     pairing: Arc<PairingSlot>,
     /// Shared with the screencast source, which reads the attached tab from it.
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
@@ -225,6 +227,7 @@ impl Service {
             vault: Arc::new(p.vault),
             confirm: p.confirm,
             relay: None,
+            relay_error: None,
             pairing: Arc::new(PairingSlot::new(PAIR_WAIT)),
             conn: conn.clone(),
             last: Arc::default(),
@@ -288,7 +291,10 @@ impl Service {
                     *lock(&svc.fence.relay_port) = Some(r.local_addr().port());
                     svc.relay = Some(Arc::new(r));
                 }
-                Err(e) => tracing::warn!("extension relay disabled: {e}"),
+                Err(e) => {
+                    tracing::warn!("extension relay disabled: {e}");
+                    svc.relay_error = Some(e.to_string());
+                }
             }
         }
         Ok(svc)
@@ -507,6 +513,7 @@ impl Service {
                     }),
                 })
             }),
+            "relay_error": self.relay_error,
             "socket": self.paths.socket(),
             "flows_db": self.paths.flows_db(),
             "idle_secs": self.idle_for().as_secs(),
@@ -554,9 +561,10 @@ impl Service {
     }
 
     fn relay(&self) -> Result<&Arc<ExtRelay>> {
-        self.relay
-            .as_ref()
-            .ok_or_else(|| anyhow!("extension relay is off (chrome.mode = \"direct\")"))
+        self.relay.as_ref().ok_or_else(|| match &self.relay_error {
+            Some(e) => anyhow!("extension relay failed to start: {e}"),
+            None => anyhow!("extension relay is off (chrome.mode = \"direct\")"),
+        })
     }
 
     async fn list_tabs(&self, source: &Source, cdp: &dyn CdpTransport) -> Result<Vec<Tab>> {
@@ -841,7 +849,7 @@ impl Service {
         Ok(json!({"url": url, "text": wrap_untrusted(&url, &text)}))
     }
 
-    async fn flow(&self, name: &str) -> Result<Flow> {
+    pub(crate) async fn flow(&self, name: &str) -> Result<Flow> {
         if let Some(f) = self.store.by_name(name).await? {
             return Ok(f);
         }
@@ -1062,6 +1070,30 @@ mod tests {
     use crate::testkit::{FakeBrowser, Fixed, audit_lines, temp_dir};
     use bagent_core::{Action, Decision, Locator, Ref, Step};
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn a_relay_that_failed_to_bind_says_why() {
+        // L16: `bagent pair` and status report the bind error, not "chrome.mode = direct".
+        let dir = temp_dir("relay-bind");
+        let paths = Paths {
+            config_dir: dir.join("c"),
+            data_dir: dir.join("d"),
+            runtime_dir: dir.join("r"),
+        };
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = Config::default();
+        config.relay.port = taken.local_addr().unwrap().port();
+        let s = Service::open(paths, config).await.unwrap();
+        let req = |cmd| Request {
+            id: String::new(),
+            cmd,
+        };
+        let r = s.handle(req(Command::Pair)).await;
+        let e = r.error.unwrap();
+        assert!(e.contains("failed to start"), "{e}");
+        let st = s.handle(req(Command::Status)).await.data.unwrap();
+        assert!(st["relay_error"].is_string(), "{st}");
+    }
 
     async fn svc(name: &str, decision: Decision) -> (Service, Arc<FakeBrowser>, Paths) {
         let dir = temp_dir(name);

@@ -468,10 +468,11 @@ impl Browser for CdpBrowser {
         let cdp = self.cdp.as_ref();
         let (frame_id, before) = act::top_frame(cdp, self.top.as_deref()).await?;
         let mut events = cdp.events();
-        let r = self.run(&mut st, &frames, action).await;
+        let mut r = self.run(&mut st, &frames, action).await;
         if r.is_ok() && !matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
-            act::settle(cdp, &mut events, self.top.as_deref(), &frame_id).await?;
+            r = act::settle(cdp, &mut events, self.top.as_deref(), &frame_id).await;
         }
+        // Released whatever failed, settle included.
         self.release(&frames).await;
         r?;
         let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
@@ -622,6 +623,35 @@ mod tests {
             }
         );
         assert_eq!(f.calls("Input.dispatchKeyEvent").len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn act_releases_objects_when_settle_times_out() {
+        // L18: a navigation that never finishes must not leak the action's object group.
+        let f = fake_page();
+        let b = Arc::new(CdpBrowser::attach(f.clone(), Some("T")).await.unwrap());
+        let act = tokio::spawn({
+            let b = b.clone();
+            async move {
+                b.act(&Action::Press {
+                    key: "Enter".into(),
+                })
+                .await
+            }
+        });
+        while f.calls("Input.dispatchKeyEvent").len() < 2 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        f.events
+            .send(Event {
+                session_id: Some("T".into()),
+                method: "Page.frameStartedLoading".into(),
+                params: json!({"frameId": "TOP"}),
+            })
+            .unwrap();
+        let e = act.await.unwrap().unwrap_err();
+        assert!(matches!(e, Error::Timeout(_)), "{e}");
+        assert!(!f.calls("Runtime.releaseObjectGroup").is_empty());
     }
 
     #[tokio::test]

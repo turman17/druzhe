@@ -64,6 +64,11 @@ impl Chrome {
         &self.ws_url
     }
 
+    /// The temp profile, whose `DevToolsActivePort` lets a daemon find this Chrome.
+    pub fn user_data_dir(&self) -> &Path {
+        &self.user_data_dir
+    }
+
     async fn wait_for_port(&mut self) -> Result<String> {
         let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
         loop {

@@ -656,6 +656,37 @@ async fn a_mode_change_says_it_needs_a_restart() {
 }
 
 #[tokio::test]
+async fn a_withdrawn_confirmation_leaves_the_list_and_cannot_be_approved() {
+    // M6 follow-up: a stopped run's question must not stay answerable.
+    let e = env("ui-withdrawn").await;
+    let confirm = e.ui.svc.confirm();
+    let ask = tokio::spawn(async move {
+        confirm
+            .confirm(&bagent_core::ConfirmRequest {
+                summary: "click \"Pay\"".into(),
+                origin: "https://shop.test".into(),
+                reason: "payment".into(),
+                action: Action::Press {
+                    key: "Enter".into(),
+                },
+                run_id: None,
+                task_id: "t".into(),
+            })
+            .await
+    });
+    let pending = wait_for(&e.app, "/api/confirmations", |v| {
+        v.as_array().is_some_and(|a| !a.is_empty())
+    })
+    .await;
+    let path = format!("/api/confirmations/{}", pending[0]["id"].as_str().unwrap());
+    ask.abort();
+    let _ = ask.await;
+    let (s, _) = call(&e.app, "POST", &path, Some(json!({"decision": "approve"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(get_ok(&e.app, "/api/confirmations").await, json!([]));
+}
+
+#[tokio::test]
 async fn connection_status_and_mode() {
     let e = env("ui-conn").await;
     let c = get_ok(&e.app, "/api/connection").await;

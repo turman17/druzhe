@@ -539,10 +539,10 @@ impl Brain {
                     Err(_) if g.user_denied() => {
                         return Ok(StepOut::Stop(RunStatus::Denied { step: i }));
                     }
-                    Err(e @ Error::Denied(_)) => return Err(e),
                     // An error after dispatch (e.g. a settle timeout) does not mean it did not
-                    // run; repeating a submit could submit or pay twice.
-                    Err(e) if named => {
+                    // run; repeating a submit could submit or pay twice. The guard says so for
+                    // actions the user approved; the snapshot names for the rest.
+                    Err(e) if e.may_have_run() || (named && !matches!(e, Error::Denied(_))) => {
                         return Ok(StepOut::Stop(RunStatus::Failed {
                             reason: format!(
                                 "step {label}: the irreversible action failed ({e}) but may have \
@@ -550,6 +550,7 @@ impl Brain {
                             ),
                         }));
                     }
+                    Err(e @ Error::Denied(_)) => return Err(e),
                     Err(e) => {
                         feedback = Some(format!("the action failed: {e}"));
                         continue;
@@ -690,9 +691,19 @@ impl HealHook for AgentHeal {
                     (Some(_), Some(_)) => with_target(&req.step.action, locators.first()),
                     _ => template(&with_target(&action, locators.first()), &self.task.params),
                 };
+                // A check on the old element (a fill's ValueEquals) follows it to the new one.
+                let postcondition = match locators.first() {
+                    Some(to) => req
+                        .step
+                        .postcondition
+                        .clone()
+                        .map(|p| retarget(p, &own_locators(&req.step), to)),
+                    None => req.step.postcondition.clone(),
+                };
                 let mut step = Step {
                     action: new_action,
                     locators,
+                    postcondition,
                     ..req.step.clone()
                 };
                 let probe = Step {
@@ -715,6 +726,38 @@ impl HealHook for AgentHeal {
             tokens: local.tokens(),
             cost_usd: local.cost_usd,
         }))
+    }
+}
+
+/// The locators a step finds its element by: its list, else the action's own locator.
+fn own_locators(step: &Step) -> Vec<Locator> {
+    match step.action.target() {
+        Some(Target::Locator(l)) if step.locators.is_empty() => vec![l.clone()],
+        _ => step.locators.clone(),
+    }
+}
+
+/// `p` with every locator in `from` replaced by `to`.
+fn retarget(p: Postcondition, from: &[Locator], to: &Locator) -> Postcondition {
+    let swap = |l: Locator| if from.contains(&l) { to.clone() } else { l };
+    match p {
+        Postcondition::ElementPresent(l) => Postcondition::ElementPresent(swap(l)),
+        Postcondition::ElementAbsent(l) => Postcondition::ElementAbsent(swap(l)),
+        Postcondition::TextContains { target, text } => Postcondition::TextContains {
+            target: target.map(swap),
+            text,
+        },
+        Postcondition::ValueEquals { target, value } => Postcondition::ValueEquals {
+            target: swap(target),
+            value,
+        },
+        Postcondition::Any(ps) => {
+            Postcondition::Any(ps.into_iter().map(|p| retarget(p, from, to)).collect())
+        }
+        Postcondition::All(ps) => {
+            Postcondition::All(ps.into_iter().map(|p| retarget(p, from, to)).collect())
+        }
+        p @ Postcondition::UrlMatches(_) => p,
     }
 }
 

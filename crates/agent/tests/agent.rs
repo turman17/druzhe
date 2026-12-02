@@ -255,7 +255,7 @@ impl Browser for FakeBrowser {
         self.acts.lock().unwrap().push(action.clone());
         let edit = self.edit.lock().unwrap().take();
         if let Some((store, id)) = edit {
-            store.patch(&id, vec![]).await.unwrap();
+            store.patch_if(&id, 1, vec![]).await.unwrap();
         }
         if let Some(t) = action.target() {
             *self.focus.lock().unwrap() = self.element(t);
@@ -1057,6 +1057,43 @@ async fn heal_hook_is_usable_on_its_own() {
     assert_eq!(
         healed.step.action.target(),
         Some(&Locator::role("button", "Submit application").into())
+    );
+}
+
+#[tokio::test]
+async fn a_healed_fill_checks_its_value_on_the_new_element() {
+    // e2e heal on ats-v2: the stored ValueEquals named the old field, so a correct heal
+    // still failed its postcondition.
+    let llm = ScriptedLlm::new(&[("fill", json!({"ref": "e1", "value": "whatever"}))]);
+    let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;
+    let heal = agent.heal_hook(&Task::new("t", "apply"));
+    let old = Locator::role("textbox", "E-mail address");
+    let req = HealRequest {
+        step_index: 0,
+        step: Step {
+            action: Action::Fill {
+                target: old.clone().into(),
+                value: "%email%".into(),
+            },
+            locators: vec![old.clone()],
+            postcondition: Some(Postcondition::ValueEquals {
+                target: old,
+                value: "%email%".into(),
+            }),
+            irreversible: false,
+            note: None,
+        },
+        snapshot: form(),
+        failed: None,
+        reason: "no locator matched".into(),
+    };
+    let healed = heal.heal(&req).await.unwrap().unwrap();
+    assert_eq!(
+        healed.step.postcondition,
+        Some(Postcondition::ValueEquals {
+            target: Locator::role("textbox", "Email"),
+            value: "%email%".into(),
+        })
     );
 }
 

@@ -356,6 +356,13 @@ impl Ui {
         let Some(p) = n.and_then(|n| lock(&self.pending).remove(&n)) else {
             return false;
         };
+        if p.reply.is_withdrawn() {
+            self.emit(
+                "confirmation_resolved",
+                json!({"id": id, "decision": "withdrawn"}),
+            );
+            return false;
+        }
         p.reply.respond(d);
         let decision = if d == Decision::Approve {
             "approve"
@@ -370,19 +377,25 @@ impl Ui {
         true
     }
 
-    /// The guard's own timeout already denied these; drop them from the list.
+    /// Drops what nobody waits for any more: the guard's own timeout already denied it, or
+    /// its run was stopped (withdrawn).
     fn expire_confirms(&self) {
         let timeout = Duration::from_secs(self.svc.config.guard.confirm_timeout_secs);
-        let expired: Vec<u64> = lock(&self.pending)
+        let gone: Vec<(u64, &str)> = lock(&self.pending)
             .iter()
-            .filter(|(_, p)| p.asked.elapsed() >= timeout)
-            .map(|(n, _)| *n)
+            .filter_map(|(n, p)| {
+                if p.reply.is_withdrawn() {
+                    Some((*n, "withdrawn"))
+                } else {
+                    (p.asked.elapsed() >= timeout).then_some((*n, "expired"))
+                }
+            })
             .collect();
-        for n in expired {
+        for (n, decision) in gone {
             if lock(&self.pending).remove(&n).is_some() {
                 self.emit(
                     "confirmation_resolved",
-                    json!({"id": format!("c-{n}"), "decision": "expired"}),
+                    json!({"id": format!("c-{n}"), "decision": decision}),
                 );
             }
         }
@@ -778,6 +791,7 @@ async fn screencast(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
 }
 
 async fn confirmations(State(ui): State<Arc<Ui>>) -> ApiResult {
+    ui.expire_confirms();
     let list: Vec<Value> = lock(&ui.pending).values().map(|p| p.view.clone()).collect();
     Ok(Json(json!(list)))
 }

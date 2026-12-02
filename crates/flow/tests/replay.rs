@@ -663,7 +663,7 @@ async fn host_heal_against_a_stale_version_is_rejected() {
     let store = stored(&f).await;
     // An edit lands while the run that produced the heal was going.
     store
-        .patch("f1", vec![click(label("Email")), click(label("Phone"))])
+        .patch_if("f1", 1, vec![click(label("Email")), click(label("Phone"))])
         .await
         .unwrap();
     let r = apply_heals(
