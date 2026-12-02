@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod bench;
+pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod confirm;
@@ -13,6 +14,7 @@ pub mod mcp;
 pub mod record;
 pub mod run;
 pub mod service;
+pub mod setup;
 pub mod ui;
 
 #[cfg(test)]

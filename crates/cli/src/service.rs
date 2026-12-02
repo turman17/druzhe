@@ -26,7 +26,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
-use crate::confirm::{ConfirmChain, PairingSlot};
+use crate::confirm::ConfirmChain;
 use crate::connect::{self, Tab};
 use crate::lock;
 use crate::record::{self, Live};
@@ -34,8 +34,6 @@ use crate::record::{self, Live};
 /// Where a command streams progress events (`bagent run` steps) to the client.
 pub type Events = mpsc::UnboundedSender<Value>;
 
-/// How long `bagent pair` waits for the extension to show a code, and the code stays valid.
-const PAIR_WAIT: Duration = Duration::from_secs(120);
 /// How long an action waits for another client's action or run on the tab to finish.
 const ACTION_WAIT: Duration = Duration::from_secs(30);
 
@@ -99,11 +97,10 @@ impl Browser for Counted {
 }
 
 /// Loopback ports of our own services, which the agent, the screencast and recordings never
-/// reach: the dashboard (this process's, or the one `bagent ui` announced) and the relay.
+/// reach: the dashboard (this process's, or the one `bagent ui` announced).
 #[derive(Default)]
 struct Fence {
     ui_port: Mutex<Option<u16>>,
-    relay_port: Mutex<Option<u16>>,
     /// Where `bagent ui` announces its port to other processes.
     announced: PathBuf,
 }
@@ -114,8 +111,7 @@ impl Fence {
             .ok()
             .and_then(|s| s.trim().parse::<u16>().ok());
         let mine = *lock(&self.ui_port);
-        let relay = *lock(&self.relay_port);
-        mine.into_iter().chain(announced).chain(relay).collect()
+        mine.into_iter().chain(announced).collect()
     }
 
     /// True when `url` is one of our own services.
@@ -125,7 +121,7 @@ impl Fence {
 }
 
 /// The screencast runs on the attached tab: its transport and flat session (`None`: the
-/// transport is rooted at the tab). Never connects. A tab showing the dashboard or relay
+/// transport is rooted at the tab). Never connects. A tab showing the dashboard
 /// (navigated there after attach) is no target, so it is never cast or recorded.
 struct ConnSource {
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
@@ -166,7 +162,7 @@ pub struct AttachArgs {
 
 pub struct Service {
     pub paths: Paths,
-    /// The config the process started with; Chrome mode, relay and timeouts need a restart.
+    /// The config the process started with; Chrome mode and timeouts need a restart.
     pub config: Config,
     /// The config as last saved from the dashboard (see `reload_config`).
     live_config: std::sync::RwLock<Config>,
@@ -174,10 +170,8 @@ pub struct Service {
     audit: Arc<AuditLog>,
     vault: Arc<Vault>,
     confirm: Arc<dyn Confirm>,
-    relay: Option<Arc<ExtRelay>>,
-    /// Why the relay did not start, when `chrome.mode` wanted it.
-    relay_error: Option<String>,
-    pairing: Arc<PairingSlot>,
+    /// The extension, once its native host links in over the socket.
+    relay: Arc<ExtRelay>,
     /// Shared with the screencast source, which reads the attached tab from it.
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
     /// Approvals of profile keys on sites they are not bound to.
@@ -197,6 +191,8 @@ pub struct Service {
     host_overlay: AtomicBool,
     /// What runs this service: "daemon", "ui" (`bagent ui`) or "mcp" (`bagent mcp`).
     mode: Mutex<&'static str>,
+    /// The dashboard URL (with its token) under `bagent ui`, for the extension's welcome.
+    dashboard_url: Mutex<Option<String>>,
     /// Ref generation of the attached tab (see `Counted`).
     generation: Arc<AtomicU64>,
     /// One action or run at a time on the tab, across MCP, CLI, dashboard and `bagent run`.
@@ -227,9 +223,7 @@ impl Service {
             audit: Arc::new(p.audit),
             vault: Arc::new(p.vault),
             confirm: p.confirm,
-            relay: None,
-            relay_error: None,
-            pairing: Arc::new(PairingSlot::new(PAIR_WAIT)),
+            relay: Arc::new(ExtRelay::new(RelayConfig::default())),
             conn: conn.clone(),
             grants: Arc::new(VaultGrants::in_memory()),
             fence,
@@ -242,14 +236,14 @@ impl Service {
             next_run: AtomicU64::new(1),
             host_overlay: AtomicBool::new(false),
             mode: Mutex::new("daemon"),
+            dashboard_url: Mutex::default(),
             generation: Arc::default(),
             action: Arc::default(),
             holder: Mutex::default(),
         }
     }
 
-    /// The real daemon state: flow DB, audit log, vault, confirmation chain and, unless
-    /// `chrome.mode = "direct"`, the extension relay.
+    /// The real daemon state: flow DB, audit log, vault and confirmation chain.
     pub async fn open(paths: Paths, config: Config) -> Result<Self> {
         std::fs::create_dir_all(&paths.data_dir)?;
         let db = format!("sqlite://{}", paths.flows_db().display());
@@ -280,21 +274,6 @@ impl Service {
         svc.listening = listening;
         svc.grants = Arc::new(VaultGrants::load(&svc.paths.vault_grants())?);
         *lock(&svc.confirm_queue) = Some(rx);
-        if svc.config.chrome.mode != ChromeMode::Direct {
-            let mut rc = RelayConfig::new(svc.paths.relay_token());
-            rc.port = svc.config.relay.port;
-            rc.extension_id = svc.config.relay.extension_id.clone();
-            match ExtRelay::bind(rc, svc.pairing.clone()).await {
-                Ok(r) => {
-                    *lock(&svc.fence.relay_port) = Some(r.local_addr().port());
-                    svc.relay = Some(Arc::new(r));
-                }
-                Err(e) => {
-                    tracing::warn!("extension relay disabled: {e}");
-                    svc.relay_error = Some(e.to_string());
-                }
-            }
-        }
         Ok(svc)
     }
 
@@ -326,9 +305,23 @@ impl Service {
         self.store.clone()
     }
 
-    /// Reported by `status`, so `bagent mcp` knows whether it may replace this process.
+    /// Reported by `status`, so `bagent mcp` knows whether it may replace this process, and
+    /// told to the extension.
     pub fn set_mode(&self, mode: &'static str) {
         *lock(&self.mode) = mode;
+        self.relay
+            .set_welcome(mode, lock(&self.dashboard_url).clone());
+    }
+
+    /// The dashboard URL the extension's popup links to.
+    pub fn set_dashboard_url(&self, url: String) {
+        *lock(&self.dashboard_url) = Some(url.clone());
+        self.relay.set_welcome(*lock(&self.mode), Some(url));
+    }
+
+    /// The extension relay, which the socket server hands `extension_link` connections.
+    pub fn relay(&self) -> Arc<ExtRelay> {
+        self.relay.clone()
     }
 
     fn counted(&self, inner: Arc<dyn Browser>) -> Arc<dyn Browser> {
@@ -407,12 +400,8 @@ impl Service {
                 .await
             }
             Command::Tabs => self.tabs().await,
-            Command::Pair => self.pair().await,
-            Command::PairConfirm { code, approve } => {
-                if !self.pairing.answer(&code, approve) {
-                    bail!("no pairing waiting for code {code}");
-                }
-                Ok(json!({"paired": approve}))
+            Command::ExtensionLink => {
+                bail!("extension_link is only served on the daemon socket, to the native host")
             }
             Command::Snapshot { opts } => self.snapshot(&opts).await,
             Command::Act {
@@ -464,10 +453,6 @@ impl Service {
                 let _busy = self.exclusive("a `bagent run` task").await?;
                 crate::run::run(self, id, args, events).await
             }
-            Command::Unpair => {
-                self.relay()?.unpair()?;
-                Ok(json!({"unpaired": true}))
-            }
         }
     }
 
@@ -491,22 +476,25 @@ impl Service {
                 })),
                 _ => None,
             }),
-            "relay": self.relay.as_ref().map(|r| {
-                let ext = r.extension_info();
-                json!({
-                    "port": r.local_addr().port(),
-                    "extension_connected": r.is_connected(),
-                    "extension_version": ext.as_ref().map(|e| e.version.clone()),
-                    "extension_last_seen": ext.and_then(|e| {
-                        e.last_seen.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
-                    }),
-                })
-            }),
-            "relay_error": self.relay_error,
+            "extension": self.extension_status(),
             "socket": self.paths.socket(),
             "flows_db": self.paths.flows_db(),
             "idle_secs": self.idle_for().as_secs(),
         }))
+    }
+
+    /// The extension as status reports it: connected only while a link is up and has said
+    /// hello; `host_installed` once `bagent setup` wrote a host manifest.
+    pub fn extension_status(&self) -> Value {
+        let ext = self.relay.extension_info();
+        json!({
+            "connected": self.relay.is_connected(),
+            "version": ext.as_ref().map(|e| e.version.clone()),
+            "last_seen": ext.and_then(|e| {
+                e.last_seen.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+            }),
+            "host_installed": crate::setup::host_installed(),
+        })
     }
 
     /// Where to connect. A direct connection goes only to a Chrome on this machine.
@@ -534,33 +522,24 @@ impl Service {
             .user_data_dir
             .as_deref()
             .or(self.config.chrome.user_data_dir.as_deref());
-        let ext_ready = self.relay.as_ref().is_some_and(|r| r.is_connected());
+        let ext_ready = self.relay.is_connected();
         match mode {
             ChromeMode::Direct => Ok(Source::Direct(bagent_cdp::discover(dir)?)),
             ChromeMode::Extension if ext_ready => Ok(Source::Extension),
-            ChromeMode::Extension => {
-                bail!("extension not connected: load extension/ in Chrome, then run `bagent pair`")
-            }
+            ChromeMode::Extension => bail!("extension not connected: {}", extension_hint()),
             ChromeMode::Auto => match bagent_cdp::discover(dir) {
                 Ok(ws) => Ok(Source::Direct(ws)),
                 Err(_) if ext_ready => Ok(Source::Extension),
-                Err(e) => Err(anyhow!("{e}; or connect the extension with `bagent pair`")),
+                Err(e) => Err(anyhow!("{e}; or use the extension: {}", extension_hint())),
             },
         }
-    }
-
-    fn relay(&self) -> Result<&Arc<ExtRelay>> {
-        self.relay.as_ref().ok_or_else(|| match &self.relay_error {
-            Some(e) => anyhow!("extension relay failed to start: {e}"),
-            None => anyhow!("extension relay is off (chrome.mode = \"direct\")"),
-        })
     }
 
     async fn list_tabs(&self, source: &Source, cdp: &dyn CdpTransport) -> Result<Vec<Tab>> {
         match source {
             Source::Direct(_) => connect::direct_tabs(cdp).await,
             Source::Extension => Ok(self
-                .relay()?
+                .relay
                 .list_tabs()
                 .await?
                 .into_iter()
@@ -595,13 +574,17 @@ impl Service {
                     .await
                     .context("connect to Chrome (did you click Allow?)")?,
             ),
-            (None, Source::Extension) => self.relay()?.clone(),
+            (None, Source::Extension) => self.relay.clone(),
         };
         let tabs = self.list_tabs(&source, cdp.as_ref()).await?;
-        // Our own dashboard and relay pages are never attached (the model could approve
-        // its own confirmations there).
+        // Our own dashboard pages are never attached (the model could approve its own
+        // confirmations there).
         let tabs = self.visible(tabs);
-        let tab = connect::pick_tab(&tabs, a.tab.as_deref())?.clone();
+        let adopted = match source {
+            Source::Extension => self.relay.adopted().map(|id| id.to_string()),
+            Source::Direct(_) => None,
+        };
+        let tab = connect::pick_tab(&tabs, a.tab.as_deref(), adopted.as_deref())?.clone();
         let (page, session) = match &source {
             Source::Direct(_) => {
                 if let Some((_, Some(old))) = &reuse {
@@ -614,7 +597,7 @@ impl Service {
             }
             Source::Extension => {
                 let id = tab.id.parse().context("extension tab id")?;
-                self.relay()?.attach(id).await?;
+                self.relay.attach(id).await?;
                 // chrome.debugger addresses the tab root without a session id.
                 (Arc::new(CdpBrowser::attach(cdp.clone(), None).await?), None)
             }
@@ -661,31 +644,33 @@ impl Service {
         Ok(json!({"tabs": tabs}))
     }
 
-    async fn pair(&self) -> Result<Value> {
-        let relay = self.relay()?;
-        if relay.is_connected() {
-            return Ok(json!({"paired": true, "connected": true}));
-        }
-        match self.pairing.wait_code(PAIR_WAIT).await {
-            Some(code) => Ok(json!({"code": code})),
-            None => bail!(
-                "no pairing request from the extension within {}s; is it loaded and pointed at port {}?",
-                PAIR_WAIT.as_secs(),
-                relay.local_addr().port()
-            ),
-        }
-    }
-
     /// The attached tab, connecting with the config defaults first if needed.
+    /// A tab the user attached from the extension's popup replaces an extension tab.
     pub async fn browser(&self) -> Result<Arc<dyn Browser>> {
+        let mut extension = false;
         if let Some(c) = self.conn.lock().await.as_ref() {
-            return Ok(c.browser.clone());
+            if !self.adopted_elsewhere(c) {
+                return Ok(c.browser.clone());
+            }
+            extension = true;
         }
-        self.connect(AttachArgs::default()).await?;
+        self.connect(AttachArgs {
+            extension,
+            ..AttachArgs::default()
+        })
+        .await?;
         let conn = self.conn.lock().await;
         conn.as_ref()
             .map(|c| c.browser.clone())
             .ok_or_else(|| anyhow!("not connected"))
+    }
+
+    /// True when `c` is an extension tab but the extension now has another tab attached.
+    fn adopted_elsewhere(&self, c: &Conn) -> bool {
+        let adopted = self.relay.adopted().map(|id| id.to_string());
+        c.source == Some(Source::Extension)
+            && adopted.is_some()
+            && c.tab.as_ref().map(|t| &t.id) != adopted.as_ref()
     }
 
     pub fn host_overlay(&self) -> bool {
@@ -722,7 +707,12 @@ impl Service {
         *lock(&self.fence.ui_port) = Some(port);
     }
 
-    /// `tabs` without our own dashboard and relay pages.
+    /// True when `url` is one of our own services, which no client may attach to.
+    pub fn fences(&self, url: &str) -> bool {
+        self.fence.blocks(url)
+    }
+
+    /// `tabs` without our own dashboard pages.
     fn visible(&self, tabs: Vec<Tab>) -> Vec<Tab> {
         tabs.into_iter()
             .filter(|t| !self.fence.blocks(&t.url))
@@ -1046,6 +1036,15 @@ async fn chrome_version(cdp: &dyn CdpTransport) -> Option<String> {
     v["product"].as_str().map(String::from)
 }
 
+/// What to do when the extension is not linked.
+fn extension_hint() -> &'static str {
+    if crate::setup::host_installed() {
+        "open Chrome with the Druzhe extension loaded (its popup shows the link state)"
+    } else {
+        "run `bagent setup`, then load the Druzhe extension in Chrome"
+    }
+}
+
 /// A dropped Chrome or extension connection; the next request reconnects.
 fn is_disconnect(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
@@ -1062,30 +1061,6 @@ mod tests {
     use crate::testkit::{FakeBrowser, Fixed, audit_lines, temp_dir};
     use bagent_core::{Action, Decision, Locator, Ref, Step};
     use std::sync::atomic::AtomicUsize;
-
-    #[tokio::test]
-    async fn a_relay_that_failed_to_bind_says_why() {
-        // L16: `bagent pair` and status report the bind error, not "chrome.mode = direct".
-        let dir = temp_dir("relay-bind");
-        let paths = Paths {
-            config_dir: dir.join("c"),
-            data_dir: dir.join("d"),
-            runtime_dir: dir.join("r"),
-        };
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut config = Config::default();
-        config.relay.port = taken.local_addr().unwrap().port();
-        let s = Service::open(paths, config).await.unwrap();
-        let req = |cmd| Request {
-            id: String::new(),
-            cmd,
-        };
-        let r = s.handle(req(Command::Pair)).await;
-        let e = r.error.unwrap();
-        assert!(e.contains("failed to start"), "{e}");
-        let st = s.handle(req(Command::Status)).await.data.unwrap();
-        assert!(st["relay_error"].is_string(), "{st}");
-    }
 
     async fn svc(name: &str, decision: Decision) -> (Service, Arc<FakeBrowser>, Paths) {
         let dir = temp_dir(name);

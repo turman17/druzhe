@@ -1,6 +1,6 @@
 [package]
 name = "bagent-relay"
-description = "Daemon side of the extension relay: local WS endpoint, pairing, and a CdpTransport over chrome.debugger."
+description = "Daemon side of the extension relay: RelayMsg over a framed stream and a CdpTransport over chrome.debugger."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,17 +8,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-axum.workspace = true
 bagent-cdp = { path = "../cdp" }
 bagent-core.workspace = true
-futures-util.workspace = true
-getrandom = "0.3"
-hmac = "0.13"
-serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11"
 tokio.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tokio-tungstenite.workspace = true

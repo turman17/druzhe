@@ -1,54 +1,18 @@
-//! Daemon <-> extension wire protocol: JSON text frames over a local WebSocket.
+//! Daemon <-> extension wire protocol: JSON lines on the daemon socket, which the native
+//! messaging host (`bagent` started by Chrome) relays to and from the extension's port.
 //!
-//! Handshake. Unpaired: `Hello` (no nonce) -> `Pair` -> user confirms -> `Paired` (the only
-//! time the token crosses the wire). Paired: each side proves it holds the token without
-//! sending it: `Hello { nonce: n_e }` -> `Challenge { nonce: n_d, proof: HMAC(token,
-//! "daemon", n_e, n_d) }` -> `Auth { proof: HMAC(token, "extension", n_d, n_e) }`. Neither side
-//! handles anything else until its peer's proof checks out.
-
-use std::fmt;
+//! No handshake secret: Chrome checks the extension id against the host manifest, and the
+//! socket is private to the user. The extension says `Hello`, the daemon answers `Welcome`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A secret string: serialized as is, but `Debug` never prints it (logs, panics).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Secret(pub String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMsg {
-    /// Extension -> daemon on connect. A paired extension sends a fresh random `nonce` and
-    /// expects a `Challenge`; an unpaired one sends none and expects `Pair`.
+    /// Extension -> daemon when its port opens, and again on every `HostStatus { daemon: true }`.
     Hello {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        nonce: Option<String>,
         ext_version: String,
-    },
-    /// Daemon -> extension: the daemon's nonce and its proof over the extension's nonce.
-    Challenge {
-        nonce: String,
-        proof: String,
-    },
-    /// Extension -> daemon: the extension's proof over the daemon's nonce.
-    Auth {
-        proof: String,
-    },
-    /// Daemon -> extension: pairing code the user confirms in the extension UI.
-    Pair {
-        code: String,
-    },
-    /// Daemon -> extension, only after `Pair` on the same socket: pairing confirmed; the
-    /// extension stores `token` and later proves it holds it (see the module docs).
-    Paired {
-        token: Secret,
     },
     /// Daemon -> extension: attach `chrome.debugger` to a tab.
     Attach {
@@ -148,46 +112,15 @@ mod tests {
     fn messages_round_trip() {
         rt(
             RelayMsg::Hello {
-                nonce: Some("n1".into()),
-                ext_version: "0.1.0".into(),
-            },
-            json!({"type": "hello", "nonce": "n1", "ext_version": "0.1.0"}),
-        );
-        rt(
-            RelayMsg::Hello {
-                nonce: None,
                 ext_version: "0.1.0".into(),
             },
             json!({"type": "hello", "ext_version": "0.1.0"}),
-        );
-        rt(
-            RelayMsg::Challenge {
-                nonce: "n2".into(),
-                proof: "p1".into(),
-            },
-            json!({"type": "challenge", "nonce": "n2", "proof": "p1"}),
-        );
-        rt(
-            RelayMsg::Auth { proof: "p2".into() },
-            json!({"type": "auth", "proof": "p2"}),
-        );
-        rt(
-            RelayMsg::Pair {
-                code: "4821".into(),
-            },
-            json!({"type": "pair", "code": "4821"}),
         );
         rt(
             RelayMsg::Attach { tab_id: 7 },
             json!({"type": "attach", "tab_id": 7}),
         );
         rt(RelayMsg::Detach, json!({"type": "detach"}));
-        rt(
-            RelayMsg::Paired {
-                token: Secret("t".into()),
-            },
-            json!({"type": "paired", "token": "t"}),
-        );
         rt(
             RelayMsg::Attached { tab_id: 7 },
             json!({"type": "attached", "tab_id": 7}),
@@ -296,11 +229,13 @@ mod tests {
     }
 
     #[test]
-    fn debug_never_prints_the_token() {
-        let m = RelayMsg::Paired {
-            token: Secret("s3cr3t".into()),
-        };
-        assert!(!format!("{m:?}").contains("s3cr3t"));
+    fn old_pairing_messages_are_gone() {
+        for t in ["challenge", "auth", "pair", "paired"] {
+            assert!(
+                serde_json::from_value::<RelayMsg>(json!({"type": t})).is_err(),
+                "{t}"
+            );
+        }
     }
 
     #[test]

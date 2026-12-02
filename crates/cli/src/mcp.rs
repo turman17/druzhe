@@ -88,7 +88,7 @@ pub struct AttachArgs {
     // hand every filled value to that server. The daemon finds the user's own Chrome.
     /// Tab id or index from `tabs`.
     pub tab: Option<String>,
-    /// Use the paired extension.
+    /// Use the extension.
     #[serde(default)]
     pub extension: bool,
     /// Show the activity overlay (cursor, highlight, caption) in the tab; default from config.
@@ -889,7 +889,7 @@ async fn decide(
 }
 
 /// Takes the daemon socket: stops a plain `bagent daemon` holding it and waits for it to
-/// exit (it holds the relay port until then). Refuses a dashboard (`bagent ui`: stopping it
+/// exit (it holds the socket until then). Refuses a dashboard (`bagent ui`: stopping it
 /// would close the user's dashboard) and another MCP session (each would hold its own
 /// Chrome connection).
 async fn claim_socket(paths: &Paths) -> Result<UnixListener> {

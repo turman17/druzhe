@@ -38,12 +38,6 @@ pub enum Command {
         tab: Option<String>,
     },
     Tabs,
-    /// Waits for the extension to show a pairing code.
-    Pair,
-    PairConfirm {
-        code: String,
-        approve: bool,
-    },
     Snapshot {
         #[serde(default)]
         opts: SnapshotOpts,
@@ -85,8 +79,9 @@ pub enum Command {
     /// Runs a task with the standalone agent. Streams `{"id", "event"}` lines before the
     /// final response.
     Run(RunArgs),
-    /// Forgets the extension pairing token.
-    Unpair,
+    /// Native messaging host only: after the ok response, the connection carries `RelayMsg`
+    /// JSON lines between the daemon and the extension until either side closes.
+    ExtensionLink,
 }
 
 /// `bagent run`: the task and its overrides.

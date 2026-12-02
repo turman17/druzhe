@@ -117,6 +117,22 @@ async fn handle_conn(
             continue;
         }
         let resp = match serde_json::from_str::<Request>(&line) {
+            Ok(Request {
+                id,
+                cmd: Command::ExtensionLink,
+            }) => {
+                // Not a request: the native host keeps this open while Chrome runs, so it
+                // neither counts as activity nor holds off the idle exit.
+                write_line(
+                    &mut w,
+                    &Response::ok(id, serde_json::json!({"linked": true})),
+                )
+                .await?;
+                tracing::info!("extension linked");
+                let res = svc.relay().serve(lines.into_inner(), w).await;
+                tracing::info!("extension unlinked");
+                return Ok(res?);
+            }
             Ok(req) => {
                 inflight.fetch_add(1, Ordering::SeqCst);
                 let resp = handle_streaming(&svc, req, &mut w).await;
@@ -372,20 +388,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unpair_over_the_socket_forgets_the_relay_token() {
-        // M8: `bagent unpair` reaches ExtRelay::unpair through the daemon.
-        let p = paths("unpair");
-        std::fs::create_dir_all(&p.data_dir).unwrap();
-        std::fs::write(p.relay_token(), r#"{"token":"t","extension_id":"x"}"#).unwrap();
-        let mut config = Config::default();
-        config.relay.port = 0;
-        let svc = Arc::new(Service::open(p.clone(), config).await.unwrap());
+    async fn an_extension_link_carries_relay_messages_and_is_not_activity() {
+        let p = paths("link");
         let listener = bind(&p.socket()).await.unwrap();
-        tokio::spawn(serve(listener, svc, Duration::from_secs(60)));
-        let mut c = Client::connect(&p.socket()).await.unwrap();
-        let r = c.call(Command::Unpair).await.unwrap();
-        assert!(r.success, "{r:?}");
-        assert!(!p.relay_token().exists());
+        let svc = service(&p).await;
+        svc.set_mode("ui");
+        svc.set_dashboard_url("http://127.0.0.1:3100/#token=t".into());
+        let idle = Duration::from_millis(300);
+        let server = tokio::spawn(serve(listener, svc.clone(), idle));
+
+        let s = UnixStream::connect(p.socket()).await.unwrap();
+        let (r, mut w) = s.into_split();
+        let mut lines = BufReader::new(r).lines();
+        w.write_all(b"{\"id\":\"b\",\"action\":\"extension_link\"}\n")
+            .await
+            .unwrap();
+        let ok: Response =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(ok.success, "{ok:?}");
+        assert!(!svc.relay().is_connected());
+        w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.2.0\"}\n")
+            .await
+            .unwrap();
+        let welcome: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            welcome,
+            serde_json::json!({"type": "welcome", "mode": "ui",
+                               "dashboard_url": "http://127.0.0.1:3100/#token=t"})
+        );
+        assert!(svc.relay().is_connected());
+        // The open link does not keep the daemon alive.
+        let done = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(done.is_ok(), "an open link held off the idle exit");
     }
 
     #[test]
