@@ -163,7 +163,10 @@ pub struct AttachArgs {
 
 pub struct Service {
     pub paths: Paths,
+    /// The config the process started with; Chrome mode, relay and timeouts need a restart.
     pub config: Config,
+    /// The config as last saved from the dashboard (see `reload_config`).
+    live_config: std::sync::RwLock<Config>,
     store: FlowStore,
     audit: Arc<AuditLog>,
     vault: Arc<Vault>,
@@ -214,6 +217,7 @@ impl Service {
         );
         Self {
             paths: p.paths,
+            live_config: std::sync::RwLock::new(p.config.clone()),
             config: p.config,
             store: p.store,
             audit: Arc::new(p.audit),
@@ -726,11 +730,29 @@ impl Service {
             .collect()
     }
 
+    /// The config as last saved: tiers, providers and the guard's allowlist apply to the
+    /// next run or action.
+    pub fn live_config(&self) -> Config {
+        self.live_config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Applies a config the dashboard saved, without a restart.
+    pub fn reload_config(&self, config: Config) {
+        *self
+            .live_config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = config;
+    }
+
     /// The guard rules every client shares. `allow` overrides the config allowlist when
     /// non-empty.
     pub fn guard(&self, allow: &[String]) -> Result<Guard> {
+        let config = self.live_config();
         let patterns = if allow.is_empty() {
-            &self.config.guard.allowlist
+            &config.guard.allowlist
         } else {
             allow
         };

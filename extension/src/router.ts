@@ -83,6 +83,8 @@ export class Router {
     await this.store.setToken(token);
     if (this.session !== s) return;
     this.update({ pairCode: undefined, authed: true });
+    // The ack: the daemon drops a token whose socket closes before it hears from us.
+    this.send({ type: "pong" });
   }
 
   /** User-initiated reset (the daemon was unpaired): the next hello asks to pair again. */

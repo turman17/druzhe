@@ -26,6 +26,8 @@ use serde_json::Value;
 pub struct FakePage {
     url: Mutex<String>,
     filled: Mutex<Vec<String>>,
+    /// Snapshots that work before the tab "crashes"; `None`: never.
+    pub snapshots_left: Mutex<Option<usize>>,
 }
 
 impl FakePage {
@@ -37,6 +39,12 @@ impl FakePage {
 #[async_trait]
 impl Browser for FakePage {
     async fn snapshot(&self, _: &SnapshotOpts) -> Result<Snapshot> {
+        if let Some(n) = self.snapshots_left.lock().unwrap().as_mut() {
+            if *n == 0 {
+                return Err(bagent_core::Error::Transport("tab crashed".into()));
+            }
+            *n -= 1;
+        }
         let info = |n, role: &str, name: &str| RefInfo {
             r#ref: Ref(n),
             role: role.into(),

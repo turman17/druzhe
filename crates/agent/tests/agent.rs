@@ -169,6 +169,8 @@ struct FakeBrowser {
     values: Mutex<HashMap<String, String>>,
     acts: Mutex<Vec<Action>>,
     focus: Mutex<Option<Element>>,
+    /// On the first action, another client saves a new version of this flow.
+    edit: Mutex<Option<(FlowStore, String)>>,
 }
 
 impl FakeBrowser {
@@ -182,6 +184,7 @@ impl FakeBrowser {
             values: Mutex::default(),
             acts: Mutex::default(),
             focus: Mutex::default(),
+            edit: Mutex::default(),
         }
     }
     /// The live element: the ref's snapshot entry, or the ref a locator matches.
@@ -247,6 +250,10 @@ impl Browser for FakeBrowser {
     }
     async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
         self.acts.lock().unwrap().push(action.clone());
+        let edit = self.edit.lock().unwrap().take();
+        if let Some((store, id)) = edit {
+            store.patch(&id, vec![]).await.unwrap();
+        }
         if let Some(t) = action.target() {
             *self.focus.lock().unwrap() = self.element(t);
         }
@@ -526,6 +533,55 @@ async fn a_saved_flow_replays_with_zero_llm_calls() {
             .iter()
             .any(|a| matches!(a, Action::Fill { value, .. } if value == "Ada Secretname"))
     );
+}
+
+fn old_flow() -> Flow {
+    Flow {
+        id: "old".into(),
+        name: "jobs apply".into(),
+        version: 1,
+        url_patterns: vec!["https://old.test/*".into()],
+        vars: vec!["zip".into()],
+        steps: vec![],
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn relearning_a_flow_replaces_its_vars_and_url_patterns() {
+    // M8: a re-learned flow must not keep the old vars, or the next run's lookup wants them.
+    let llm = ScriptedLlm::new(&apply_script());
+    let (agent, store) = agent(&llm, Answer::new(Decision::Approve)).await;
+    store.insert(&old_flow()).await.unwrap();
+
+    let r = agent
+        .run(Arc::new(apply_browser()), &apply_task())
+        .await
+        .unwrap();
+
+    assert_eq!(r.flow_id.as_deref(), Some("old"));
+    let flow = store.get("old").await.unwrap().unwrap();
+    assert_eq!(flow.version, 2);
+    assert_eq!(flow.vars, vec!["email".to_string()]);
+    assert_eq!(flow.url_patterns, vec![format!("{FORM}*")]);
+}
+
+#[tokio::test]
+async fn relearning_never_overwrites_a_flow_edited_during_the_run() {
+    // M8: the save is checked against the version read when the run started.
+    let llm = ScriptedLlm::new(&apply_script());
+    let (agent, store) = agent(&llm, Answer::new(Decision::Approve)).await;
+    store.insert(&old_flow()).await.unwrap();
+    let b = apply_browser();
+    *b.edit.lock().unwrap() = Some((store.clone(), "old".into()));
+
+    let r = agent.run(Arc::new(b), &apply_task()).await;
+
+    assert!(r.is_err(), "{r:?}");
+    let flow = store.get("old").await.unwrap().unwrap();
+    assert_eq!(flow.version, 2, "the other client's version stays");
+    assert_eq!(flow.vars, vec!["zip".to_string()]);
 }
 
 #[tokio::test]

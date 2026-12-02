@@ -139,7 +139,7 @@ fn mock(name: &str) -> Value {
 /// Same object keys as the mock, recursively (first element of arrays). Optional keys and
 /// opaque values (core `action`/`flow`, the `var_defaults` map) are skipped; nulls match anything.
 fn same_shape(actual: &Value, mock: &Value, at: &str) {
-    const OPTIONAL: [&str; 1] = ["error"];
+    const OPTIONAL: [&str; 2] = ["error", "restart_required"];
     const OPAQUE: [&str; 3] = ["action", "flow", "var_defaults"];
     match (actual, mock) {
         (Value::Object(a), Value::Object(m)) => {
@@ -610,6 +610,49 @@ async fn settings_round_trip_rejects_literal_keys() {
         Some("anthropic/claude-sonnet-5-5")
     );
     assert_eq!(get_ok(&e.app, "/api/settings").await, v);
+}
+
+fn press_tab(id: &str) -> crate::api::Request {
+    serde_json::from_value(json!({"id": id, "action": "act",
+        "step": {"action": "press", "key": "Tab"}}))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn saved_allowlist_applies_without_a_restart() {
+    // M5: the guard reads the allowlist saved from the dashboard on the next action.
+    let e = env("ui-live").await;
+    assert!(e.ui.svc.handle(press_tab("1-1")).await.success);
+    let mut body = mock("settings");
+    for p in body["providers"].as_array_mut().unwrap() {
+        p["api_key"] = Value::Null;
+    }
+    body["allowlist"]["default_origins"] = json!(["only.test"]);
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let r = e.ui.svc.handle(press_tab("1-2")).await;
+    assert!(!r.success, "shop.test is off the new allowlist: {r:?}");
+    assert_eq!(
+        e.ui.svc.live_config().tiers.top.as_deref(),
+        Some("anthropic/claude-sonnet-5-5")
+    );
+}
+
+#[tokio::test]
+async fn a_mode_change_says_it_needs_a_restart() {
+    // M5: the relay starts with the process, so a new Chrome mode applies after a restart.
+    let e = env("ui-restart").await;
+    let c = get_ok(&e.app, "/api/connection").await;
+    assert!(c.get("restart_required").is_none(), "{c}");
+    let (s, c) = call(
+        &e.app,
+        "PUT",
+        "/api/connection",
+        Some(json!({"mode": "extension"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(c["restart_required"], true, "{c}");
 }
 
 #[tokio::test]

@@ -86,11 +86,14 @@ describe("Router handshake", () => {
     expect(router.state.pairCode).toBe("4821");
     await router.handle({ type: "paired", token: "tok" });
     expect(store.token).toBeUndefined();
+    expect(sent).toEqual([]);
     await router.confirmPairCode("4821");
     expect(store.token).toBe("tok");
     expect(router.state.pairCode).toBeUndefined();
-    await router.handle({ type: "ping" });
+    // The ack: the daemon keeps the token only once it hears from us (L17).
     expect(sent).toEqual([{ type: "pong" }]);
+    await router.handle({ type: "ping" });
+    expect(sent).toEqual([{ type: "pong" }, { type: "pong" }]);
   });
 
   it("never stores a token the user did not confirm (port squatter on first run)", async () => {
@@ -118,6 +121,7 @@ describe("Router handshake", () => {
     await router.handle({ type: "paired", token: "tok" });
     expect(store.token).toBe("tok");
     expect(router.state.authed).toBe(true);
+    expect(sent).toEqual([{ type: "pong" }]);
   });
 
   it("ignores an unsolicited paired", async () => {

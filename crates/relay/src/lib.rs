@@ -95,6 +95,9 @@ struct Inner {
     pairing: Mutex<Option<Pairing>>,
     /// A pairing is waiting for the user; only one at a time.
     pairing_pending: AtomicBool,
+    /// A token issued on a socket whose extension has not confirmed the code in its popup
+    /// yet. It is dropped when that socket closes first, so pairing can start over.
+    unconfirmed: Mutex<Option<String>>,
     conn: Mutex<ConnState>,
     events: broadcast::Sender<Event>,
     notices: broadcast::Sender<Notice>,
@@ -136,6 +139,7 @@ impl ExtRelay {
             confirm,
             pairing: Mutex::new(pairing),
             pairing_pending: AtomicBool::new(false),
+            unconfirmed: Mutex::default(),
             conn: Mutex::default(),
             events: broadcast::channel(EVENT_CAPACITY).0,
             notices: broadcast::channel(EVENT_CAPACITY).0,
@@ -173,12 +177,7 @@ impl ExtRelay {
     /// User-initiated reset: forgets the token (file and memory) and drops the connection,
     /// so the next unpaired extension can pair.
     pub fn unpair(&self) -> Result<()> {
-        match std::fs::remove_file(&self.inner.config.token_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        *lock(&self.inner.pairing) = None;
+        self.inner.forget(&mut lock(&self.inner.pairing))?;
         self.inner.deactivate(None);
         Ok(())
     }
@@ -280,6 +279,29 @@ impl CdpTransport for ExtRelay {
 }
 
 impl Inner {
+    /// Forgets the token, file and memory.
+    fn forget(&self, current: &mut Option<Pairing>) -> Result<()> {
+        match std::fs::remove_file(&self.config.token_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        *current = None;
+        *lock(&self.unconfirmed) = None;
+        Ok(())
+    }
+
+    /// Forgets `token` if it is still the paired one and no extension confirmed it.
+    fn drop_unconfirmed(&self, token: &str) -> Result<()> {
+        let mut current = lock(&self.pairing);
+        let unconfirmed = lock(&self.unconfirmed).as_deref() == Some(token);
+        if unconfirmed && current.as_ref().is_some_and(|p| p.token == token) {
+            tracing::info!("relay: pairing not confirmed in the extension; token dropped");
+            self.forget(&mut current)?;
+        }
+        Ok(())
+    }
+
     fn post(&self, msg: RelayMsg) -> Result<()> {
         let c = lock(&self.conn);
         match &c.active {
@@ -453,22 +475,36 @@ async fn handle(mut socket: WebSocket, inner: Arc<Inner>, ext_id: String) -> Res
         Some(RelayMsg::Hello {
             nonce: Some(n),
             ext_version,
-        }) => (authenticate(&mut socket, &inner, &n).await, ext_version),
+        }) => (
+            authenticate(&mut socket, &inner, &n).await.map(|()| None),
+            ext_version,
+        ),
         Some(RelayMsg::Hello {
             nonce: None,
             ext_version,
-        }) => (pair(&mut socket, &inner, ext_id).await, ext_version),
+        }) => (
+            pair(&mut socket, &inner, ext_id).await.map(Some),
+            ext_version,
+        ),
         _ => (Err(Error::Denied("expected hello".into())), String::new()),
     };
-    if let Err(e) = res {
-        let _ = socket.close().await;
-        return Err(e);
-    }
+    let issued = match res {
+        Ok(issued) => issued,
+        Err(e) => {
+            let _ = socket.close().await;
+            return Err(e);
+        }
+    };
     *lock(&inner.ext) = Some(ExtensionInfo {
         version,
         last_seen: SystemTime::now(),
     });
-    run(socket, inner).await;
+    let acked = run(socket, inner.clone()).await;
+    if let Some(token) = issued
+        && !acked
+    {
+        inner.drop_unconfirmed(&token)?;
+    }
     Ok(())
 }
 
@@ -496,7 +532,11 @@ async fn authenticate(socket: &mut WebSocket, inner: &Inner, theirs: &str) -> Re
         .map_err(|_| Error::Timeout("auth".into()))?;
     let want = auth::proof(&token, auth::EXTENSION, &mine, theirs)?;
     match reply {
-        Some(RelayMsg::Auth { proof }) if auth::ct_eq(want.as_bytes(), proof.as_bytes()) => Ok(()),
+        Some(RelayMsg::Auth { proof }) if auth::ct_eq(want.as_bytes(), proof.as_bytes()) => {
+            // Only an extension that stored the token (the user confirmed) can prove it.
+            *lock(&inner.unconfirmed) = None;
+            Ok(())
+        }
         _ => Err(Error::Denied("bad proof".into())),
     }
 }
@@ -510,7 +550,9 @@ impl Drop for PendingSlot<'_> {
     }
 }
 
-async fn pair(socket: &mut WebSocket, inner: &Inner, ext_id: String) -> Result<()> {
+/// Issues a token once the user confirmed the code here; returns it, still unconfirmed by
+/// the extension.
+async fn pair(socket: &mut WebSocket, inner: &Inner, ext_id: String) -> Result<String> {
     if lock(&inner.pairing).is_some() {
         return Err(Error::Denied("already paired; unpair first".into()));
     }
@@ -542,18 +584,27 @@ async fn pair(socket: &mut WebSocket, inner: &Inner, ext_id: String) -> Result<(
         }
         auth::save(&inner.config.token_path, &pairing)?;
         *current = Some(pairing.clone());
+        *lock(&inner.unconfirmed) = Some(pairing.token.clone());
     }
-    send_msg(
+    let sent = send_msg(
         socket,
         &RelayMsg::Paired {
-            token: Secret(pairing.token),
+            token: Secret(pairing.token.clone()),
         },
     )
-    .await
+    .await;
+    if let Err(e) = sent {
+        inner.drop_unconfirmed(&pairing.token)?;
+        return Err(e);
+    }
+    Ok(pairing.token)
 }
 
 /// Pumps the active connection until either side closes or a newer connection replaces it.
-async fn run(mut socket: WebSocket, inner: Arc<Inner>) {
+/// Returns whether the extension sent anything: after a pairing, its ack that the user
+/// confirmed the code (an unconfirmed extension stays silent).
+async fn run(mut socket: WebSocket, inner: Arc<Inner>) -> bool {
+    let mut heard = false;
     let (out, mut out_rx) = mpsc::unbounded_channel();
     let generation = inner.activate(out);
     // The first tick fires at once, which doubles as the "you are live" signal to the extension.
@@ -566,11 +617,15 @@ async fn run(mut socket: WebSocket, inner: Arc<Inner>) {
             },
             _ = ping.tick() => if send_msg(&mut socket, &RelayMsg::Ping).await.is_err() { break },
             msg = recv(&mut socket) => match msg {
-                Some(m) => inner.dispatch(generation, m),
+                Some(m) => {
+                    heard = true;
+                    inner.dispatch(generation, m);
+                }
                 None => break,
             },
         }
     }
     inner.deactivate(Some(generation));
     let _ = socket.close().await;
+    heard
 }

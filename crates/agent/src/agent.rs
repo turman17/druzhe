@@ -202,6 +202,13 @@ impl Agent {
         task: &Task,
     ) -> Result<RunReport, AgentError> {
         let task_id = new_id(&task.name);
+        // Read before acting: a version saved meanwhile (dashboard edit, another run) is
+        // never overwritten by this run's recording.
+        let existing = self
+            .store
+            .by_name(&task.name)
+            .await?
+            .map(|f| (f.id, f.version));
         let g = self
             .guard
             .clone()
@@ -265,7 +272,7 @@ impl Agent {
         }
 
         let flow_id = if self.brain.opts.save_flows {
-            Some(self.save(task, &start_url, &steps).await?)
+            Some(self.save(task, &start_url, &steps, existing).await?)
         } else {
             None
         };
@@ -331,24 +338,31 @@ impl Agent {
         })
     }
 
-    /// Saves a new flow, or a new version of the flow already stored under the task's name.
+    /// Saves a new flow, or a new version of `existing` (the `(id, version)` stored under the
+    /// task's name when the run started) with this run's vars and URL pattern. A version saved
+    /// since then is a `VersionConflict`, and nothing is written.
     async fn save(
         &self,
         task: &Task,
         start_url: &str,
         steps: &[Step],
+        existing: Option<(String, u32)>,
     ) -> Result<String, AgentError> {
-        if let Some(existing) = self.store.by_name(&task.name).await? {
-            self.store.patch(&existing.id, steps.to_vec()).await?;
-            return Ok(existing.id);
+        let patterns = vec![template(&url_pattern(start_url), &task.params)];
+        let vars = vars_used(&steps, &task.params);
+        if let Some((id, version)) = existing {
+            self.store
+                .replace_if(&id, version, steps.to_vec(), &patterns, &vars)
+                .await?;
+            return Ok(id);
         }
         let now = unix_now();
         let flow = Flow {
             id: new_id(&task.name),
             name: task.name.clone(),
             version: 1,
-            url_patterns: vec![template(&url_pattern(start_url), &task.params)],
-            vars: vars_used(&steps, &task.params),
+            url_patterns: patterns,
+            vars,
             steps: steps.to_vec(),
             created_at: now,
             updated_at: now,
@@ -714,7 +728,8 @@ fn interactive() -> SnapshotOpts {
     }
 }
 
-fn unix_now() -> i64 {
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
@@ -722,7 +737,7 @@ fn unix_now() -> i64 {
 }
 
 /// `slug-<hex nanos>`: unique enough for one user's flows and task ids.
-fn new_id(name: &str) -> String {
+pub fn new_id(name: &str) -> String {
     let slug: String = name
         .chars()
         .map(|c| {
