@@ -900,10 +900,12 @@ impl Service {
     }
 
     async fn tabs(&self) -> Result<Value> {
-        if self.conn.lock().await.is_none() {
-            self.browser().await?;
-        }
         let mut conn = self.conn.lock().await;
+        if conn.is_none() {
+            // Only the link: listing must not need a tab the extension lets us use.
+            let source = self.source(&AttachArgs::default()).await?;
+            self.link(&mut conn, &source).await?;
+        }
         let c = conn.as_mut().ok_or_else(|| anyhow!("not connected"))?;
         self.prune(c);
         let (Some(source), Some(cdp)) = (&c.source, &c.cdp) else {
@@ -1913,6 +1915,61 @@ mod tests {
         let r = call(s, cmd).await;
         assert!(r.success, "{r:?}");
         r.data.unwrap()
+    }
+
+    #[tokio::test]
+    async fn tabs_are_listed_without_attaching_one() {
+        // Listing must not need a tab the extension lets us use: with none allowed it used
+        // to fail with the attach error.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = temp_dir("ext-tabs");
+        let paths = Paths {
+            config_dir: dir.join("c"),
+            data_dir: dir.join("d"),
+            runtime_dir: dir.join("r"),
+        };
+        let mut config = Config::default();
+        config.chrome.mode = ChromeMode::Extension;
+        let s = Service::from_parts(Parts {
+            paths: paths.clone(),
+            config,
+            store: FlowStore::in_memory().await.unwrap(),
+            audit: AuditLog::open(&paths.audit_log()).unwrap(),
+            vault: Vault::from_toml("").unwrap(),
+            confirm: Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0))),
+        });
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(theirs);
+        let relay = s.relay.clone();
+        tokio::spawn(async move { relay.serve(r, w).await });
+        let (r, mut w) = tokio::io::split(ours);
+        let mut lines = BufReader::new(r).lines();
+        w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.3.0\"}\n")
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Ok(Some(l)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&l).unwrap();
+                let reply = match m["type"].as_str() {
+                    Some("list_tabs") => json!({"type": "tabs", "tabs": [
+                        {"id": 5, "url": "https://x.test/", "title": "X", "active": true}
+                    ]}),
+                    Some("attach") => json!({"type": "error", "message": "tab not allowed"}),
+                    _ => continue,
+                };
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        for _ in 0..100 {
+            if s.relay.is_connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let list = ok(&s, json!({"action": "tabs"})).await;
+        assert_eq!(list["tabs"][0]["id"], "5", "{list}");
+        assert_eq!(list["tabs"][0]["allowed"], false);
+        assert!(list["current"].is_null());
     }
 
     #[tokio::test]

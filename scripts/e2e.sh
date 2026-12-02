@@ -102,7 +102,8 @@ unset BAGENT_CONFIG_DIR BAGENT_DATA_DIR BAGENT_RUNTIME_DIR
 
 # ---- extension over native messaging (ADR 0010) ----------------------------------------
 # The real Druzhe extension in Chrome: `bagent setup` registers the host in the profile, the
-# extension links with no pairing, attach picks the fixture tab, an action lands in the page,
+# extension links with no pairing, actions land in the page,
+# the agent works only in its own tabs (two, switching between them), a user tab is refused,
 # and a restarted daemon is relinked with no clicks. Branded Chrome ignores --load-extension,
 # so this needs Chrome for Testing or Chromium.
 if "$CHROME_PATH" --version | grep -q "^Google Chrome [0-9]"; then
@@ -134,10 +135,21 @@ else
   }
   "$bagent" daemon >/dev/null 2>&1 &
   linked
-  "$bagent" attach --extension | grep -q "/ats/" || { echo "e2e.sh: attach did not pick the fixture tab" >&2; exit 1; }
-  "$bagent" attach --extension >/dev/null # the tab it already holds answers too
+  # The fixture tab Chrome opened is the user's: refused until attached or Any tab is on.
+  user_tab=$("$bagent" --json tabs | python3 -c 'import json,sys; print(next(t["id"] for t in json.load(sys.stdin)["data"]["tabs"] if "/ats/" in t["url"]))')
+  ! "$bagent" tab switch "$user_tab" 2>/dev/null || { echo "e2e.sh: a user tab was used without permission" >&2; exit 1; }
+  # Own tabs: open two in the Druzhe group, act in each, switch back, close one.
+  "$bagent" tab open "$FIXTURE_BASE_URL/ats/" >/dev/null
   "$bagent" act fill '#first_name' Ada >/dev/null
-  "$bagent" snapshot | grep -q 'textbox "First Name \*".*: Ada' || { echo "e2e.sh: fill did not land" >&2; exit 1; }
+  "$bagent" tab open "$FIXTURE_BASE_URL/editor/" >/dev/null
+  "$bagent" snapshot | grep -q 'textbox' || { echo "e2e.sh: editor tab has no snapshot" >&2; exit 1; }
+  agent_tabs=$("$bagent" --json tabs | python3 -c 'import json,sys; print(" ".join(str(t["id"]) for t in json.load(sys.stdin)["data"]["tabs"] if t.get("owner") == "agent"))')
+  set -- $agent_tabs
+  [ $# -eq 2 ] || { echo "e2e.sh: expected 2 agent tabs, got '$agent_tabs'" >&2; exit 1; }
+  "$bagent" tab switch "$1" >/dev/null
+  "$bagent" snapshot | grep -q 'textbox "First Name \*".*: Ada' || { echo "e2e.sh: switching back lost the tab state" >&2; exit 1; }
+  "$bagent" tab close "$2" >/dev/null
+  ! "$bagent" tab close "$user_tab" 2>/dev/null || { echo "e2e.sh: closed a user tab" >&2; exit 1; }
   "$bagent" stop >/dev/null
   "$bagent" daemon >/dev/null 2>&1 &
   linked
