@@ -65,6 +65,8 @@ struct FakeBrowser {
     selectors: Vec<String>,
     failing: Vec<Postcondition>,
     broken: Vec<Action>,
+    /// Actions the live guard confirms before running (`act_confirmed` says so).
+    confirmed: Vec<Action>,
     acts: Mutex<Vec<Action>>,
     /// Postcondition checks that return false before the page "catches up".
     late_checks: AtomicU32,
@@ -107,6 +109,10 @@ impl Browser for FakeBrowser {
             url: self.snap.url.clone(),
             navigated: false,
         })
+    }
+    async fn act_confirmed(&self, action: &Action) -> bagent_core::Result<(ActOutcome, bool)> {
+        let out = self.act(action).await?;
+        Ok((out, self.confirmed.contains(action)))
     }
     async fn read_text(&self, _: Option<&Target>) -> bagent_core::Result<String> {
         Ok(self.snap.text.clone())
@@ -1025,4 +1031,116 @@ async fn locate_that_never_finds_times_out_into_heal() {
     // Several locate attempts plus the snapshot for the heal request.
     assert!(b.snaps.load(Ordering::SeqCst) > 2);
     assert!(b.acts().is_empty());
+}
+
+#[tokio::test]
+async fn an_approved_step_whose_action_errors_is_never_healed_and_rerun() {
+    // M4: the click went out, then settling timed out; heal re-ran the submit.
+    let live = Action::Click {
+        target: Ref(6).into(),
+    };
+    let b = FakeBrowser {
+        broken: vec![live],
+        ..FakeBrowser::new()
+    };
+    let f = flow(vec![submit()]);
+    let store = stored(&f).await;
+    let heal = FakeHeal::new(Some(submit()));
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
+    let Outcome::NeedsHeal(req) = &report.outcome else {
+        panic!("{:?}", report.outcome);
+    };
+    assert!(req.reason.contains("may have run"), "{}", req.reason);
+    assert_eq!(heal.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(b.acts().len(), 1, "the submit ran once");
+}
+
+#[tokio::test]
+async fn a_step_only_the_live_guard_confirmed_is_never_healed_and_rerun() {
+    // M4: the replayer's classifier passed "Continue"; the guard asked (submit button in a
+    // checkout form); the postcondition then failed and heal re-ran it.
+    let done = Postcondition::UrlMatches("*/thanks".into());
+    let b = FakeBrowser {
+        failing: vec![done.clone()],
+        confirmed: vec![Action::Click {
+            target: Ref(5).into(),
+        }],
+        ..FakeBrowser::new()
+    };
+    let mut s = click(Locator::role("button", "Submit"));
+    s.postcondition = Some(done);
+    let f = flow(vec![s.clone()]);
+    let store = stored(&f).await;
+    let heal = FakeHeal::new(Some(s));
+    let report = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &heal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[]))
+    .await
+    .unwrap();
+    assert!(matches!(report.outcome, Outcome::NeedsHeal(_)));
+    assert_eq!(heal.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(b.acts().len(), 1);
+}
+
+#[tokio::test]
+async fn concatenated_vars_cannot_form_a_vault_placeholder() {
+    // L10: each value passed the `{{` check, but "%a%%b%" became {{profile.password}}.
+    let b = FakeBrowser::new();
+    let f = flow(vec![fill(label("Email"), "%a%%b%")]);
+    let store = stored(&f).await;
+    let run = |v| {
+        let (b, store) = (&b, &store);
+        let f = f.clone();
+        async move {
+            Replayer::new(
+                b,
+                &FakeConfirm::new(Decision::Approve),
+                &NoHeal,
+                store,
+                &never,
+            )
+            .timing(TIMEOUT, TICK)
+            .run(&f, &v)
+            .await
+        }
+    };
+    let r = run(vars(&[("a", "{"), ("b", "{profile.password}}")])).await;
+    assert!(
+        matches!(&r, Err(ReplayError::UnsafeVars(v)) if v == &["a", "b"]),
+        "{r:?}"
+    );
+    let r = run(vars(&[("a", "{{profile."), ("b", "password}}")])).await;
+    assert!(matches!(r, Err(ReplayError::UnsafeVars(_))), "{r:?}");
+    assert!(b.acts().is_empty());
+    // A stored placeholder next to a var is fine.
+    let f = flow(vec![fill(label("Email"), "{{profile.email}} %a%")]);
+    let store = stored(&f).await;
+    let r = Replayer::new(
+        &b,
+        &FakeConfirm::new(Decision::Approve),
+        &NoHeal,
+        &store,
+        &never,
+    )
+    .timing(TIMEOUT, TICK)
+    .run(&f, &vars(&[("a", "x")]))
+    .await
+    .unwrap();
+    assert_eq!(r.outcome, Outcome::Done);
 }

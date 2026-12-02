@@ -14,8 +14,10 @@
 //! Confirmation: a step is confirmed before it acts when its stored flag OR the injected
 //! `Classify` (`bagent_guard::irreversible_reason` in production) says it is irreversible,
 //! so an imported or host-saved step with a dropped flag still asks. Heals keep the old flag
-//! and are re-classified. An irreversible step that acted but failed its postcondition is
-//! never healed and re-run (that could submit or pay twice); it returns `NeedsHeal`.
+//! and are re-classified. A step confirmed before it acted (by the replayer, or by the live
+//! guard through `Browser::act_confirmed`) that then errors or fails its postcondition is
+//! never healed and re-run (that could submit or pay twice); it returns `NeedsHeal` saying
+//! the action may have run.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,6 +28,7 @@ use bagent_core::{
     SnapshotOpts, Step, Target,
 };
 
+use crate::vars::injected_vars;
 use crate::{FlowStore, Located, RunRecord, StoreError, resolve, substitute};
 
 /// How long a step waits for its element to appear and for its postcondition to hold.
@@ -119,6 +122,7 @@ enum StepResult {
     Failed {
         /// True when the action ran but the step postcondition did not hold.
         postcondition: bool,
+        /// The action was confirmed and sent: it may have run, so it is never retried.
         gated: bool,
         reason: String,
     },
@@ -169,12 +173,19 @@ impl<'a> Replayer<'a> {
     ) -> Result<ReplayReport, ReplayError> {
         let mut steps = Vec::with_capacity(flow.steps.len());
         let mut missing = BTreeSet::new();
+        let mut injected = BTreeSet::new();
         for s in &flow.steps {
             match substitute(s, vars) {
-                Ok(s) => steps.push(s),
+                Ok(live) => {
+                    injected.extend(injected_vars(s, &live));
+                    steps.push(live);
+                }
                 Err(ReplayError::MissingVars(v)) => missing.extend(v),
                 Err(e) => return Err(e),
             }
+        }
+        if !injected.is_empty() {
+            return Err(ReplayError::UnsafeVars(injected.into_iter().collect()));
         }
         // Checked on every value, used or not: a later edit could start using it.
         let mut unsafe_vars: Vec<String> = vars
@@ -244,9 +255,12 @@ impl<'a> Replayer<'a> {
                     reason,
                 } => {
                     let failed = step.postcondition.clone().filter(|_| postcondition);
-                    if postcondition && gated {
-                        // The irreversible action already ran; acting again could repeat it.
-                        let reason = format!("{reason} after an irreversible action; not retried");
+                    if gated {
+                        // The confirmed action was sent; acting again could repeat it.
+                        let reason = format!(
+                            "{reason}: the confirmed action may have run; not retried, check the \
+                             page"
+                        );
                         let req = self.request(i, stored.clone(), failed, reason).await?;
                         return Ok(Outcome::NeedsHeal(Box::new(req)));
                     }
@@ -264,6 +278,10 @@ impl<'a> Replayer<'a> {
             let mut fixed = healed.step;
             fixed.irreversible |= stored.irreversible;
             let live = substitute(&fixed, vars)?;
+            let unsafe_vars = injected_vars(&fixed, &live);
+            if !unsafe_vars.is_empty() {
+                return Err(ReplayError::UnsafeVars(unsafe_vars));
+            }
             match self.step(&live, prev).await? {
                 StepResult::Passed { gated } => {
                     fixed.irreversible |= gated;
@@ -333,13 +351,18 @@ impl<'a> Replayer<'a> {
                 return Ok(StepResult::Denied);
             }
         }
-        if let Err(e) = self.browser.act(&action).await {
-            return Ok(StepResult::Failed {
-                postcondition: false,
-                gated,
-                reason: format!("action failed: {}", error_kind(&e)),
-            });
-        }
+        let gated = match self.browser.act_confirmed(&action).await {
+            Ok((_, live_gated)) => gated || live_gated,
+            Err(e) => {
+                return Ok(StepResult::Failed {
+                    postcondition: false,
+                    // A refusal (`Denied`) stopped it before it was sent.
+                    gated: e.may_have_run()
+                        || (gated && !matches!(e, bagent_core::Error::Denied(_))),
+                    reason: format!("action failed: {}", error_kind(&e)),
+                });
+            }
+        };
         if let Some(cond) = &step.postcondition
             && !self.holds(cond).await?
         {
@@ -447,6 +470,7 @@ fn error_kind(e: &bagent_core::Error) -> String {
         E::Transport(_) => "transport error".into(),
         E::Timeout(_) => "timed out".into(),
         E::NotFound(_) => "element not found".into(),
+        e if e.may_have_run() => "sent, then errored".into(),
         E::Denied(_) => "denied".into(),
         E::Io(_) => "io error".into(),
         E::Json(_) => "json error".into(),

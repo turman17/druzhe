@@ -57,6 +57,11 @@ pub struct Element {
 pub trait Browser: Send + Sync {
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot>;
     async fn act(&self, action: &Action) -> Result<ActOutcome>;
+    /// `act`, and whether the user confirmed the action before it ran (the guard asked).
+    /// An unguarded browser never asks.
+    async fn act_confirmed(&self, action: &Action) -> Result<(ActOutcome, bool)> {
+        Ok((self.act(action).await?, false))
+    }
     /// The element `target` resolves to right now, or the focused element when `None`.
     /// `Ok(None)` means it cannot be told (callers fail closed); an error means the target
     /// does not resolve, so acting on it would fail too.
