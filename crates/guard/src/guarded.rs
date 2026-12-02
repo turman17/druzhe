@@ -480,6 +480,7 @@ impl Guarded {
         action: &Action,
     ) -> ConfirmRequest {
         ConfirmRequest {
+            learned: None,
             summary,
             origin: origin.into(),
             reason: reason.into(),
@@ -737,6 +738,7 @@ mod tests {
                 *lock(&self.url) = url.clone();
             }
             Ok(ActOutcome {
+                effects: Default::default(),
                 url: lock(&self.url).clone(),
                 navigated: false,
             })
@@ -1250,6 +1252,7 @@ mod tests {
     async fn replay_approval_covers_the_next_action_and_names_the_live_element() {
         let e = env("replay", Decision::Approve);
         let req = ConfirmRequest {
+            learned: None,
             summary: "click \"Order\"".into(),
             origin: "https://shop.test".into(),
             reason: "submit".into(),
@@ -1281,6 +1284,7 @@ mod tests {
     async fn replay_deny_is_audited_and_marks_the_task() {
         let e = env("replay-deny", Decision::Deny);
         let req = ConfirmRequest {
+            learned: None,
             summary: "x".into(),
             origin: String::new(),
             reason: "submit".into(),

@@ -338,6 +338,7 @@ impl<'a> Replayer<'a> {
         let gated = step.irreversible || classified.is_some();
         if gated {
             let req = ConfirmRequest {
+                learned: None,
                 summary: summary(&step.action, matched.as_ref()),
                 origin: origin(&self.browser.url().await?),
                 reason: step

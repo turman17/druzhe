@@ -37,7 +37,7 @@ export type RelayMsg =
       expires_at: number;
     }
   | { type: "confirm_cancel"; id: number }
-  | { type: "confirm_answer"; id: number; approve: boolean }
+  | { type: "confirm_answer"; id: number; approve: boolean; remember?: "allow" | "ask" }
   | { type: "ping" }
   | { type: "pong" }
   | { type: "detach"; tab_id?: number }
@@ -148,7 +148,15 @@ export function parseObj(value: unknown): RelayMsg {
     case "confirm_cancel":
       return { type: "confirm_cancel", id: int(o, "id") };
     case "confirm_answer":
-      return { type: "confirm_answer", id: int(o, "id"), approve: typeof o.approve === "boolean" ? o.approve : fail("approve must be a boolean") };
+    {
+      const remember = o.remember == null ? undefined : o.remember === "allow" || o.remember === "ask" ? o.remember : fail("remember must be allow or ask");
+      return {
+        type: "confirm_answer",
+        id: int(o, "id"),
+        approve: typeof o.approve === "boolean" ? o.approve : fail("approve must be a boolean"),
+        ...(remember !== undefined && { remember }),
+      };
+    }
     case "ping":
       return { type: "ping" };
     case "pong":

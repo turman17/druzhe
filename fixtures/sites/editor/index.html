@@ -75,8 +75,13 @@
     const slug = title.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
     const id = Math.random().toString(16).slice(2, 14);
     const url = location.origin + '/editor/p/' + slug + '-' + id;
-    sessionStorage.setItem('published', JSON.stringify({ url, title: title.value, body: body.innerText, tags }));
-    location.href = 'published.html';
+    const story = { url, title: title.value, body: body.innerText, tags };
+    sessionStorage.setItem('published', JSON.stringify(story));
+    // Like a real editor, publishing sends the story to the server (the static fixture server
+    // answers 501, which is fine: the request is what an observer sees).
+    fetch('publish', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(story) })
+      .catch(() => {})
+      .finally(() => { location.href = 'published.html'; });
   };
 </script>
 </body></html>

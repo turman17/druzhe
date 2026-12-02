@@ -11,6 +11,7 @@
   {"type": "confirm_ask", "id": 3, "summary": "click \"Publish now\"", "origin": "https://x.test", "reason": "publishes", "keys": ["{{profile.email}}"], "expires_at": 1796000000000},
   {"type": "confirm_cancel", "id": 3},
   {"type": "confirm_answer", "id": 3, "approve": true},
+  {"type": "confirm_answer", "id": 4, "approve": true, "remember": "allow"},
   {"type": "ping"},
   {"type": "pong"},
   {"type": "detach"},

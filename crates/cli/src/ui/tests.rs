@@ -663,6 +663,7 @@ async fn a_withdrawn_confirmation_leaves_the_list_and_cannot_be_approved() {
     let ask = tokio::spawn(async move {
         confirm
             .confirm(&bagent_core::ConfirmRequest {
+                learned: None,
                 summary: "click \"Pay\"".into(),
                 origin: "https://shop.test".into(),
                 reason: "payment".into(),

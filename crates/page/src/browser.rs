@@ -481,6 +481,7 @@ impl Browser for CdpBrowser {
         r?;
         let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
         Ok(ActOutcome {
+            effects: Default::default(),
             url: self.url_now().await?,
             navigated: after != before,
         })
@@ -622,6 +623,7 @@ mod tests {
         assert_eq!(
             out,
             ActOutcome {
+                effects: Default::default(),
                 url: "https://a.test/x".into(),
                 navigated: false
             }

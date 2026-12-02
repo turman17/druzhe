@@ -57,6 +57,7 @@ impl Browser for FakeBrowser {
             *lock(&self.url) = url.clone();
         }
         Ok(ActOutcome {
+            effects: Default::default(),
             url: lock(&self.url).clone(),
             navigated: matches!(a, Action::Navigate { .. }),
         })

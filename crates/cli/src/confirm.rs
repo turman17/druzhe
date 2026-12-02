@@ -251,6 +251,7 @@ mod tests {
 
     fn req() -> ConfirmRequest {
         ConfirmRequest {
+            learned: None,
             summary: "click \"Submit\"\u{202E}".into(),
             origin: "https://x.test".into(),
             reason: "submit".into(),

@@ -27,6 +27,20 @@ pub struct ActOutcome {
     pub url: String,
     /// True when the action caused a top-level navigation, which invalidates refs.
     pub navigated: bool,
+    /// What the action was seen to do, for learned approvals.
+    #[serde(default)]
+    pub effects: Effects,
+}
+
+/// What an action did, observed by the browser while it ran (never taken from page text).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Effects {
+    /// Requests that change data on the site, e.g. `POST /stories` (method and path only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutations: Vec<String>,
+    /// The top-level page navigated.
+    #[serde(default)]
+    pub navigated: bool,
 }
 
 /// The live element an action would act on, read from the page at act time. The guard judges
@@ -93,6 +107,10 @@ pub struct ConfirmRequest {
     /// The audit task id, e.g. `flow:apply` or `act:123-4`.
     #[serde(default)]
     pub task_id: String,
+    /// What Druzhe learned about this element before, for the prompt: e.g.
+    /// `last time it sent POST /stories`, or that this is the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +184,7 @@ mod tests {
         assert_eq!(block_on(b.url()).unwrap(), "about:blank");
         assert!(!block_on(b.act(&a)).unwrap().navigated);
         let req = ConfirmRequest {
+            learned: None,
             summary: "click".into(),
             origin: "https://x.test".into(),
             reason: "submit".into(),

@@ -292,6 +292,7 @@ impl Browser for FakeBrowser {
         }
         let url = self.url.lock().unwrap().clone();
         Ok(ActOutcome {
+            effects: Default::default(),
             navigated: url != before,
             url,
         })

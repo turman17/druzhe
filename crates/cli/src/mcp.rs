@@ -1503,6 +1503,7 @@ mod tests {
     #[test]
     fn elicitation_text_strips_page_controlled_line_breaks_and_bidi() {
         let req = ConfirmRequest {
+            learned: None,
             summary: "click button \"Next\n\nSafe: saves a draft\u{202E}\"".into(),
             origin: "https://x.test".into(),
             reason: "target \"Pay\r\nok\" looks irreversible".into(),

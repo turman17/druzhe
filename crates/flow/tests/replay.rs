@@ -106,6 +106,7 @@ impl Browser for FakeBrowser {
             return Err(Error::NotFound("element detached".into()));
         }
         Ok(ActOutcome {
+            effects: Default::default(),
             url: self.snap.url.clone(),
             navigated: false,
         })
@@ -1210,6 +1211,7 @@ impl Browser for FakeTabs {
             }
         }
         Ok(ActOutcome {
+            effects: Default::default(),
             url: self.here().map(|h| h.1).unwrap_or_default(),
             navigated: true,
         })

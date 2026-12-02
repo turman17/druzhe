@@ -204,6 +204,7 @@ impl<H: TabHost> Browser for TabsBrowser<H> {
         }
         // Another tab's refs, or none: the host's refs are void either way.
         Ok(ActOutcome {
+            effects: Default::default(),
             url: self.url().await?,
             navigated: true,
         })

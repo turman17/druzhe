@@ -97,6 +97,9 @@ pub enum RelayMsg {
     ConfirmAnswer {
         id: u64,
         approve: bool,
+        /// The user also chose to remember this for the element on this site.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remember: Option<Remember>,
     },
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
@@ -137,6 +140,14 @@ pub enum RelayMsg {
         #[serde(default)]
         params: Value,
     },
+}
+
+/// A user's standing choice for one element on one site: skip the question, or always ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Remember {
+    Allow,
+    Ask,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,8 +281,17 @@ mod tests {
             RelayMsg::ConfirmAnswer {
                 id: 3,
                 approve: true,
+                remember: None,
             },
             json!({"type": "confirm_answer", "id": 3, "approve": true}),
+        );
+        rt(
+            RelayMsg::ConfirmAnswer {
+                id: 4,
+                approve: true,
+                remember: Some(Remember::Allow),
+            },
+            json!({"type": "confirm_answer", "id": 4, "approve": true, "remember": "allow"}),
         );
         rt(RelayMsg::Ping, json!({"type": "ping"}));
         rt(RelayMsg::Pong, json!({"type": "pong"}));

@@ -536,6 +536,7 @@ mod tests {
 
     fn confirm_req(task_id: &str, run_id: Option<&str>) -> ConfirmRequest {
         ConfirmRequest {
+            learned: None,
             summary: "fill textbox \"Email\"".into(),
             origin: "https://shop.test".into(),
             reason: "submit".into(),

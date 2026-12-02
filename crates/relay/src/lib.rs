@@ -588,7 +588,7 @@ impl Inner {
                 let _ = self.events.send(ev);
             }
             RelayMsg::Policy { any_tab } => self.any_tab.store(any_tab, Ordering::SeqCst),
-            RelayMsg::ConfirmAnswer { id, approve } => {
+            RelayMsg::ConfirmAnswer { id, approve, .. } => {
                 if lock(&self.asks).contains_key(&id) {
                     let _ = self.answers.send((id, approve));
                 } else {

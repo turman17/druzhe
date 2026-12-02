@@ -68,6 +68,7 @@ impl Browser for FakePage {
             _ => {}
         }
         Ok(ActOutcome {
+            effects: Default::default(),
             url: self.url.lock().unwrap().clone(),
             navigated: matches!(a, Action::Navigate { .. }),
         })
