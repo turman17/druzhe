@@ -26,7 +26,9 @@ use bagent_core::{
     SnapshotOpts, Step, Target, WaitCond,
 };
 use bagent_flow::{FlowStore, apply_heals};
-use bagent_guard::{action_reason, clean, detect_captcha, irreversible_reason, wrap_untrusted};
+use bagent_guard::{
+    ToolTiming, action_reason, clean, detect_captcha, irreversible_reason, wrap_untrusted,
+};
 use bagent_page::diff_snapshots;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -426,6 +428,23 @@ impl Mcp {
         Ok(serde_json::from_value(r.data.unwrap_or(Value::Null))?)
     }
 
+    /// Runs a tool that runs no action (so leaves no audit line) and notes how long it took,
+    /// for the dashboard's steps.
+    async fn timed<T>(&self, tool: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let ts_ms = crate::now_ms();
+        let started = std::time::Instant::now();
+        let r = work.await;
+        let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.svc.record_timing(ToolTiming {
+            ts_ms,
+            task_id: format!("act:{HOST_ID_PREFIX}{n}"),
+            tool: tool.into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            error: r.as_ref().err().map(|e| format!("{e:#}")),
+        });
+        r
+    }
+
     fn forget_page(&self) {
         let mut s = lock(&self.session);
         s.last = None;
@@ -570,7 +589,7 @@ impl Mcp {
             }
         };
         // The outcome URL is page-controlled: it is shown only as the fenced block's source.
-        let _: ActOutcome = self
+        let out: ActOutcome = self
             .call(Command::Act {
                 step: action.clone(),
                 allow: vec![],
@@ -579,6 +598,9 @@ impl Mcp {
             .await?;
         let (after, _, _) = self.see(&interactive()).await?;
         let mut msg = "ok".to_string();
+        if let Some(note) = &out.note {
+            msg.push_str(&format!("; {note}"));
+        }
         if !matches!(action, Action::Wait { .. }) {
             match self.record(&action, &before, &after) {
                 Some(i) => msg.push_str(&format!("; recorded as step {i}")),
@@ -849,27 +871,26 @@ impl Mcp {
 impl Mcp {
     #[tool(description = "List Chrome tabs: owner (agent/user), allowed, and the current one.")]
     async fn tabs(&self) -> Result<String, String> {
-        to_tool(self.do_tabs().await)
+        to_tool(self.timed("tabs", self.do_tabs()).await)
     }
 
     #[tool(
         description = "Open a URL in a new tab of your own (the Druzhe group); it becomes current."
     )]
     async fn tab_open(&self, Parameters(a): Parameters<TabOpenArgs>) -> Result<String, String> {
-        to_tool(self.enter_tab(Command::TabOpen { url: a.url }, true).await)
+        let open = self.enter_tab(Command::TabOpen { url: a.url }, true);
+        to_tool(self.timed("tab_open", open).await)
     }
 
     #[tool(description = "Make an allowed tab current (see tabs) and bring it to the front.")]
     async fn tab_switch(&self, Parameters(a): Parameters<TabIdArgs>) -> Result<String, String> {
-        to_tool(
-            self.enter_tab(Command::TabSwitch { tab_id: a.tab_id }, false)
-                .await,
-        )
+        let switch = self.enter_tab(Command::TabSwitch { tab_id: a.tab_id }, false);
+        to_tool(self.timed("tab_switch", switch).await)
     }
 
     #[tool(description = "Close a tab you opened with tab_open.")]
     async fn tab_close(&self, Parameters(a): Parameters<TabIdArgs>) -> Result<String, String> {
-        to_tool(self.do_tab_close(a.tab_id).await)
+        to_tool(self.timed("tab_close", self.do_tab_close(a.tab_id)).await)
     }
 
     #[tool(description = "Connect to Chrome and attach to a tab (default: config, active tab).")]
@@ -884,7 +905,7 @@ impl Mcp {
 
     #[tool(description = "Accessibility snapshot with refs (e3) for act.")]
     async fn snapshot(&self, Parameters(a): Parameters<SnapshotArgs>) -> Result<String, String> {
-        to_tool(self.do_snapshot(a).await)
+        to_tool(self.timed("snapshot", self.do_snapshot(a)).await)
     }
 
     #[tool(description = "One action on a ref, CSS or locator; returns the page diff.")]
@@ -895,10 +916,12 @@ impl Mcp {
 
     #[tool(description = "Visible text of the page or an element.")]
     async fn read(&self, Parameters(a): Parameters<ReadArgs>) -> Result<String, String> {
-        to_tool(self.do_read(a).await)
+        to_tool(self.timed("read", self.do_read(a)).await)
     }
 
-    #[tool(description = "Wait for ms, load, idle, text or URL.")]
+    #[tool(
+        description = "Wait for ms, load, idle, text or URL; prefer load or text (idle gives up after 3s on busy pages)."
+    )]
     async fn wait(&self, Parameters(a): Parameters<WaitArgs>) -> Result<String, String> {
         let r = async { self.do_act(Action::Wait { cond: a.cond()? }).await }.await;
         to_tool(r)
@@ -1186,7 +1209,10 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     async fn mcp(name: &str, decision: Decision) -> (Mcp, Arc<FakeBrowser>) {
-        let dir = temp_dir(name);
+        mcp_in(&temp_dir(name), decision).await
+    }
+
+    async fn mcp_in(dir: &std::path::Path, decision: Decision) -> (Mcp, Arc<FakeBrowser>) {
         let paths = Paths {
             config_dir: dir.join("c"),
             data_dir: dir.join("d"),
@@ -1256,6 +1282,57 @@ mod tests {
             }
         );
         assert!(!s.steps[0].irreversible);
+    }
+
+    #[tokio::test]
+    async fn tools_without_an_action_leave_a_timing_line() {
+        let dir = temp_dir("mcp-timing");
+        let (m, _fake) = mcp_in(&dir, Decision::Deny).await;
+        m.snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+        m.read(Parameters(ReadArgs::default())).await.unwrap();
+        let path = dir.join("d").join("audit.jsonl");
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let tools: Vec<&str> = lines.iter().filter_map(|l| l["tool"].as_str()).collect();
+        assert_eq!(tools, ["snapshot", "read"], "{lines:?}");
+        assert!(lines[0]["duration_ms"].is_u64());
+        assert!(
+            lines[0]["task_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("act:mcp-")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_continued_says_so() {
+        let (m, _fake) = mcp("mcp-wait-note", Decision::Deny).await;
+        let out = m
+            .do_act(Action::Wait {
+                cond: WaitCond::Idle,
+            })
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("ok; network still busy after 3s; continued\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn wait_steers_away_from_idle() {
+        let wait = Mcp::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "wait")
+            .unwrap();
+        let d = wait.description.unwrap_or_default();
+        assert!(d.contains("prefer"), "{d}");
     }
 
     #[tokio::test]

@@ -3,10 +3,10 @@
 //! Runs the dashboard starts itself are tracked from start to finish; the rest (CLI, MCP) are
 //! split by an idle gap.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bagent_core::{Action, ConfirmRequest};
-use bagent_guard::{AuditDecision, AuditEntry};
+use bagent_guard::{AuditDecision, AuditEntry, ToolTiming};
 use serde_json::{Value, json};
 
 /// A task with no new action for this long is a finished run.
@@ -83,12 +83,54 @@ impl Run {
     }
 }
 
+/// One step of a run: an action's audit outcome, or a timed tool that runs no action.
+enum Line {
+    Audit(Box<AuditEntry>),
+    Tool(ToolTiming),
+}
+
+impl Line {
+    fn audit(&self) -> Option<&AuditEntry> {
+        match self {
+            Line::Audit(e) => Some(e.as_ref()),
+            Line::Tool(_) => None,
+        }
+    }
+
+    fn ts_ms(&self) -> u64 {
+        match self {
+            Line::Audit(e) => e.ts_ms,
+            Line::Tool(t) => t.ts_ms,
+        }
+    }
+
+    fn task_id(&self) -> &str {
+        match self {
+            Line::Audit(e) => &e.task_id,
+            Line::Tool(t) => &t.task_id,
+        }
+    }
+}
+
+struct Entry {
+    line: Line,
+    run: usize,
+    duration_ms: u64,
+}
+
 /// The audit log and the runs grouped from it, in file order.
 #[derive(Default)]
 pub struct Runs {
-    entries: Vec<(AuditEntry, usize)>,
+    entries: Vec<Entry>,
     runs: Vec<Run>,
     next_tracked: u64,
+    /// When each action without its outcome line yet was attempted, by task and action.
+    attempts: HashMap<(String, String), u64>,
+}
+
+fn attempt_key(e: &AuditEntry) -> (String, String) {
+    let action = serde_json::to_string(&e.action).unwrap_or_default();
+    (e.task_id.clone(), action)
 }
 
 /// `act:123-4` and `act:123-5` are the same client; `flow:apply` is one flow.
@@ -211,14 +253,36 @@ pub struct AuditQuery {
 }
 
 impl Runs {
-    /// Adds one audit line; returns the index of the run it joined.
+    /// Notes an action's attempt line; its outcome line, pushed next, is the step.
+    pub fn attempt(&mut self, e: &AuditEntry) {
+        self.attempts.insert(attempt_key(e), e.ts_ms);
+    }
+
+    /// Adds one audit outcome line; returns the index of the run it joined. The step lasts
+    /// from the action's attempt line, if it had one.
     pub fn push(&mut self, e: AuditEntry) -> usize {
-        let key = task_key(&e.task_id);
+        let duration_ms = self
+            .attempts
+            .remove(&attempt_key(&e))
+            .map_or(0, |at| e.ts_ms.saturating_sub(at));
+        let run_id = e.run_id.clone();
+        self.add(Line::Audit(Box::new(e)), run_id, duration_ms)
+    }
+
+    /// Adds a timed tool (snapshot, read, tabs) as a step; returns the index of its run.
+    pub fn push_tool(&mut self, t: ToolTiming) -> usize {
+        let duration_ms = t.duration_ms;
+        self.add(Line::Tool(t), None, duration_ms)
+    }
+
+    fn add(&mut self, line: Line, run_id: Option<String>, duration_ms: u64) -> usize {
+        let key = task_key(line.task_id());
+        let ts_ms = line.ts_ms();
         // Two daemon runs of one task (a CLI replay while the dashboard's is open) stay apart.
         let open = self.runs.iter().rposition(|r| {
             r.key == key
-                && r.is_open(e.ts_ms)
-                && (e.run_id.is_none() || r.daemon_run.is_none() || r.daemon_run == e.run_id)
+                && r.is_open(ts_ms)
+                && (run_id.is_none() || r.daemon_run.is_none() || r.daemon_run == run_id)
         });
         let idx = open.unwrap_or_else(|| {
             self.runs.push(Run {
@@ -226,8 +290,8 @@ impl Runs {
                 task: task_label(&key),
                 key,
                 flow_id: None,
-                started_ms: e.ts_ms,
-                last_ms: e.ts_ms,
+                started_ms: ts_ms,
+                last_ms: ts_ms,
                 steps: Vec::new(),
                 tracked: false,
                 daemon_run: None,
@@ -237,12 +301,24 @@ impl Runs {
         });
         let run = &mut self.runs[idx];
         if run.daemon_run.is_none() {
-            run.daemon_run.clone_from(&e.run_id);
+            run.daemon_run = run_id;
         }
-        run.last_ms = run.last_ms.max(e.ts_ms);
+        run.last_ms = run.last_ms.max(ts_ms);
         run.steps.push(self.entries.len());
-        self.entries.push((e, idx));
+        self.entries.push(Entry {
+            line,
+            run: idx,
+            duration_ms,
+        });
         idx
+    }
+
+    /// The last action of run `r`, skipping timed tools.
+    fn last_action(&self, r: &Run) -> Option<&AuditEntry> {
+        r.steps
+            .iter()
+            .rev()
+            .find_map(|&i| self.entries[i].line.audit())
     }
 
     /// Opens a run for a flow the dashboard is about to replay; its audit lines join it.
@@ -303,6 +379,7 @@ impl Runs {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.attempts.clear();
         self.runs.retain(|r| r.tracked);
         for r in &mut self.runs {
             r.steps.clear();
@@ -332,7 +409,7 @@ impl Runs {
         if r.tracked || now_ms.saturating_sub(r.last_ms) < RUN_GAP_MS {
             return RunStatus::Running;
         }
-        match r.steps.last().map(|&i| &self.entries[i].0.decision) {
+        match self.last_action(r).map(|e| &e.decision) {
             Some(AuditDecision::Denied) => RunStatus::Stopped,
             Some(AuditDecision::Blocked) => RunStatus::Failed,
             _ => RunStatus::Done,
@@ -368,25 +445,44 @@ impl Runs {
     }
 
     pub fn step(&self, entry: usize) -> Value {
-        let (e, idx) = &self.entries[entry];
-        let r = &self.runs[*idx];
+        let Entry {
+            line,
+            run,
+            duration_ms,
+        } = &self.entries[entry];
+        let r = &self.runs[*run];
         let n = r.steps.iter().position(|&i| i == entry).unwrap_or(0) + 1;
+        let (action, summary, status, error) = match line {
+            Line::Audit(e) => (
+                json!(e.action),
+                summary(e),
+                step_status(&e.decision),
+                matches!(e.decision, AuditDecision::Denied | AuditDecision::Blocked)
+                    .then(|| e.reason.clone().unwrap_or_else(|| "denied".into())),
+            ),
+            Line::Tool(t) => (
+                json!({"action": t.tool}),
+                t.tool.clone(),
+                if t.error.is_some() { "failed" } else { "ok" },
+                t.error.clone(),
+            ),
+        };
         let mut v = json!({
             "n": n,
-            "at": e.ts_ms / 1000,
+            "at": line.ts_ms() / 1000,
             "tier": r.tier(),
             "model": null,
-            "action": e.action,
-            "summary": summary(e),
-            "status": step_status(&e.decision),
+            "action": action,
+            "summary": summary,
+            "status": status,
             "input_tokens": 0,
             "output_tokens": 0,
             "cache_read_tokens": 0,
             "cost_usd": 0.0,
-            "duration_ms": 0,
+            "duration_ms": duration_ms,
         });
-        if matches!(e.decision, AuditDecision::Denied | AuditDecision::Blocked) {
-            v["error"] = json!(e.reason.clone().unwrap_or_else(|| "denied".into()));
+        if let Some(err) = error {
+            v["error"] = json!(err);
         }
         v
     }
@@ -408,7 +504,7 @@ impl Runs {
     pub fn detail(&self, id: &str, now_ms: u64, waiting: &HashSet<String>) -> Option<Value> {
         let r = self.find(id)?;
         let mut v = self.summary_of(r, now_ms, waiting);
-        let origin = r.steps.last().map(|&i| self.entries[i].0.origin.clone());
+        let origin = self.last_action(r).map(|e| e.origin.clone());
         v["origin"] = json!(origin.unwrap_or_default());
         v["steps"] = r.steps.iter().map(|&i| self.step(i)).collect();
         v["snapshot"] = Value::Null;
@@ -468,8 +564,12 @@ impl Runs {
         let mut total = 0;
         let mut out = Vec::new();
         let limit = q.limit.unwrap_or(200);
-        for (i, (e, idx)) in self.entries.iter().enumerate().rev() {
-            let run = &self.runs[*idx];
+        for (i, entry) in self.entries.iter().enumerate().rev() {
+            // Timed tools are not decisions.
+            let Some(e) = entry.line.audit() else {
+                continue;
+            };
+            let run = &self.runs[entry.run];
             let summary = summary(e);
             let kind = audit_kind(e);
             let outcome = outcome(&e.decision);
@@ -548,6 +648,57 @@ mod tests {
             run_id: run_id.map(String::from),
             task_id: task_id.into(),
         }
+    }
+
+    fn attempt(task: &str, ts_ms: u64) -> AuditEntry {
+        let mut e = entry(task, ts_ms, AuditDecision::Allowed);
+        e.attempt = true;
+        e
+    }
+
+    fn tool(task: &str, ts_ms: u64, name: &str, duration_ms: u64) -> ToolTiming {
+        ToolTiming {
+            ts_ms,
+            task_id: task.into(),
+            tool: name.into(),
+            duration_ms,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_step_lasts_from_its_attempt_to_its_outcome() {
+        let mut r = Runs::default();
+        r.attempt(&attempt("act:mcp-1", 1_000));
+        let run = r.push(entry("act:mcp-1", 1_850, AuditDecision::Allowed));
+        // An outcome with no attempt (a refusal) took no measurable time.
+        r.push(entry("act:mcp-2", 1_900, AuditDecision::Blocked));
+        let d = r.detail(r.run_id(run), 2_000, &none()).unwrap();
+        assert_eq!(d["steps"][0]["duration_ms"], 850);
+        assert_eq!(d["steps"][1]["duration_ms"], 0);
+    }
+
+    #[test]
+    fn timed_tools_are_steps_but_not_audit_entries() {
+        let mut r = Runs::default();
+        r.push_tool(tool("act:mcp-1", 1_000, "snapshot", 120));
+        r.attempt(&attempt("act:mcp-2", 1_200));
+        let run = r.push(entry("act:mcp-2", 1_500, AuditDecision::Denied));
+        r.push_tool(tool("act:mcp-3", 1_600, "read", 40));
+        let d = r.detail(r.run_id(run), 1_000_000, &none()).unwrap();
+        let steps = d["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        assert_eq!(steps[0]["action"], json!({"action": "snapshot"}));
+        assert_eq!(steps[0]["summary"], "snapshot");
+        assert_eq!(steps[0]["status"], "ok");
+        assert_eq!(steps[0]["duration_ms"], 120);
+        assert_eq!(steps[1]["duration_ms"], 300);
+        assert_eq!(steps[2]["n"], 3);
+        // The run's status and origin come from its last action, not a read after it.
+        assert_eq!(d["status"], "stopped");
+        assert_eq!(d["origin"], "https://shop.test");
+        let (entries, total) = r.audit(&AuditQuery::default());
+        assert_eq!(total, 1, "{entries:?}");
     }
 
     #[test]

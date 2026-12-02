@@ -16,8 +16,8 @@ use bagent_core::{
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
-    AuditLog, EffectsMemory, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, TtyConfirm,
-    Vault, VaultGrants, detect_captcha, irreversible_reason, wrap_untrusted,
+    AuditLog, EffectsMemory, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, ToolTiming,
+    TtyConfirm, Vault, VaultGrants, detect_captcha, irreversible_reason, wrap_untrusted,
 };
 use bagent_page::CdpBrowser;
 use bagent_relay::{ExtRelay, RelayConfig};
@@ -207,6 +207,7 @@ impl<H: TabHost> Browser for TabsBrowser<H> {
             effects: Default::default(),
             url: self.url().await?,
             navigated: true,
+            note: None,
         })
     }
 
@@ -1294,6 +1295,14 @@ impl Service {
     }
 
     /// `take_snapshot` and the ref generation its refs belong to (`Act.generation`).
+    /// Notes how long a host tool that runs no action took. Best effort: a failed write only
+    /// leaves the step untimed.
+    pub fn record_timing(&self, t: ToolTiming) {
+        if let Err(e) = self.audit.record_timing(&t) {
+            tracing::warn!("timing line not written: {e}");
+        }
+    }
+
     pub async fn snapshot_gen(&self, opts: &SnapshotOpts) -> Result<(Snapshot, u64)> {
         let _busy = self.exclusive("another client's snapshot").await?;
         let res = async {

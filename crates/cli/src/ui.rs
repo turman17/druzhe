@@ -30,7 +30,7 @@ use axum::{Json, Router};
 use bagent_core::relay::Remember;
 use bagent_core::{Decision, Flow};
 use bagent_flow::FlowStore;
-use bagent_guard::AuditEntry;
+use bagent_guard::{AuditEntry, ToolTiming};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -314,16 +314,23 @@ impl Ui {
         drop(tail);
         let mut steps = Vec::new();
         for line in complete.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            match serde_json::from_slice::<AuditEntry>(line) {
+            let n = runs.len();
+            let run = match serde_json::from_slice::<AuditEntry>(line) {
                 // The outcome line that follows is the step.
-                Ok(e) if e.attempt => {}
-                Ok(e) => {
-                    let n = runs.len();
-                    let run = runs.push(e);
-                    steps.push((runs.run_id(run).to_string(), runs.step(n)));
+                Ok(e) if e.attempt => {
+                    runs.attempt(&e);
+                    continue;
                 }
-                Err(e) => tracing::warn!("audit line skipped: {e}"),
-            }
+                Ok(e) => runs.push(e),
+                Err(e) => match serde_json::from_slice::<ToolTiming>(line) {
+                    Ok(t) => runs.push_tool(t),
+                    Err(_) => {
+                        tracing::warn!("audit line skipped: {e}");
+                        continue;
+                    }
+                },
+            };
+            steps.push((runs.run_id(run).to_string(), runs.step(n)));
         }
         drop(runs);
         for (run_id, step) in steps {

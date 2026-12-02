@@ -301,7 +301,13 @@ impl CdpBrowser {
             .to_string())
     }
 
-    async fn run(&self, st: &mut State, frames: &Frames, action: &Action) -> Result<()> {
+    /// Runs `action`; `Ok(Some(note))` when it continued without fully finishing.
+    async fn run(
+        &self,
+        st: &mut State,
+        frames: &Frames,
+        action: &Action,
+    ) -> Result<Option<String>> {
         let cdp = self.cdp.as_ref();
         let target = match action.target() {
             Some(t) => Some(self.resolve(st, frames, t).await?),
@@ -317,6 +323,9 @@ impl CdpBrowser {
             let caption = overlay::caption(action, name.as_deref());
             o.before(cdp, frames, target.as_ref(), &caption).await;
         }
+        if let Action::Wait { cond } = action {
+            return self.wait(st, frames, cond).await;
+        }
         let r = match action {
             Action::Navigate { url } => act::navigate(cdp, self.top.as_deref(), url).await,
             Action::Click { .. } => act::click(cdp, frames, node()?).await,
@@ -329,35 +338,44 @@ impl CdpBrowser {
             Action::Scroll { dx, dy, .. } => {
                 act::scroll(cdp, frames, target.as_ref(), *dx, *dy).await
             }
-            Action::Wait { cond } => self.wait(st, frames, cond).await,
             // A page acts inside one tab; the service runs tab actions.
-            Action::OpenTab { .. } | Action::SwitchTab { .. } | Action::CloseTab { .. } => Err(
-                Error::Other("tab actions run in the service, not on a page".into()),
-            ),
+            Action::Wait { .. }
+            | Action::OpenTab { .. }
+            | Action::SwitchTab { .. }
+            | Action::CloseTab { .. } => Err(Error::Other(
+                "tab actions run in the service, not on a page".into(),
+            )),
         };
         if let (Some(o), Action::Click { .. }, Ok(())) = (&st.overlay, action, &r) {
             o.clicked(cdp, self.top.as_deref()).await;
         }
-        r
+        r.map(|()| None)
     }
 
-    async fn wait(&self, st: &mut State, frames: &Frames, cond: &WaitCond) -> Result<()> {
+    async fn wait(
+        &self,
+        st: &mut State,
+        frames: &Frames,
+        cond: &WaitCond,
+    ) -> Result<Option<String>> {
         match cond {
             WaitCond::Ms(ms) => {
                 sleep(Duration::from_millis(*ms)).await;
-                Ok(())
+                Ok(None)
             }
             WaitCond::Load => {
-                act::wait_load(self.cdp.as_ref(), self.top.as_deref(), act::NAV_TIMEOUT).await
+                act::wait_load(self.cdp.as_ref(), self.top.as_deref(), act::NAV_TIMEOUT)
+                    .await
+                    .map(|()| None)
             }
             WaitCond::Idle => {
-                act::wait_idle(self.cdp.as_ref(), self.top.as_deref(), WAIT_TIMEOUT).await
+                act::wait_idle(self.cdp.as_ref(), self.top.as_deref(), act::IDLE_CAP).await
             }
             WaitCond::Until(p) => {
                 let deadline = Instant::now() + WAIT_TIMEOUT;
                 loop {
                     let last = match self.holds(st, frames, p).await {
-                        Ok(true) => return Ok(()),
+                        Ok(true) => return Ok(None),
                         Ok(false) => None,
                         Err(e) => Some(e),
                     };
@@ -485,14 +503,15 @@ impl Browser for CdpBrowser {
         let work = async {
             let r = self.run(&mut st, &frames, action).await;
             if r.is_ok() && !matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
-                return act::settle(cdp, &mut events, self.top.as_deref(), &frame_id).await;
+                let top = self.top.as_deref();
+                return act::settle(cdp, &mut events, top, &frame_id, &before).await;
             }
             r
         };
         let (r, mutations) = effects::collect_while(&mut requests, &sessions, work).await;
         // Released whatever failed, settle included.
         self.release(&frames).await;
-        r?;
+        let note = r?;
         let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
         let navigated = after != before;
         Ok(ActOutcome {
@@ -502,6 +521,7 @@ impl Browser for CdpBrowser {
             },
             url: self.url_now().await?,
             navigated,
+            note,
         })
     }
 
@@ -643,7 +663,8 @@ mod tests {
             ActOutcome {
                 effects: Default::default(),
                 url: "https://a.test/x".into(),
-                navigated: false
+                navigated: false,
+                note: None,
             }
         );
         assert_eq!(f.calls("Input.dispatchKeyEvent").len(), 2);
@@ -675,8 +696,9 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn act_releases_objects_when_settle_times_out() {
-        // L18: a navigation that never finishes must not leak the action's object group.
+    async fn act_continues_and_releases_objects_when_settle_is_capped() {
+        // L18: a navigation that never finishes must not leak the action's object group; past
+        // the settle cap the action continues with a note instead of failing.
         let f = fake_page();
         let b = Arc::new(CdpBrowser::attach(f.clone(), Some("T")).await.unwrap());
         let act = tokio::spawn({
@@ -698,8 +720,8 @@ mod tests {
                 params: json!({"frameId": "TOP"}),
             })
             .unwrap();
-        let e = act.await.unwrap().unwrap_err();
-        assert!(matches!(e, Error::Timeout(_)), "{e}");
+        let out = act.await.unwrap().unwrap();
+        assert!(out.note.unwrap().contains("still loading"));
         assert!(!f.calls("Runtime.releaseObjectGroup").is_empty());
     }
 

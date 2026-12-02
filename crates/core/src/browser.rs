@@ -30,6 +30,10 @@ pub struct ActOutcome {
     /// What the action was seen to do, for learned approvals.
     #[serde(default)]
     pub effects: Effects,
+    /// Set when the action continued before the page fully settled, e.g. a `wait idle` on a
+    /// page whose network never goes quiet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// What an action did, observed by the browser while it ran (never taken from page text).

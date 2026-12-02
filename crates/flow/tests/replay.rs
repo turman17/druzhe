@@ -109,6 +109,7 @@ impl Browser for FakeBrowser {
             effects: Default::default(),
             url: self.snap.url.clone(),
             navigated: false,
+            note: None,
         })
     }
     async fn act_confirmed(&self, action: &Action) -> bagent_core::Result<(ActOutcome, bool)> {
@@ -1214,6 +1215,7 @@ impl Browser for FakeTabs {
             effects: Default::default(),
             url: self.here().map(|h| h.1).unwrap_or_default(),
             navigated: true,
+            note: None,
         })
     }
     async fn read_text(&self, _: Option<&Target>) -> bagent_core::Result<String> {
