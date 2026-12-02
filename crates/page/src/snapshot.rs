@@ -441,6 +441,29 @@ fn render_tree(
             render_tree(tree, c, indent, out, opts);
         }
     };
+    // Interactive snapshots drop text, but an alert or status is often the page's answer to
+    // the last action (a validation error): kept as one line, empty ones dropped.
+    if opts.interactive
+        && node.ref_id.is_none()
+        && matches!(node.role.as_str(), "alert" | "alertdialog" | "status")
+    {
+        let mut text = node.name.clone();
+        if text.trim().is_empty() {
+            collect_text(tree, idx, &mut text);
+        }
+        let text = normalize_name(&text);
+        if !text.trim().is_empty() {
+            out.push_str(&format!(
+                "{}- {}: {}\n",
+                "  ".repeat(indent),
+                node.role,
+                text.trim()
+            ));
+            // Its buttons (an alertdialog's) still get their ref lines.
+            return recurse(out, indent + 1);
+        }
+        return recurse(out, indent);
+    }
     if node.role.is_empty()
         || (node.role == "generic" && node.ref_id.is_none() && node.children.len() <= 1)
         || (node.role == "StaticText" && normalize_name(&node.name).trim().is_empty())
@@ -453,7 +476,6 @@ fn render_tree(
     if opts.depth.is_some_and(|d| indent > d as usize) {
         return;
     }
-
     let mut line = format!("{}- {}", "  ".repeat(indent), node.role);
     let name = if !node.name.is_empty() {
         node.name.as_str()
@@ -509,6 +531,20 @@ fn render_tree(
     out.push_str(&line);
     out.push('\n');
     recurse(out, indent + 1);
+}
+
+/// The StaticText under `idx`, space-joined.
+fn collect_text(tree: &[TreeNode], idx: usize, out: &mut String) {
+    for &c in &tree[idx].children {
+        if tree[c].role == "StaticText" {
+            if !out.trim().is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&tree[c].name);
+        } else {
+            collect_text(tree, c, out);
+        }
+    }
 }
 
 /// Keeps ref'd and valued lines (and named text unless interactive) plus their ancestors.
@@ -751,6 +787,25 @@ mod tests {
         assert_eq!(
             s.text,
             "- heading \"Title\" [ref=e1]\n- button \"Go\" [ref=e2]"
+        );
+    }
+
+    #[test]
+    fn interactive_keeps_alert_text() {
+        // A validation error must reach the model; an empty live region adds nothing.
+        let nodes = vec![
+            node("1", "RootWebArea", "X", Some(1), &["2", "3", "5", "7"]),
+            node("2", "button", "Go", Some(2), &[]),
+            node("3", "alert", "", Some(3), &["4"]),
+            node("4", "StaticText", "Please fix: resume", Some(4), &[]),
+            node("5", "alertdialog", "Leave page?", Some(5), &["6"]),
+            node("6", "button", "Stay", Some(6), &[]),
+            node("7", "status", "", Some(7), &[]),
+        ];
+        let (s, _) = render(&page(nodes, "L"), &interactive(), &RefMap::new()).unwrap();
+        assert_eq!(
+            s.text,
+            "- button \"Go\" [ref=e1]\n- alert: Please fix: resume\n- alertdialog: Leave page?\n  - button \"Stay\" [ref=e2]"
         );
     }
 
