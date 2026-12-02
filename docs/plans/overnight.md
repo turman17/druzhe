@@ -53,6 +53,6 @@ visible focus states, reduced-motion variants, and consistent states (empty, loa
       (name/rename, H2 targets, push/PR).
 
 ## Resume state (written when the usage limit hit)
-- Design is done (docs/plans/v1.status/design.md). Next: tell the `design` agent to rename Druh -> Druzhe (друже) in the Figma file.
+- Design done and renamed to Druzhe in Figma. The file title must be renamed by hand to 'Druzhe — UI v2' (the API can't).
 - X5 merged into feat/v1. verify passed on a rerun; the first run failed, likely the known flaky daemon test.
 - X6 is committed on feat/v1-f but not merged (expect a service.rs conflict with X5). Left in X6: L16 (needs service.rs) and L19 (e2e CLI block + irreversible-error test). Then merge, verify, the /simplify + docs pass, and the morning report.
