@@ -43,15 +43,21 @@ pub fn default_user_data_dirs() -> Vec<PathBuf> {
 /// Returns the browser WebSocket URL from `user_data_dir`, or from the default dirs.
 pub fn discover(user_data_dir: Option<&Path>) -> Result<String> {
     match user_data_dir {
-        Some(d) => discover_in(&[d.to_path_buf()]),
-        None => discover_in(&default_user_data_dirs()),
+        Some(d) => discover_in(&[d.to_path_buf()], port_open),
+        None => discover_in(&default_user_data_dirs(), port_open),
     }
 }
 
-/// The first dir whose `DevToolsActivePort` parses and whose port accepts a connection.
-/// Garbled files are skipped; a file left by a Chrome that exited (nothing listening) is
-/// used only when no dir is live.
-fn discover_in(dirs: &[PathBuf]) -> Result<String> {
+/// True when something accepts a connection on the loopback `port`.
+fn port_open(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok()
+}
+
+/// The first dir whose `DevToolsActivePort` parses and whose port is `live`. Garbled files
+/// are skipped; a file left by a Chrome that exited (nothing listening) is used only when no
+/// dir is live.
+fn discover_in(dirs: &[PathBuf], live: impl Fn(u16) -> bool) -> Result<String> {
     let mut stale = None;
     let mut garbled = None;
     for dir in dirs {
@@ -68,8 +74,7 @@ fn discover_in(dirs: &[PathBuf]) -> Result<String> {
             }
         };
         let url = format!("ws://127.0.0.1:{port}{path}");
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if std::net::TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok() {
+        if live(port) {
             return Ok(url);
         }
         stale.get_or_insert(url);
@@ -137,42 +142,45 @@ mod tests {
 
     #[test]
     fn skips_garbled_and_stale_files_for_a_live_one() {
+        // L11: liveness is stubbed, so no parallel test can make the stale port live.
         let garbled = temp_dir("garbled");
         std::fs::write(garbled.join("DevToolsActivePort"), "junk").unwrap();
-        // A port nothing listens on: Chrome exited without removing the file.
+        // Chrome exited without removing the file.
         let stale = temp_dir("stale");
-        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_port = dead.local_addr().unwrap().port();
-        drop(dead);
         std::fs::write(
             stale.join("DevToolsActivePort"),
-            format!("{dead_port}\n/devtools/browser/old"),
+            "2001\n/devtools/browser/old",
         )
         .unwrap();
         let live = temp_dir("live");
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
         std::fs::write(
             live.join("DevToolsActivePort"),
-            format!("{port}\n/devtools/browser/new"),
+            "2002\n/devtools/browser/new",
         )
         .unwrap();
+        let only_2002 = |p| p == 2002;
         assert_eq!(
-            discover_in(&[garbled.clone(), stale.clone(), live.clone()]).unwrap(),
-            format!("ws://127.0.0.1:{port}/devtools/browser/new")
+            discover_in(&[garbled.clone(), stale.clone(), live.clone()], only_2002).unwrap(),
+            "ws://127.0.0.1:2002/devtools/browser/new"
         );
         // Nothing live: the first parsable file still wins, so the connect error says why.
         assert_eq!(
-            discover_in(&[garbled.clone(), stale.clone()]).unwrap(),
-            format!("ws://127.0.0.1:{dead_port}/devtools/browser/old")
+            discover_in(&[garbled.clone(), stale.clone()], only_2002).unwrap(),
+            "ws://127.0.0.1:2001/devtools/browser/old"
         );
         assert!(matches!(
-            discover_in(std::slice::from_ref(&garbled)),
+            discover_in(std::slice::from_ref(&garbled), only_2002),
             Err(Error::Parse(_))
         ));
         for d in [garbled, stale, live] {
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    #[test]
+    fn a_listening_port_is_live() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(port_open(l.local_addr().unwrap().port()));
     }
 
     #[test]

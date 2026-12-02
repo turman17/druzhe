@@ -169,6 +169,10 @@ struct FakeBrowser {
     values: Mutex<HashMap<String, String>>,
     acts: Mutex<Vec<Action>>,
     focus: Mutex<Option<Element>>,
+    /// On the first action, another client saves a new version of this flow.
+    edit: Mutex<Option<(FlowStore, String)>>,
+    /// Clicks on this element are dispatched, then time out waiting for the page to settle.
+    slow_click: Option<String>,
 }
 
 impl FakeBrowser {
@@ -182,6 +186,8 @@ impl FakeBrowser {
             values: Mutex::default(),
             acts: Mutex::default(),
             focus: Mutex::default(),
+            edit: Mutex::default(),
+            slow_click: None,
         }
     }
     /// The live element: the ref's snapshot entry, or the ref a locator matches.
@@ -247,6 +253,10 @@ impl Browser for FakeBrowser {
     }
     async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
         self.acts.lock().unwrap().push(action.clone());
+        let edit = self.edit.lock().unwrap().take();
+        if let Some((store, id)) = edit {
+            store.patch_if(&id, 1, vec![]).await.unwrap();
+        }
         if let Some(t) = action.target() {
             *self.focus.lock().unwrap() = self.element(t);
         }
@@ -268,6 +278,9 @@ impl Browser for FakeBrowser {
                 let n = self.name_of(target);
                 if let Some(to) = self.clicks.get(&n) {
                     *self.url.lock().unwrap() = to.clone();
+                }
+                if self.slow_click.as_ref() == Some(&n) {
+                    return Err(bagent_core::Error::Timeout("settle".into()));
                 }
             }
             Action::Press { key } if key == "Enter" => {
@@ -528,6 +541,55 @@ async fn a_saved_flow_replays_with_zero_llm_calls() {
     );
 }
 
+fn old_flow() -> Flow {
+    Flow {
+        id: "old".into(),
+        name: "jobs apply".into(),
+        version: 1,
+        url_patterns: vec!["https://old.test/*".into()],
+        vars: vec!["zip".into()],
+        steps: vec![],
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn relearning_a_flow_replaces_its_vars_and_url_patterns() {
+    // M8: a re-learned flow must not keep the old vars, or the next run's lookup wants them.
+    let llm = ScriptedLlm::new(&apply_script());
+    let (agent, store) = agent(&llm, Answer::new(Decision::Approve)).await;
+    store.insert(&old_flow()).await.unwrap();
+
+    let r = agent
+        .run(Arc::new(apply_browser()), &apply_task())
+        .await
+        .unwrap();
+
+    assert_eq!(r.flow_id.as_deref(), Some("old"));
+    let flow = store.get("old").await.unwrap().unwrap();
+    assert_eq!(flow.version, 2);
+    assert_eq!(flow.vars, vec!["email".to_string()]);
+    assert_eq!(flow.url_patterns, vec![format!("{FORM}*")]);
+}
+
+#[tokio::test]
+async fn relearning_never_overwrites_a_flow_edited_during_the_run() {
+    // M8: the save is checked against the version read when the run started.
+    let llm = ScriptedLlm::new(&apply_script());
+    let (agent, store) = agent(&llm, Answer::new(Decision::Approve)).await;
+    store.insert(&old_flow()).await.unwrap();
+    let b = apply_browser();
+    *b.edit.lock().unwrap() = Some((store.clone(), "old".into()));
+
+    let r = agent.run(Arc::new(b), &apply_task()).await;
+
+    assert!(r.is_err(), "{r:?}");
+    let flow = store.get("old").await.unwrap().unwrap();
+    assert_eq!(flow.version, 2, "the other client's version stays");
+    assert_eq!(flow.vars, vec!["zip".to_string()]);
+}
+
 #[tokio::test]
 async fn flow_can_be_picked_by_name() {
     let llm = ScriptedLlm::new(&[]);
@@ -691,6 +753,31 @@ async fn approved_submit_without_a_visible_effect_is_never_retried() {
     assert_eq!(clicks, 1);
     assert_eq!(confirm.asked(), 1);
     assert!(store.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_approved_submit_that_errors_is_never_retried() {
+    // L19 / M4: the click may have gone through before the error; retrying could submit twice.
+    let mut script = apply_script();
+    script.push(("click", json!({"ref": "e3"})));
+    let llm = ScriptedLlm::new(&script);
+    let confirm = Answer::new(Decision::Approve);
+    let (agent, _) = agent(&llm, confirm.clone()).await;
+    let mut b = FakeBrowser::new("about:blank", vec![form(), thanks()]);
+    b.slow_click = Some("Submit application".into());
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &apply_task()).await.unwrap();
+    let RunStatus::Failed { reason } = r.status else {
+        panic!("{:?}", r.status)
+    };
+    assert!(reason.contains("may have run"), "{reason}");
+    let clicks = b
+        .acts()
+        .iter()
+        .filter(|a| matches!(a, Action::Click { .. }))
+        .count();
+    assert_eq!(clicks, 1);
+    assert_eq!(confirm.asked(), 1);
 }
 
 #[tokio::test]
@@ -970,6 +1057,43 @@ async fn heal_hook_is_usable_on_its_own() {
     assert_eq!(
         healed.step.action.target(),
         Some(&Locator::role("button", "Submit application").into())
+    );
+}
+
+#[tokio::test]
+async fn a_healed_fill_checks_its_value_on_the_new_element() {
+    // e2e heal on ats-v2: the stored ValueEquals named the old field, so a correct heal
+    // still failed its postcondition.
+    let llm = ScriptedLlm::new(&[("fill", json!({"ref": "e1", "value": "whatever"}))]);
+    let (agent, _) = agent(&llm, Answer::new(Decision::Approve)).await;
+    let heal = agent.heal_hook(&Task::new("t", "apply"));
+    let old = Locator::role("textbox", "E-mail address");
+    let req = HealRequest {
+        step_index: 0,
+        step: Step {
+            action: Action::Fill {
+                target: old.clone().into(),
+                value: "%email%".into(),
+            },
+            locators: vec![old.clone()],
+            postcondition: Some(Postcondition::ValueEquals {
+                target: old,
+                value: "%email%".into(),
+            }),
+            irreversible: false,
+            note: None,
+        },
+        snapshot: form(),
+        failed: None,
+        reason: "no locator matched".into(),
+    };
+    let healed = heal.heal(&req).await.unwrap().unwrap();
+    assert_eq!(
+        healed.step.postcondition,
+        Some(Postcondition::ValueEquals {
+            target: Locator::role("textbox", "Email"),
+            value: "%email%".into(),
+        })
     );
 }
 

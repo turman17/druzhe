@@ -356,6 +356,13 @@ impl Ui {
         let Some(p) = n.and_then(|n| lock(&self.pending).remove(&n)) else {
             return false;
         };
+        if p.reply.is_withdrawn() {
+            self.emit(
+                "confirmation_resolved",
+                json!({"id": id, "decision": "withdrawn"}),
+            );
+            return false;
+        }
         p.reply.respond(d);
         let decision = if d == Decision::Approve {
             "approve"
@@ -370,19 +377,25 @@ impl Ui {
         true
     }
 
-    /// The guard's own timeout already denied these; drop them from the list.
+    /// Drops what nobody waits for any more: the guard's own timeout already denied it, or
+    /// its run was stopped (withdrawn).
     fn expire_confirms(&self) {
         let timeout = Duration::from_secs(self.svc.config.guard.confirm_timeout_secs);
-        let expired: Vec<u64> = lock(&self.pending)
+        let gone: Vec<(u64, &str)> = lock(&self.pending)
             .iter()
-            .filter(|(_, p)| p.asked.elapsed() >= timeout)
-            .map(|(n, _)| *n)
+            .filter_map(|(n, p)| {
+                if p.reply.is_withdrawn() {
+                    Some((*n, "withdrawn"))
+                } else {
+                    (p.asked.elapsed() >= timeout).then_some((*n, "expired"))
+                }
+            })
             .collect();
-        for n in expired {
+        for (n, decision) in gone {
             if lock(&self.pending).remove(&n).is_some() {
                 self.emit(
                     "confirmation_resolved",
-                    json!({"id": format!("c-{n}"), "decision": "expired"}),
+                    json!({"id": format!("c-{n}"), "decision": decision}),
                 );
             }
         }
@@ -434,6 +447,8 @@ impl Ui {
         let connected = s["connected"] == true;
         let config = self.config().unwrap_or_else(|_| self.svc.config.clone());
         let mode = settings::connection_mode(&config);
+        // The relay starts with the process: a saved mode change applies after a restart.
+        let restart = config.chrome.mode != self.svc.config.chrome.mode;
         let ext_connected = s["relay"]["extension_connected"] == true;
         let pairing_required = mode == "extension" && !s["relay"].is_null() && !ext_connected;
         let status = match (connected, pairing_required) {
@@ -464,14 +479,18 @@ impl Ui {
                 "last_seen": s["relay"]["extension_last_seen"],
             })
         });
-        json!({
+        let mut v = json!({
             "mode": mode,
             "status": status,
             "chrome": chrome,
             "extension": extension,
             "pairing_required": pairing_required,
             "tabs": tabs,
-        })
+        });
+        if restart {
+            v["restart_required"] = json!(true);
+        }
+        v
     }
 
     fn vars_file(&self) -> PathBuf {
@@ -772,6 +791,7 @@ async fn screencast(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
 }
 
 async fn confirmations(State(ui): State<Arc<Ui>>) -> ApiResult {
+    ui.expire_confirms();
     let list: Vec<Value> = lock(&ui.pending).values().map(|p| p.view.clone()).collect();
     Ok(Json(json!(list)))
 }
@@ -1098,12 +1118,14 @@ async fn settings_get(State(ui): State<Arc<Ui>>) -> ApiResult {
     Ok(Json(settings::view(&ui.config()?)))
 }
 
-/// Saved to config.toml; the daemon picks the change up on its next start.
+/// Saved to config.toml and applied at once: every field here (providers, tiers,
+/// allowlist) is read per run or action.
 async fn settings_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
     let s: settings::Settings = parse(&body)?;
     let mut c = ui.config()?;
     settings::apply(&mut c, s).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     settings::save(&ui.svc.paths.config_file(), &c)?;
+    ui.svc.reload_config(c.clone());
     Ok(Json(settings::view(&c)))
 }
 

@@ -300,6 +300,11 @@ mod tests {
         Arc::new(s)
     }
 
+    /// Held by tests that fork and by the stale-socket test: on macOS a socket gets
+    /// FD_CLOEXEC only after it is created, so a child forked in between inherits the
+    /// listener and keeps the "stale" socket accepting connections.
+    static FORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn paths(name: &str) -> Paths {
         // Short base: Unix socket paths are limited to ~104 bytes on macOS.
         let dir = temp_dir(name);
@@ -386,6 +391,7 @@ mod tests {
     #[test]
     fn detached_children_have_no_controlling_terminal() {
         // L16: a detached daemon must not prompt on (or read from) the spawning shell.
+        let _forks = FORKS.blocking_lock();
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exec 3</dev/tty && echo tty || echo none"])
             .stdin(Stdio::null())
@@ -397,6 +403,7 @@ mod tests {
 
     #[test]
     fn alive_tracks_process_exit() {
+        let _forks = FORKS.blocking_lock();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -410,6 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_second_daemon_and_replaces_stale_socket() {
+        let _forks = FORKS.lock().await;
         let p = paths("twice");
         let live = bind(&p.socket()).await.unwrap();
         assert!(bind(&p.socket()).await.is_err());

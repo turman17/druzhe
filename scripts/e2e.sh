@@ -36,6 +36,68 @@ cargo test --locked --workspace -- --ignored
 # ---- bagent CLI scenarios (added by later tasks) ---------------------------------------
 # One block per scenario: run the CLI against "$FIXTURE_BASE_URL/<site>/" and assert the
 # outcome (confirmation page, published URL, captcha handover, banner dismissed).
+#
+# Learn -> replay -> heal with the `script` provider (no API key): `bagent run` learns flow
+# ats-cli on ats/, replays it with 0 LLM calls, then replays it on ats-v2/ (new ids and
+# labels), where the stored locator fails and the step heals. The form URL is the `form`
+# var, so the same flow runs on both pages.
+cargo build --locked -q -p bagent
+bagent="$PWD/target/debug/bagent"
+# Short: the daemon socket lives under it and must fit in sun_path.
+c=$(mktemp -d /tmp/bgc.XXXXXX)
+"$CHROME_PATH" --headless=new --no-sandbox --disable-gpu --no-first-run \
+  --remote-debugging-port=0 --user-data-dir="$c/profile" about:blank >/dev/null 2>&1 &
+cli_chrome=$!
+cli_cleanup() {
+  "$bagent" stop >/dev/null 2>&1 || true
+  kill "$cli_chrome" 2>/dev/null || true
+  wait "$cli_chrome" 2>/dev/null || true
+  rm -rf "$c"
+}
+trap 'cli_cleanup; kill "$server" 2>/dev/null || true' EXIT
+for _ in $(seq 100); do [ -s "$c/profile/DevToolsActivePort" ] && break; sleep 0.1; done
+[ -s "$c/profile/DevToolsActivePort" ] || { echo "e2e.sh: Chrome did not open a debug port" >&2; exit 1; }
+mkdir -p "$c/c" "$c/d" "$c/r"
+export BAGENT_CONFIG_DIR="$c/c" BAGENT_DATA_DIR="$c/d" BAGENT_RUNTIME_DIR="$c/r"
+cat >"$c/c/config.toml" <<EOF
+[chrome]
+mode = "direct"
+user_data_dir = "$c/profile"
+overlay = false
+[providers.fake]
+kind = "script"
+script = "$c/script.json"
+[tiers]
+top = "fake/claude-opus-5-5"
+cheap = "fake/claude-haiku-5-5"
+EOF
+echo "first_name = { value = \"Ada\", origins = [\"$FIXTURE_BASE_URL\"] }" >"$c/c/profile.toml"
+# Each run reads the script from the top. Learn uses replies 1-2. Heal asks the executor:
+# 1 (a plan) and 2 (no "First Name" on ats-v2) fail on the cheap tier, 3 heals on top.
+cat >"$c/script.json" <<'EOF'
+[{"tool": "plan", "args": {"steps": ["Fill the first name"]}},
+ {"tool": "fill", "args": {"ref": "@First Name", "value": "{{profile.first_name}}"}},
+ {"tool": "fill", "args": {"ref": "@Given name", "value": "{{profile.first_name}}"}}]
+EOF
+cli_run() { # <site> <python assertion on d (the run summary)> <label>
+  local url="$FIXTURE_BASE_URL/$1/"
+  "$bagent" --json run "fill the first name at $url" --flow ats-cli --var "form=$url" \
+    --no-overlay >"$c/out.jsonl" || true
+  python3 - "$c/out.jsonl" "$2" "$3" <<'PY' || { cat "$c/out.jsonl" >&2; exit 1; }
+import json, sys
+last = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+d = last.get("data") or {}
+if not (last.get("success") and eval(sys.argv[2])):
+    sys.exit(f"e2e.sh: {sys.argv[3]}: {last}")
+PY
+  echo "→ cli $3 ok"
+}
+cli_run ats 'd["status"] == "done" and d["flow_action"] == "saved" and d["llm_calls"] == 2' learn
+cli_run ats 'd["status"] == "done" and d["replayed"] and d["llm_calls"] == 0' replay
+cli_run ats-v2 'd["status"] == "done" and d["replayed"] and d["llm_calls"] > 0' "heal on ats-v2"
+cli_cleanup
+trap 'kill "$server" 2>/dev/null || true' EXIT
+unset BAGENT_CONFIG_DIR BAGENT_DATA_DIR BAGENT_RUNTIME_DIR
 # ---- end bagent CLI scenarios ----------------------------------------------------------
 
 # ---- host mode (opt-in: HOST_E2E=1; spends Claude subscription tokens) -------------------

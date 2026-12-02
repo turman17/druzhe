@@ -25,6 +25,15 @@ fn temp_dir(name: &str) -> PathBuf {
     d
 }
 
+/// Points the daemon at `chrome`'s profile: `attach` takes no `ws_url` (H1), so it finds
+/// this Chrome the way it finds the user's own.
+fn chrome_config(chrome: &Chrome, extra: &str) -> String {
+    format!(
+        "[chrome]\nmode = \"direct\"\nuser_data_dir = {:?}\n{extra}",
+        chrome.user_data_dir().display().to_string()
+    )
+}
+
 fn command(dir: &std::path::Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_bagent"));
     cmd.arg("mcp")
@@ -148,6 +157,7 @@ async fn snapshot_act_and_save_against_chrome() {
     let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
     let chrome = Chrome::launch(&bin, true).await.unwrap();
     let dir = temp_dir("cft");
+    std::fs::write(dir.join("c/config.toml"), chrome_config(&chrome, "")).unwrap();
     let approver = Approver::default();
     let c = approver
         .clone()
@@ -155,7 +165,7 @@ async fn snapshot_act_and_save_against_chrome() {
         .await
         .unwrap();
 
-    let r = call(&c, "attach", json!({"ws_url": chrome.ws_url()})).await;
+    let r = call(&c, "attach", json!({})).await;
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
     // Over http: the guard refuses `data:` and other non-http(s) URLs.
     let page = serve_html(
@@ -213,9 +223,12 @@ async fn config_upload_dirs_allow_uploads_and_the_confirm_names_the_file() {
     std::fs::write(files.join("resume.pdf"), b"%PDF-1.4 test").unwrap();
     std::fs::write(
         dir.join("c/config.toml"),
-        format!(
-            "[chrome]\nmode = \"direct\"\n[guard]\nupload_dirs = [{:?}]\n",
-            files.display().to_string()
+        chrome_config(
+            &chrome,
+            &format!(
+                "[guard]\nupload_dirs = [{:?}]\n",
+                files.display().to_string()
+            ),
         ),
     )
     .unwrap();
@@ -225,7 +238,7 @@ async fn config_upload_dirs_allow_uploads_and_the_confirm_names_the_file() {
         .serve(TokioChildProcess::new(command(&dir)).unwrap())
         .await
         .unwrap();
-    let r = call(&c, "attach", json!({"ws_url": chrome.ws_url()})).await;
+    let r = call(&c, "attach", json!({})).await;
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
     let page = serve_html(
         "<title>t</title><label>CV <input type=file id=cv \

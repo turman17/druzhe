@@ -187,8 +187,8 @@ impl Ext {
     }
 }
 
-/// Pairs a fresh extension and returns the token, leaving the connection active.
-async fn pair(s: &Setup) -> (Ext, String) {
+/// Pairs a fresh extension without confirming the code in its popup: it never answers.
+async fn pair_unconfirmed(s: &Setup) -> (Ext, String) {
     let mut ext = connect(s.relay.local_addr(), EXT).await;
     ext.hello().await;
     let pair = ext.recv().await.unwrap();
@@ -198,6 +198,22 @@ async fn pair(s: &Setup) -> (Ext, String) {
     let token = paired["token"].as_str().unwrap().to_string();
     ext.ready().await;
     (ext, token)
+}
+
+/// Pairs a fresh extension and returns the token, leaving the connection active. The
+/// extension acks with a pong, as it does once the user confirmed the code.
+async fn pair(s: &Setup) -> (Ext, String) {
+    let (mut ext, token) = pair_unconfirmed(s).await;
+    ext.send(json!({"type": "pong"})).await;
+    (ext, token)
+}
+
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Pairs, then reconnects with the token like a restarted extension.
@@ -329,6 +345,32 @@ async fn no_repairing_while_a_token_exists() {
     other.hello().await;
     assert_eq!(other.recv().await, None, "no pair code offered");
     assert_eq!(s.confirm.codes.lock().unwrap().len(), 1);
+    assert!(
+        std::fs::read_to_string(&s.token_path)
+            .unwrap()
+            .contains(&token)
+    );
+}
+
+#[tokio::test]
+async fn a_token_the_extension_never_confirmed_is_dropped_on_close() {
+    // L17: otherwise re-pairing is refused until `bagent unpair`.
+    let s = setup("unconfirmed").await;
+    let (ext, _) = pair_unconfirmed(&s).await;
+    drop(ext);
+    eventually("token not dropped", || !s.token_path.exists()).await;
+    let (_ext, _) = pair(&s).await;
+    assert_eq!(s.confirm.codes.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_confirmed_token_survives_the_socket_closing() {
+    let s = setup("confirmed").await;
+    let (ext, token) = pair(&s).await;
+    // The daemon reads the pong before the close.
+    drop(ext);
+    eventually("still connected", || !s.relay.is_connected()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         std::fs::read_to_string(&s.token_path)
             .unwrap()

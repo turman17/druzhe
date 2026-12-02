@@ -11,11 +11,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{
-    derive_postcondition, locators_for, template, url_pattern, vars_used, with_target,
+    derive_postcondition, locators_for, new_id, template, unix_now, url_pattern, vars_used,
+    with_target,
 };
 use bagent_core::{
     ActOutcome, Action, Confirm, ConfirmRequest, Decision, Flow, Locator, Postcondition, Snapshot,
@@ -546,12 +547,7 @@ impl Mcp {
         if let Some(r) = cur.as_ref() {
             bail!("already recording to {}", r.path().display());
         }
-        let name = a.name.unwrap_or_else(|| {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            format!("mcp-{secs}")
-        });
+        let name = a.name.unwrap_or_else(|| format!("mcp-{}", unix_now()));
         let r = self.live.record(&name)?;
         let out = json!({"recording": true, "path": r.path()}).to_string();
         *cur = Some(r);
@@ -569,18 +565,8 @@ impl Mcp {
         Ok(json!({"path": path}).to_string())
     }
 
-    async fn find_flow(&self, name: &str) -> Result<Flow> {
-        if let Some(f) = self.store.by_name(name).await? {
-            return Ok(f);
-        }
-        self.store
-            .get(name)
-            .await?
-            .ok_or_else(|| anyhow!("no flow named {name:?}"))
-    }
-
     async fn do_flow_heal(&self, a: FlowHealArgs) -> Result<String> {
-        let flow = self.find_flow(&a.name).await?;
+        let flow = self.svc.flow(&a.name).await?;
         if flow.version != a.version {
             bail!(
                 "flow {:?} is at version {}, not {}; run flow_run again",
@@ -846,32 +832,6 @@ fn tab_list(tabs: &Value, current: Option<&str>) -> String {
         })
         .unwrap_or_default();
     wrap_untrusted("tabs", &lines.join("\n"))
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-/// `slug-<hex nanos>`, like the standalone agent's flow ids.
-fn new_id(name: &str) -> String {
-    let slug: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{slug}-{nanos:x}")
 }
 
 /// What the user sees in the elicitation form.
@@ -1262,7 +1222,7 @@ mod tests {
         // only the old flag keeps the confirmation.
         let mut steps = f.steps.clone();
         steps[1].irreversible = true;
-        m.store.patch(&f.id, steps).await.unwrap();
+        m.store.patch_if(&f.id, f.version, steps).await.unwrap();
         let f = m.store.by_name("f").await.unwrap().unwrap();
         let neutral = ActArgs {
             action: "click".into(),

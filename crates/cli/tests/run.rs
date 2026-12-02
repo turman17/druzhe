@@ -82,6 +82,38 @@ async fn named_flow_and_cli_tier_override() {
 }
 
 #[tokio::test]
+async fn a_run_uses_the_tiers_saved_since_start() {
+    // M5: tiers changed from the dashboard apply to the next run.
+    let h = Harness::start("live-tiers", fake_config(&script())).await;
+    let mut c = h.svc.live_config();
+    c.tiers.cheap = Some("fake/claude-sonnet-5-5".into());
+    h.svc.reload_config(c);
+    let (_, events) = h.run(run_args(TASK)).await;
+    let fill = events
+        .iter()
+        .find(|e| e["kind"] == "step" && e["tier"] == "top+cheap");
+    assert_eq!(fill.unwrap()["model"], "claude-opus-5-5+claude-sonnet-5-5");
+}
+
+#[tokio::test]
+async fn a_configured_vision_tier_is_tried_last() {
+    // M9: with [tiers] vision set, a step cheap and top cannot do goes to the vision tier,
+    // which needs a screenshot of the tab (a fake page has none).
+    let cannot = json!({"tool": "cannot", "args": {"reason": "no idea"}});
+    let script = json!([
+        {"tool": "plan", "args": {"steps": ["Find the hidden button"]}},
+        cannot, cannot, cannot, cannot,
+    ]);
+    let mut c = fake_config(&script);
+    c.tiers.vision = Some("fake/claude-opus-5-5".into());
+    let h = Harness::start("vision", c).await;
+    let (resp, _) = h.run(run_args(TASK)).await;
+    let d = resp.data.unwrap();
+    assert_eq!(d["status"], "failed", "{d}");
+    assert!(d["reason"].as_str().unwrap().contains("screenshot"), "{d}");
+}
+
+#[tokio::test]
 async fn missing_provider_is_a_clear_error() {
     let h = Harness::start("noprov", bagent::config::Config::default()).await;
     let (resp, _) = h.run(run_args(TASK)).await;
@@ -128,6 +160,27 @@ async fn every_run_is_logged_with_its_full_usage() {
     assert_eq!(lines[1]["run_id"], second.data.unwrap()["run_id"]);
     assert_eq!(lines[1]["llm_calls"], 0);
     assert!(lines[1]["flow_run_id"].is_i64(), "{}", lines[1]);
+}
+
+#[tokio::test]
+async fn a_run_that_errors_still_logs_its_usage() {
+    // M7: the planner's spend reaches the usage log even when the tab dies mid-run.
+    let h = Harness::start("errlog", fake_config(&script())).await;
+    *h.browser.snapshots_left.lock().unwrap() = Some(1);
+    let (resp, _) = h.run(run_args(TASK)).await;
+    assert!(!resp.success, "{resp:?}");
+    assert!(resp.error.unwrap().contains("tab crashed"));
+    let log = std::fs::read_to_string(h.paths.agent_runs()).unwrap();
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert_eq!(lines[0]["status"], "error");
+    assert_eq!(lines[0]["llm_calls"], 1);
+    assert_eq!(lines[0]["input_tokens"], 1000);
+    assert_eq!(lines[0]["output_tokens"], 50);
+    assert!(lines[0]["cost_usd"].as_f64().unwrap() > 0.0, "{}", lines[0]);
 }
 
 #[tokio::test]

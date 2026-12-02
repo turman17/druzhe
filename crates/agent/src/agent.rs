@@ -202,6 +202,13 @@ impl Agent {
         task: &Task,
     ) -> Result<RunReport, AgentError> {
         let task_id = new_id(&task.name);
+        // Read before acting: a version saved meanwhile (dashboard edit, another run) is
+        // never overwritten by this run's recording.
+        let existing = self
+            .store
+            .by_name(&task.name)
+            .await?
+            .map(|f| (f.id, f.version));
         let g = self
             .guard
             .clone()
@@ -265,7 +272,7 @@ impl Agent {
         }
 
         let flow_id = if self.brain.opts.save_flows {
-            Some(self.save(task, &start_url, &steps).await?)
+            Some(self.save(task, &start_url, &steps, existing).await?)
         } else {
             None
         };
@@ -331,24 +338,31 @@ impl Agent {
         })
     }
 
-    /// Saves a new flow, or a new version of the flow already stored under the task's name.
+    /// Saves a new flow, or a new version of `existing` (the `(id, version)` stored under the
+    /// task's name when the run started) with this run's vars and URL pattern. A version saved
+    /// since then is a `VersionConflict`, and nothing is written.
     async fn save(
         &self,
         task: &Task,
         start_url: &str,
         steps: &[Step],
+        existing: Option<(String, u32)>,
     ) -> Result<String, AgentError> {
-        if let Some(existing) = self.store.by_name(&task.name).await? {
-            self.store.patch(&existing.id, steps.to_vec()).await?;
-            return Ok(existing.id);
+        let patterns = vec![template(&url_pattern(start_url), &task.params)];
+        let vars = vars_used(&steps, &task.params);
+        if let Some((id, version)) = existing {
+            self.store
+                .replace_if(&id, version, steps.to_vec(), &patterns, &vars)
+                .await?;
+            return Ok(id);
         }
         let now = unix_now();
         let flow = Flow {
             id: new_id(&task.name),
             name: task.name.clone(),
             version: 1,
-            url_patterns: vec![template(&url_pattern(start_url), &task.params)],
-            vars: vars_used(&steps, &task.params),
+            url_patterns: patterns,
+            vars,
             steps: steps.to_vec(),
             created_at: now,
             updated_at: now,
@@ -517,6 +531,7 @@ impl Brain {
                     irreversible: false,
                     note: None,
                 };
+                let named = irreversible_reason(&probe, last.as_ref(), Some(&before)).is_some();
                 // The guard judges the live element and asks; the recorded flag also keeps
                 // what the snapshot names say, so replay asks at least as often.
                 let gated = match g.act_judged(&fill_params(&action, &task.params)).await {
@@ -524,14 +539,24 @@ impl Brain {
                     Err(_) if g.user_denied() => {
                         return Ok(StepOut::Stop(RunStatus::Denied { step: i }));
                     }
+                    // An error after dispatch (e.g. a settle timeout) does not mean it did not
+                    // run; repeating a submit could submit or pay twice. The guard says so for
+                    // actions the user approved; the snapshot names for the rest.
+                    Err(e) if e.may_have_run() || (named && !matches!(e, Error::Denied(_))) => {
+                        return Ok(StepOut::Stop(RunStatus::Failed {
+                            reason: format!(
+                                "step {label}: the irreversible action failed ({e}) but may have \
+                                 run; not retried"
+                            ),
+                        }));
+                    }
                     Err(e @ Error::Denied(_)) => return Err(e),
                     Err(e) => {
                         feedback = Some(format!("the action failed: {e}"));
                         continue;
                     }
                 };
-                let irreversible = gated.is_some()
-                    || irreversible_reason(&probe, last.as_ref(), Some(&before)).is_some();
+                let irreversible = gated.is_some() || named;
                 // What has focus for a later Enter/Space, with its role even when unnamed.
                 let mut focus = probe;
                 focus.locators.extend(info.as_ref().map(|i| Locator {
@@ -666,9 +691,19 @@ impl HealHook for AgentHeal {
                     (Some(_), Some(_)) => with_target(&req.step.action, locators.first()),
                     _ => template(&with_target(&action, locators.first()), &self.task.params),
                 };
+                // A check on the old element (a fill's ValueEquals) follows it to the new one.
+                let postcondition = match locators.first() {
+                    Some(to) => req
+                        .step
+                        .postcondition
+                        .clone()
+                        .map(|p| retarget(p, &own_locators(&req.step), to)),
+                    None => req.step.postcondition.clone(),
+                };
                 let mut step = Step {
                     action: new_action,
                     locators,
+                    postcondition,
                     ..req.step.clone()
                 };
                 let probe = Step {
@@ -694,6 +729,38 @@ impl HealHook for AgentHeal {
     }
 }
 
+/// The locators a step finds its element by: its list, else the action's own locator.
+fn own_locators(step: &Step) -> Vec<Locator> {
+    match step.action.target() {
+        Some(Target::Locator(l)) if step.locators.is_empty() => vec![l.clone()],
+        _ => step.locators.clone(),
+    }
+}
+
+/// `p` with every locator in `from` replaced by `to`.
+fn retarget(p: Postcondition, from: &[Locator], to: &Locator) -> Postcondition {
+    let swap = |l: Locator| if from.contains(&l) { to.clone() } else { l };
+    match p {
+        Postcondition::ElementPresent(l) => Postcondition::ElementPresent(swap(l)),
+        Postcondition::ElementAbsent(l) => Postcondition::ElementAbsent(swap(l)),
+        Postcondition::TextContains { target, text } => Postcondition::TextContains {
+            target: target.map(swap),
+            text,
+        },
+        Postcondition::ValueEquals { target, value } => Postcondition::ValueEquals {
+            target: swap(target),
+            value,
+        },
+        Postcondition::Any(ps) => {
+            Postcondition::Any(ps.into_iter().map(|p| retarget(p, from, to)).collect())
+        }
+        Postcondition::All(ps) => {
+            Postcondition::All(ps.into_iter().map(|p| retarget(p, from, to)).collect())
+        }
+        p @ Postcondition::UrlMatches(_) => p,
+    }
+}
+
 /// Maps a guard refusal to a run status: captcha -> handover, allowlist/vault -> blocked.
 fn stop_for(g: &Guarded, e: Error) -> Result<RunStatus, AgentError> {
     if let Some(kind) = g.captcha() {
@@ -714,7 +781,8 @@ fn interactive() -> SnapshotOpts {
     }
 }
 
-fn unix_now() -> i64 {
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
@@ -722,7 +790,7 @@ fn unix_now() -> i64 {
 }
 
 /// `slug-<hex nanos>`: unique enough for one user's flows and task ids.
-fn new_id(name: &str) -> String {
+pub fn new_id(name: &str) -> String {
     let slug: String = name
         .chars()
         .map(|c| {

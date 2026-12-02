@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -194,10 +194,7 @@ pub fn write_report(dir: &Path, date: &str, rows: &[BenchRow]) -> Result<(PathBu
 
 /// Today's UTC date as `YYYY-MM-DD`.
 pub fn today() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    date_from_days((secs / 86_400) as i64)
+    date_from_days(bagent_agent::unix_now() / 86_400)
 }
 
 /// Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).

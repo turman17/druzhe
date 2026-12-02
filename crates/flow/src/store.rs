@@ -156,15 +156,11 @@ impl FlowStore {
         Ok(out)
     }
 
-    /// Replaces the steps as a new version; the previous version stays readable.
-    pub async fn patch(&self, id: &str, steps: Vec<Step>) -> Result<Flow> {
-        self.bump(id, None, &steps, None).await
-    }
-
-    /// Like `patch`, but only if the flow is still at `expected`; a concurrent edit or
-    /// patch gives `VersionConflict` and nothing is written.
+    /// Replaces the steps as a new version if the flow is still at `expected`; the previous
+    /// version stays readable. A concurrent edit or patch gives `VersionConflict` and nothing
+    /// is written.
     pub async fn patch_if(&self, id: &str, expected: u32, steps: Vec<Step>) -> Result<Flow> {
-        self.bump(id, Some(expected), &steps, None).await
+        self.bump(id, expected, &steps, None).await
     }
 
     /// `patch_if` that also replaces the URL patterns and vars, for re-recording a flow whose
@@ -177,35 +173,27 @@ impl FlowStore {
         url_patterns: &[String],
         vars: &[String],
     ) -> Result<Flow> {
-        self.bump(id, Some(expected), &steps, Some((url_patterns, vars)))
+        self.bump(id, expected, &steps, Some((url_patterns, vars)))
             .await
     }
 
     async fn bump(
         &self,
         id: &str,
-        expected: Option<u32>,
+        expected: u32,
         steps: &[Step],
         meta: Option<(&[String], &[String])>,
     ) -> Result<Flow> {
         let mut tx = self.pool.begin().await?;
         // The bump is the transaction's first statement, so it takes the write lock at once:
         // no read-then-write race between concurrent patches.
-        let version: Option<u32> = match expected {
-            None => sqlx::query_scalar(
-                "UPDATE flows SET version = version + 1, updated_at = MAX(updated_at, ?)
-                 WHERE id = ? RETURNING version",
-            )
-            .bind(now())
-            .bind(id),
-            Some(v) => sqlx::query_scalar(
-                "UPDATE flows SET version = version + 1, updated_at = MAX(updated_at, ?)
-                 WHERE id = ? AND version = ? RETURNING version",
-            )
-            .bind(now())
-            .bind(id)
-            .bind(v),
-        }
+        let version: Option<u32> = sqlx::query_scalar(
+            "UPDATE flows SET version = version + 1, updated_at = MAX(updated_at, ?)
+             WHERE id = ? AND version = ? RETURNING version",
+        )
+        .bind(now())
+        .bind(id)
+        .bind(expected)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(version) = version else {
@@ -213,12 +201,12 @@ impl FlowStore {
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
-            return Err(match (exists, expected) {
-                (Some(_), Some(expected)) => StoreError::VersionConflict {
+            return Err(match exists {
+                Some(_) => StoreError::VersionConflict {
                     id: id.into(),
                     expected,
                 },
-                _ => StoreError::NotFound(id.into()),
+                None => StoreError::NotFound(id.into()),
             });
         };
         if let Some((patterns, vars)) = meta {
@@ -516,7 +504,7 @@ mod tests {
         let s = store().await;
         let f = flow("f1", "apply", &[]);
         s.insert(&f).await.unwrap();
-        let patched = s.patch("f1", vec![step("#c")]).await.unwrap();
+        let patched = s.patch_if("f1", 1, vec![step("#c")]).await.unwrap();
         assert_eq!(patched.version, 2);
         assert_eq!(patched.steps, vec![step("#c")]);
         assert!(patched.updated_at >= f.updated_at);
@@ -531,7 +519,7 @@ mod tests {
     async fn patch_missing_flow_is_not_found() {
         let s = store().await;
         assert!(matches!(
-            s.patch("nope", vec![]).await,
+            s.patch_if("nope", 1, vec![]).await,
             Err(StoreError::NotFound(_))
         ));
     }
@@ -541,7 +529,7 @@ mod tests {
         let s = store().await;
         let f = flow("f1", "apply", &[]);
         s.insert(&f).await.unwrap();
-        s.patch("f1", vec![step("#b")]).await.unwrap();
+        s.patch_if("f1", 1, vec![step("#b")]).await.unwrap();
         assert!(matches!(
             s.patch_if("f1", 1, vec![step("#c")]).await,
             Err(StoreError::VersionConflict { expected: 1, .. })
@@ -576,7 +564,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_patches_each_get_a_version() {
+    async fn concurrent_patches_of_one_version_let_exactly_one_win() {
         let dir = std::env::temp_dir().join(format!("bagent-flow-cc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let url = format!("sqlite://{}", dir.join("flows.db").display());
@@ -585,13 +573,18 @@ mod tests {
         let tasks: Vec<_> = (0..8)
             .map(|i| {
                 let s = s.clone();
-                tokio::spawn(async move { s.patch("f1", vec![step(&format!("#{i}"))]).await })
+                tokio::spawn(async move { s.patch_if("f1", 1, vec![step(&format!("#{i}"))]).await })
             })
             .collect();
+        let mut won = 0;
         for t in tasks {
-            t.await.unwrap().unwrap();
+            match t.await.unwrap() {
+                Ok(_) => won += 1,
+                Err(e) => assert!(matches!(e, StoreError::VersionConflict { .. }), "{e}"),
+            }
         }
-        assert_eq!(s.get("f1").await.unwrap().unwrap().version, 9);
+        assert_eq!(won, 1);
+        assert_eq!(s.get("f1").await.unwrap().unwrap().version, 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -668,7 +661,10 @@ mod tests {
         let a = store().await;
         let f = flow("f1", "apply", &["https://x.test/*"]);
         a.insert(&f).await.unwrap();
-        let patched = a.patch("f1", vec![step("#c"), step("#d")]).await.unwrap();
+        let patched = a
+            .patch_if("f1", 1, vec![step("#c"), step("#d")])
+            .await
+            .unwrap();
         let json = a.export_json("f1").await.unwrap();
         assert_eq!(serde_json::from_str::<Flow>(&json).unwrap(), patched);
 
