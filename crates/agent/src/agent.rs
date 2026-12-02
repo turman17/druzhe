@@ -531,6 +531,7 @@ impl Brain {
                     irreversible: false,
                     note: None,
                 };
+                let named = irreversible_reason(&probe, last.as_ref(), Some(&before)).is_some();
                 // The guard judges the live element and asks; the recorded flag also keeps
                 // what the snapshot names say, so replay asks at least as often.
                 let gated = match g.act_judged(&fill_params(&action, &task.params)).await {
@@ -539,13 +540,22 @@ impl Brain {
                         return Ok(StepOut::Stop(RunStatus::Denied { step: i }));
                     }
                     Err(e @ Error::Denied(_)) => return Err(e),
+                    // An error after dispatch (e.g. a settle timeout) does not mean it did not
+                    // run; repeating a submit could submit or pay twice.
+                    Err(e) if named => {
+                        return Ok(StepOut::Stop(RunStatus::Failed {
+                            reason: format!(
+                                "step {label}: the irreversible action failed ({e}) but may have \
+                                 run; not retried"
+                            ),
+                        }));
+                    }
                     Err(e) => {
                         feedback = Some(format!("the action failed: {e}"));
                         continue;
                     }
                 };
-                let irreversible = gated.is_some()
-                    || irreversible_reason(&probe, last.as_ref(), Some(&before)).is_some();
+                let irreversible = gated.is_some() || named;
                 // What has focus for a later Enter/Space, with its role even when unnamed.
                 let mut focus = probe;
                 focus.locators.extend(info.as_ref().map(|i| Locator {

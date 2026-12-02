@@ -171,6 +171,8 @@ struct FakeBrowser {
     focus: Mutex<Option<Element>>,
     /// On the first action, another client saves a new version of this flow.
     edit: Mutex<Option<(FlowStore, String)>>,
+    /// Clicks on this element are dispatched, then time out waiting for the page to settle.
+    slow_click: Option<String>,
 }
 
 impl FakeBrowser {
@@ -185,6 +187,7 @@ impl FakeBrowser {
             acts: Mutex::default(),
             focus: Mutex::default(),
             edit: Mutex::default(),
+            slow_click: None,
         }
     }
     /// The live element: the ref's snapshot entry, or the ref a locator matches.
@@ -275,6 +278,9 @@ impl Browser for FakeBrowser {
                 let n = self.name_of(target);
                 if let Some(to) = self.clicks.get(&n) {
                     *self.url.lock().unwrap() = to.clone();
+                }
+                if self.slow_click.as_ref() == Some(&n) {
+                    return Err(bagent_core::Error::Timeout("settle".into()));
                 }
             }
             Action::Press { key } if key == "Enter" => {
@@ -747,6 +753,31 @@ async fn approved_submit_without_a_visible_effect_is_never_retried() {
     assert_eq!(clicks, 1);
     assert_eq!(confirm.asked(), 1);
     assert!(store.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_approved_submit_that_errors_is_never_retried() {
+    // L19 / M4: the click may have gone through before the error; retrying could submit twice.
+    let mut script = apply_script();
+    script.push(("click", json!({"ref": "e3"})));
+    let llm = ScriptedLlm::new(&script);
+    let confirm = Answer::new(Decision::Approve);
+    let (agent, _) = agent(&llm, confirm.clone()).await;
+    let mut b = FakeBrowser::new("about:blank", vec![form(), thanks()]);
+    b.slow_click = Some("Submit application".into());
+    let b = Arc::new(b);
+    let r = agent.run(b.clone(), &apply_task()).await.unwrap();
+    let RunStatus::Failed { reason } = r.status else {
+        panic!("{:?}", r.status)
+    };
+    assert!(reason.contains("may have run"), "{reason}");
+    let clicks = b
+        .acts()
+        .iter()
+        .filter(|a| matches!(a, Action::Click { .. }))
+        .count();
+    assert_eq!(clicks, 1);
+    assert_eq!(confirm.asked(), 1);
 }
 
 #[tokio::test]
