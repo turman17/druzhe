@@ -50,7 +50,7 @@ use crate::daemon::{self, Client};
 use crate::fetchira::Fetchira;
 use crate::lock;
 use crate::record::{Live, Recording};
-use crate::service::{AttachArgs as SvcAttach, HOST_ID_PREFIX, Service};
+use crate::service::{AttachArgs as SvcAttach, CAPTCHA_HINT, HOST_ID_PREFIX, Service};
 
 /// Default cap for `read`, to keep host context small.
 const READ_MAX_CHARS: usize = 20_000;
@@ -64,7 +64,8 @@ Successful acts are recorded: call flow_save to keep them as a replayable flow. 
 Tabs: open your own tab with tab_open for each new site; use the user's tabs only when tabs \
 lists them as allowed. For open-ended requests (find, check, list), gather what you find, \
 report it, and ask the user which items to act on before starting any. To find where to go, \
-use web_search or a search-engine tab.";
+use web_search or a search-engine tab. On a CAPTCHA or any human check, call wait_for_user; \
+never try to solve it.";
 
 /// What this MCP session did: the page the host last saw, and the recorded steps.
 #[derive(Default)]
@@ -233,6 +234,14 @@ pub struct WaitArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct WaitForUserArgs {
+    /// What the user has to do, shown to them; default: solve the check on the site.
+    pub reason: Option<String>,
+    /// How long to wait, in seconds (default 300, at most 1800).
+    pub timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct FlowRunArgs {
     pub name: String,
     #[serde(default)]
@@ -392,9 +401,7 @@ fn diff_body(prev: &Snapshot, cur: &Snapshot, head: &str, same: &str) -> String 
 fn page_block(s: &Snapshot, body: &str) -> String {
     let mut out = String::new();
     if let Some(kind) = detect_captcha(s) {
-        out.push_str(&format!(
-            "captcha detected ({kind:?}): hand over to the user, do not try to solve it\n"
-        ));
+        out.push_str(&format!("{CAPTCHA_HINT} ({kind:?})\n"));
     }
     let text = format!("title: {}\nrefs: {}\n{body}", s.title, s.refs.len());
     out.push_str(&wrap_untrusted(&s.url, &text));
@@ -665,6 +672,26 @@ impl Mcp {
         Ok(wrap_untrusted(&url, &text))
     }
 
+    async fn do_wait_for_user(&self, a: WaitForUserArgs) -> Result<String> {
+        let timeout = Duration::from_secs(a.timeout_s.unwrap_or(300).clamp(1, 1800));
+        let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let task_id = format!("act:{HOST_ID_PREFIX}{n}");
+        let solved = self
+            .svc
+            .handover(a.reason.as_deref(), timeout, &task_id)
+            .await?;
+        // The page has changed under the host: its refs are void.
+        self.forget_page();
+        Ok(if solved {
+            "solved, continue: take a new snapshot".into()
+        } else {
+            format!(
+                "timed out after {}s: the user did not finish the check; ask them in chat",
+                timeout.as_secs()
+            )
+        })
+    }
+
     async fn do_flow_list(&self) -> Result<String> {
         let v: Value = self.call(Command::FlowList).await?;
         Ok(v["flows"].to_string())
@@ -925,6 +952,16 @@ impl Mcp {
     async fn wait(&self, Parameters(a): Parameters<WaitArgs>) -> Result<String, String> {
         let r = async { self.do_act(Action::Wait { cond: a.cond()? }).await }.await;
         to_tool(r)
+    }
+
+    #[tool(
+        description = "On a CAPTCHA or other human check: notify the user, bring the tab to the front and wait until they solve it. Never solve it yourself."
+    )]
+    async fn wait_for_user(
+        &self,
+        Parameters(a): Parameters<WaitForUserArgs>,
+    ) -> Result<String, String> {
+        to_tool(self.do_wait_for_user(a).await)
     }
 
     #[tool(description = "Saved flows.")]
@@ -1203,7 +1240,7 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
 mod tests {
     use super::*;
     use crate::service::Parts;
-    use crate::testkit::{FakeBrowser, Fixed, temp_dir};
+    use crate::testkit::{FakeBrowser, Fixed, audit_lines, temp_dir};
     use bagent_core::Ref;
     use bagent_guard::{AuditLog, Vault};
     use std::sync::atomic::AtomicUsize;
@@ -1696,12 +1733,58 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        for t in ["tabs", "tab_open", "tab_switch", "tab_close"] {
+        for t in [
+            "tabs",
+            "tab_open",
+            "tab_switch",
+            "tab_close",
+            "wait_for_user",
+        ] {
             assert!(names.iter().any(|n| n == t), "{t} missing: {names:?}");
         }
-        for rule in ["tab_open", "allowed", "report it", "web_search"] {
+        for rule in [
+            "tab_open",
+            "allowed",
+            "report it",
+            "web_search",
+            "call wait_for_user; never try to solve it",
+        ] {
             assert!(INSTRUCTIONS.contains(rule), "{rule}");
         }
+    }
+
+    #[tokio::test]
+    async fn wait_for_user_returns_once_the_user_solved_the_captcha() {
+        let (m, fake) = mcp("mcp-wait-user", Decision::Deny).await;
+        fake.captcha.store(true, Ordering::SeqCst);
+        let page = m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        assert!(
+            page.starts_with("captcha detected: call wait_for_user, the user is being notified"),
+            "{page}"
+        );
+        let attention = m.svc.attention();
+        attention.set_poll(Duration::from_millis(10));
+        let mut events = attention.subscribe();
+        let solve = async {
+            let (name, item) = events.recv().await.unwrap();
+            assert_eq!(
+                (name, item["kind"].as_str()),
+                ("attention", Some("captcha"))
+            );
+            assert_eq!(item["site"], "shop.test");
+            fake.captcha.store(false, Ordering::SeqCst);
+        };
+        let (r, ()) = tokio::join!(m.do_wait_for_user(WaitForUserArgs::default()), solve);
+        assert_eq!(r.unwrap(), "solved, continue: take a new snapshot");
+        assert!(lock(&m.session).last.is_none(), "the old page is forgotten");
+        let tools: Vec<_> = audit_lines(&m.svc.paths.audit_log())
+            .iter()
+            .filter_map(|l| l["tool"].as_str().map(String::from))
+            .collect();
+        assert!(
+            tools.ends_with(&["handover".into(), "handover_done".into()]),
+            "{tools:?}"
+        );
     }
 
     #[tokio::test]

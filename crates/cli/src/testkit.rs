@@ -19,6 +19,8 @@ pub struct FakeBrowser {
     pub acts: Mutex<Vec<Action>>,
     pub snapshots: AtomicUsize,
     pub url: Mutex<String>,
+    /// Snapshots show a reCAPTCHA widget while set.
+    pub captcha: std::sync::atomic::AtomicBool,
 }
 
 impl FakeBrowser {
@@ -49,7 +51,11 @@ pub fn page_snapshot(url: &str) -> Snapshot {
 impl Browser for FakeBrowser {
     async fn snapshot(&self, _: &SnapshotOpts) -> Result<Snapshot> {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
-        Ok(page_snapshot(&lock(&self.url)))
+        let mut s = page_snapshot(&lock(&self.url));
+        if self.captcha.load(Ordering::SeqCst) {
+            s.text.push_str("\n- iframe \"reCAPTCHA\" [ref=e3]");
+        }
+        Ok(s)
     }
     async fn act(&self, a: &Action) -> Result<ActOutcome> {
         lock(&self.acts).push(a.clone());

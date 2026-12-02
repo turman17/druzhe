@@ -57,6 +57,8 @@ pub struct Guard {
     /// Loopback ports of our own services (dashboard, relay).
     off_limits: Vec<u16>,
     stop_on_captcha: bool,
+    /// Asked before a captcha stops the task: the user may solve it meanwhile.
+    handover: Option<Arc<dyn Handover>>,
     /// Daemon run id and cancel flag every wrapped `Guarded` starts with.
     run: Option<(String, Arc<AtomicBool>)>,
 }
@@ -72,6 +74,7 @@ impl Guard {
             audit: None,
             off_limits: Vec::new(),
             stop_on_captcha: false,
+            handover: None,
             run: None,
         }
     }
@@ -122,6 +125,13 @@ impl Guard {
         self
     }
 
+    /// With `stop_on_captcha`, a captcha is handed to the user through `h` first; the task
+    /// stops only when they do not solve it.
+    pub fn handover(mut self, h: Arc<dyn Handover>) -> Self {
+        self.handover = Some(h);
+        self
+    }
+
     /// True when `url` is one of our own local services.
     pub fn is_off_limits(&self, url: &str) -> bool {
         is_local_service(url, &self.off_limits)
@@ -156,6 +166,13 @@ impl Guard {
             captcha: Mutex::new(None),
         }
     }
+}
+
+/// Hands a human check to the user and waits for them (the daemon notifies them).
+#[async_trait]
+pub trait Handover: Send + Sync {
+    /// Waits until `page` stops showing the check; false when it was not solved in time.
+    async fn handover(&self, page: &dyn Browser, kind: CaptchaKind, task_id: &str) -> bool;
 }
 
 /// True when `url` is on a loopback host at one of `ports`.
@@ -673,13 +690,22 @@ impl Browser for Guarded {
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
         self.check_cancel()?;
         self.fence(&self.inner.url().await?)?;
-        let snap = self
-            .inner
-            .snapshot(opts)
-            .await
-            .map(|s| self.mask_snapshot(s))
-            .map_err(|e| self.mask_err(e))?;
-        let found = detect_captcha(&snap);
+        let see = || async {
+            self.inner
+                .snapshot(opts)
+                .await
+                .map(|s| self.mask_snapshot(s))
+                .map_err(|e| self.mask_err(e))
+        };
+        let mut snap = see().await?;
+        let mut found = detect_captcha(&snap);
+        if let (Some(kind), true, Some(h)) =
+            (found, self.guard.stop_on_captcha, &self.guard.handover)
+            && h.handover(self.inner.as_ref(), kind, &self.task_id).await
+        {
+            snap = see().await?;
+            found = detect_captcha(&snap);
+        }
         *lock(&self.captcha) = found;
         match found {
             Some(kind) if self.guard.stop_on_captcha => Err(Error::Denied(format!(
@@ -821,6 +847,8 @@ mod tests {
         refuse: bool,
         /// What `snapshot` and `read_text` show.
         text: String,
+        /// `snapshot` shows a human check until cleared.
+        challenge: AtomicBool,
         /// Data-changing requests an act on a target (by `key`) sends.
         sends: HashMap<String, Vec<String>>,
     }
@@ -835,9 +863,14 @@ mod tests {
     #[async_trait]
     impl Browser for Page {
         async fn snapshot(&self, _: &SnapshotOpts) -> Result<Snapshot> {
+            let check = if self.challenge.load(Ordering::SeqCst) {
+                "\nVerify you are human"
+            } else {
+                ""
+            };
             Ok(Snapshot {
                 url: lock(&self.url).clone(),
-                text: self.text.clone(),
+                text: format!("{}{check}", self.text),
                 refs: vec![bagent_core::RefInfo {
                     r#ref: Ref(1),
                     role: "textbox".into(),
@@ -1007,6 +1040,51 @@ mod tests {
 
     fn click(t: impl Into<Target>) -> Action {
         Action::Click { target: t.into() }
+    }
+
+    /// Hands over by solving the check on `page` (or not), counting calls.
+    struct Solver(Arc<Page>, bool, AtomicUsize);
+
+    #[async_trait]
+    impl Handover for Solver {
+        async fn handover(&self, _: &dyn Browser, kind: CaptchaKind, task_id: &str) -> bool {
+            assert_eq!((kind, task_id), (CaptchaKind::Challenge, "t1"));
+            self.2.fetch_add(1, Ordering::SeqCst);
+            if self.1 {
+                self.0.challenge.store(false, Ordering::SeqCst);
+            }
+            self.1
+        }
+    }
+
+    fn captcha_env(name: &str, solves: bool) -> (Env, Arc<Solver>) {
+        let p = page("https://shop.test/cart");
+        p.challenge.store(true, Ordering::SeqCst);
+        let e = env_with(name, Decision::Approve, p, |g| g.stop_on_captcha(true));
+        let s = Arc::new(Solver(e.page.clone(), solves, AtomicUsize::new(0)));
+        let g =
+            e.g.guard
+                .clone()
+                .handover(s.clone())
+                .wrap(e.page.clone(), "t1");
+        (Env { g, ..e }, s)
+    }
+
+    #[tokio::test]
+    async fn a_solved_handover_continues_with_the_page_after_it() {
+        let (e, s) = captcha_env("handover-solved", true);
+        let snap = e.g.snapshot(&SnapshotOpts::default()).await.unwrap();
+        assert!(!snap.text.contains("Verify"), "{}", snap.text);
+        assert_eq!((s.2.load(Ordering::SeqCst), e.g.captcha()), (1, None));
+    }
+
+    #[tokio::test]
+    async fn an_unsolved_handover_stops() {
+        let (e, s) = captcha_env("handover-unsolved", false);
+        let err = e.g.snapshot(&SnapshotOpts::default()).await.unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "{err}");
+        assert_eq!(s.2.load(Ordering::SeqCst), 1);
+        assert_eq!(e.g.captcha(), Some(CaptchaKind::Challenge));
     }
 
     #[tokio::test]

@@ -122,6 +122,8 @@ struct Inner {
     next_id: AtomicU64,
     /// Open `ConfirmAsk`s by id, sent again to each new link.
     asks: Mutex<BTreeMap<u64, RelayMsg>>,
+    /// Open `Attention`s by id, sent again to each new link like `asks`.
+    attention: Mutex<BTreeMap<u64, RelayMsg>>,
     /// The popup's answers: (ask id, approve, remember).
     answers: broadcast::Sender<(u64, bool, Option<Remember>)>,
 }
@@ -160,6 +162,7 @@ impl ExtRelay {
                 any_tab: AtomicBool::new(false),
                 next_id: AtomicU64::new(1),
                 asks: Mutex::default(),
+                attention: Mutex::default(),
                 answers: broadcast::channel(EVENT_CAPACITY).0,
             }),
         }
@@ -242,6 +245,24 @@ impl ExtRelay {
     pub fn confirm_cancel(&self, id: u64) {
         if lock(&self.inner.asks).remove(&id).is_some() {
             let _ = self.inner.post(RelayMsg::ConfirmCancel { id });
+        }
+    }
+
+    /// Tells the popup the user has to act (an `Attention`), now if linked and again on every
+    /// new link until `attention_clear`. Other messages are ignored.
+    pub fn attention(&self, msg: RelayMsg) {
+        let RelayMsg::Attention { id, .. } = &msg else {
+            return;
+        };
+        lock(&self.inner.attention).insert(*id, msg.clone());
+        // Not linked: the next link gets it.
+        let _ = self.inner.post(msg);
+    }
+
+    /// Ends attention `id` (solved, timed out or withdrawn).
+    pub fn attention_clear(&self, id: u64) {
+        if lock(&self.inner.attention).remove(&id).is_some() {
+            let _ = self.inner.post(RelayMsg::AttentionClear { id });
         }
     }
 
@@ -329,6 +350,9 @@ impl ExtRelay {
                                 let asks: Vec<RelayMsg> =
                                     lock(&inner.asks).values().cloned().collect();
                                 asks.into_iter().for_each(send);
+                                let open: Vec<RelayMsg> =
+                                    lock(&inner.attention).values().cloned().collect();
+                                open.into_iter().for_each(send);
                             }
                             Ok(m) => match generation {
                                 Some(g) => inner.dispatch(g, m),

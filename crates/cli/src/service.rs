@@ -16,8 +16,9 @@ use bagent_core::{
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
-    AuditLog, EffectsMemory, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, ToolTiming,
-    TtyConfirm, Vault, VaultGrants, detect_captcha, irreversible_reason, wrap_untrusted,
+    AuditLog, CaptchaKind, EffectsMemory, Guard, Guarded, Handover, NativeDialogConfirm,
+    OriginAllowlist, ToolTiming, TtyConfirm, Vault, VaultGrants, detect_captcha,
+    irreversible_reason, wrap_untrusted,
 };
 use bagent_page::CdpBrowser;
 use bagent_relay::{ExtRelay, RelayConfig};
@@ -28,6 +29,7 @@ use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::ConfirmHub;
 use crate::connect::{self, Tab};
+use crate::handover::Attention;
 use crate::lock;
 use crate::record::{self, Live};
 
@@ -385,6 +387,8 @@ pub struct Service {
     action: Arc<tokio::sync::Mutex<()>>,
     /// What holds `action`, for the busy error.
     holder: Mutex<String>,
+    /// The human check the user is solving now (`handover`).
+    attention: Arc<Attention>,
 }
 
 impl Service {
@@ -401,15 +405,18 @@ impl Service {
             }),
             record::recordings_dir(&p.paths),
         );
+        let relay = Arc::new(ExtRelay::new(RelayConfig::default()));
+        let audit = Arc::new(p.audit);
         Self {
             paths: p.paths,
             live_config: std::sync::RwLock::new(p.config.clone()),
             config: p.config,
             store: p.store,
-            audit: Arc::new(p.audit),
+            attention: Arc::new(Attention::new(relay.clone(), audit.clone())),
+            audit,
             vault: Arc::new(p.vault),
             confirm: p.confirm,
-            relay: Arc::new(ExtRelay::new(RelayConfig::default())),
+            relay,
             conn: conn.clone(),
             grants: Arc::new(VaultGrants::in_memory()),
             learned: Arc::new(EffectsMemory::in_memory()),
@@ -1011,20 +1018,8 @@ impl Service {
         let c = conn.as_mut().context("not connected")?;
         c.current = Some(id.to_string());
         self.bump();
+        front(c, &self.relay, id).await;
         let t = &c.tabs[id];
-        let front = match (&c.source, &c.cdp) {
-            (Some(Source::Direct(_)), Some(cdp)) => {
-                bagent_cdp::activate_target(cdp.as_ref(), id).await
-            }
-            (Some(Source::Extension), _) => id
-                .parse()
-                .map_err(|_| bagent_core::Error::Other(format!("bad tab id {id}")))
-                .and_then(|n| self.relay.activate_tab(n)),
-            _ => Ok(()),
-        };
-        if let Err(e) = front {
-            tracing::warn!("activate tab {id}: {e}");
-        }
         if let Some(p) = &t.page
             && let Err(e) = p.set_overlay(self.host_overlay()).await
         {
@@ -1347,7 +1342,7 @@ impl Service {
         });
         if let Some(kind) = detect_captcha(&s) {
             v["captcha"] = json!(format!("{kind:?}"));
-            v["hint"] = json!("captcha detected: hand over to the user, do not try to solve it");
+            v["hint"] = json!(CAPTCHA_HINT);
         }
         Ok(v)
     }
@@ -1355,6 +1350,40 @@ impl Service {
     async fn read(&self, target: Option<&Target>) -> Result<Value> {
         let (url, text) = self.read_raw(target).await?;
         Ok(json!({"url": url, "text": wrap_untrusted(&url, &text)}))
+    }
+
+    /// The open handover and its events, for the dashboard.
+    pub fn attention(&self) -> Arc<Attention> {
+        self.attention.clone()
+    }
+
+    /// Hands the current tab to the user (a CAPTCHA, or the human check `reason` names) and
+    /// waits up to `timeout` until they solve it; false when they did not. Other clients'
+    /// actions wait meanwhile.
+    pub async fn handover(
+        &self,
+        reason: Option<&str>,
+        timeout: Duration,
+        task_id: &str,
+    ) -> Result<bool> {
+        let _busy = self.exclusive("the user solving a check").await?;
+        let page = self.browser().await?;
+        let snap = page.snapshot(&SnapshotOpts::default()).await;
+        let captcha = matches!(&snap, Ok(s) if detect_captcha(s).is_some());
+        let tab_id = front_current(&self.conn, &self.relay).await;
+        Ok(self
+            .attention
+            .wait(page.as_ref(), tab_id, captcha, reason, task_id, timeout)
+            .await)
+    }
+
+    /// `handover` for a standalone run's guard, which already holds the tab.
+    pub fn handover_hook(&self) -> Arc<dyn Handover> {
+        Arc::new(GuardHandover {
+            conn: self.conn.clone(),
+            relay: self.relay.clone(),
+            attention: self.attention.clone(),
+        })
     }
 
     pub(crate) async fn flow(&self, name: &str) -> Result<Flow> {
@@ -1522,6 +1551,59 @@ impl Service {
 
 /// Confirmation fallbacks after the dashboard or MCP: the OS dialog, then the terminal, but
 /// only when this process has one (a detached daemon or a host's stdio server does not).
+/// What a snapshot showing a captcha tells the host.
+pub const CAPTCHA_HINT: &str = "captcha detected: call wait_for_user, the user is being notified";
+
+/// Brings tab `id` of `c` to the front; best effort.
+async fn front(c: &Conn, relay: &ExtRelay, id: &str) {
+    let res = match (&c.source, &c.cdp) {
+        (Some(Source::Direct(_)), Some(cdp)) => bagent_cdp::activate_target(cdp.as_ref(), id).await,
+        (Some(Source::Extension), _) => id
+            .parse()
+            .map_err(|_| bagent_core::Error::Other(format!("bad tab id {id}")))
+            .and_then(|n| relay.activate_tab(n)),
+        _ => Ok(()),
+    };
+    if let Err(e) = res {
+        tracing::warn!("activate tab {id}: {e}");
+    }
+}
+
+/// Brings the current tab to the front; its extension tab id, if it has one.
+async fn front_current(conn: &tokio::sync::Mutex<Option<Conn>>, relay: &ExtRelay) -> Option<i64> {
+    let conn = conn.lock().await;
+    let c = conn.as_ref()?;
+    let id = c.current.clone()?;
+    front(c, relay, &id).await;
+    (c.source == Some(Source::Extension))
+        .then(|| id.parse().ok())
+        .flatten()
+}
+
+/// `Service::handover` without the tab lock, which the run holding the guard has.
+struct GuardHandover {
+    conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
+    relay: Arc<ExtRelay>,
+    attention: Arc<Attention>,
+}
+
+#[async_trait::async_trait]
+impl Handover for GuardHandover {
+    async fn handover(&self, page: &dyn Browser, _: CaptchaKind, task_id: &str) -> bool {
+        let tab_id = front_current(&self.conn, &self.relay).await;
+        self.attention
+            .wait(
+                page,
+                tab_id,
+                true,
+                None,
+                task_id,
+                crate::handover::HANDOVER_TIMEOUT,
+            )
+            .await
+    }
+}
+
 pub fn fallbacks(timeout: Duration) -> Vec<Arc<dyn Confirm>> {
     use std::io::IsTerminal;
     fallbacks_for(timeout, std::io::stdin().is_terminal())

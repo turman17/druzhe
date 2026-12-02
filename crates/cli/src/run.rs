@@ -660,7 +660,11 @@ async fn run_task(
     let router = router(&svc.live_config(), &args, meter)?;
     let (vault, keys) = load_profile(&svc.paths)?;
     // The profile is re-read per run so edits apply without a daemon restart.
-    let guard = svc.guard(&args.allow)?.vault(vault).run(run_id, cancel);
+    let guard = svc
+        .guard(&args.allow)?
+        .vault(vault)
+        .run(run_id, cancel)
+        .handover(svc.handover_hook());
     // The agent tries vision last, and only when the router has a vision model.
     let agent = Agent::new(router, guard, svc.store())
         .opts(AgentOpts {

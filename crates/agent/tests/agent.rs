@@ -15,7 +15,7 @@ use bagent_core::{
     Postcondition, Ref, RefInfo, Snapshot, SnapshotOpts, Step, Target, Tier,
 };
 use bagent_flow::{FlowStore, HealHook, HealRequest};
-use bagent_guard::{AuditLog, OriginAllowlist, Vault};
+use bagent_guard::{AuditLog, CaptchaKind, Handover, OriginAllowlist, Vault};
 use bagent_llm::{
     ChatRequest, ChatResponse, EventStream, LlmProvider, Part, StopReason, StreamEvent, ToolCall,
     Usage,
@@ -173,6 +173,8 @@ struct FakeBrowser {
     edit: Mutex<Option<(FlowStore, String)>>,
     /// Clicks on this element are dispatched, then time out waiting for the page to settle.
     slow_click: Option<String>,
+    /// Every page shows a human check while set.
+    captcha: Mutex<bool>,
 }
 
 impl FakeBrowser {
@@ -188,6 +190,7 @@ impl FakeBrowser {
             focus: Mutex::default(),
             edit: Mutex::default(),
             slow_click: None,
+            captcha: Mutex::default(),
         }
     }
     /// The live element: the ref's snapshot entry, or the ref a locator matches.
@@ -223,10 +226,15 @@ impl FakeBrowser {
     }
     fn current(&self) -> Snapshot {
         let url = self.url.lock().unwrap().clone();
-        self.pages
+        let mut s = self
+            .pages
             .get(&url)
             .cloned()
-            .unwrap_or_else(|| snap(&url, vec![], ""))
+            .unwrap_or_else(|| snap(&url, vec![], ""));
+        if *self.captcha.lock().unwrap() {
+            s.text.push_str("- text \"Verify you are human\"\n");
+        }
+        s
     }
     fn acts(&self) -> Vec<Action> {
         self.acts.lock().unwrap().clone()
@@ -840,6 +848,35 @@ async fn captcha_hands_over_without_calling_a_model() {
         r.status
     );
     assert!(llm.requests().is_empty());
+}
+
+/// The user solves the check on the fake page when handed over.
+struct Solver(Arc<FakeBrowser>, AtomicU32);
+
+#[async_trait]
+impl Handover for Solver {
+    async fn handover(&self, _: &dyn Browser, _: CaptchaKind, _: &str) -> bool {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        *self.0.captcha.lock().unwrap() = false;
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_captcha_the_user_solves_lets_the_run_continue() {
+    let llm = ScriptedLlm::new(&apply_script());
+    let store = FlowStore::in_memory().await.unwrap();
+    let b = Arc::new(apply_browser());
+    *b.captcha.lock().unwrap() = true;
+    let solver = Arc::new(Solver(b.clone(), AtomicU32::new(0)));
+    let guard = Guard::new(Answer::new(Decision::Approve))
+        .vault(Vault::from_toml(PROFILE).unwrap())
+        .handover(solver.clone());
+    let agent = Agent::new(router(&llm), guard, store).opts(opts());
+    let r = agent.run(b.clone(), &apply_task()).await.unwrap();
+    assert_eq!(r.status, RunStatus::Done);
+    assert_eq!(solver.1.load(Ordering::SeqCst), 1);
+    assert_eq!(*b.url.lock().unwrap(), THANKS);
 }
 
 #[tokio::test]

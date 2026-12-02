@@ -187,6 +187,7 @@ impl Ui {
             .route("/api/settings", get(settings_get).put(settings_put))
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/tabs/{id}/attach", post(attach))
+            .route("/api/attention", get(attention))
             .route("/api/events", get(events))
             .route("/api/{*rest}", axum::routing::any(api_not_found))
             .fallback(static_file)
@@ -214,6 +215,20 @@ impl Ui {
                 }
             });
         }
+        let mut raised = self.svc.attention().subscribe();
+        let ui = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                match raised.recv().await {
+                    Ok((name, item)) => match ui.upgrade() {
+                        Some(ui) => ui.emit(name, item),
+                        None => return,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
         let ui = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(TICK);
@@ -1197,6 +1212,11 @@ async fn attach(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult 
     let c = ui.connection().await;
     ui.emit("connection", c.clone());
     Ok(Json(c))
+}
+
+/// The human check the user is asked to solve now, or null.
+async fn attention(State(ui): State<Arc<Ui>>) -> Json<Option<crate::handover::Item>> {
+    Json(ui.svc.attention().current())
 }
 
 async fn events(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
