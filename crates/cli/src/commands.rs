@@ -124,6 +124,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: FlowCmd,
     },
+    /// Buttons Druzhe learned about: what they did, and your choices.
+    Learned {
+        #[command(subcommand)]
+        cmd: LearnedCmd,
+    },
     /// Config file.
     Config {
         #[command(subcommand)]
@@ -261,6 +266,14 @@ pub enum FlowCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum LearnedCmd {
+    /// Site, button, what it did last, and your choice.
+    List,
+    /// Forget one button (its key from `list`): it is asked about again.
+    Forget { key: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
     Path,
     Show,
@@ -394,6 +407,10 @@ impl Cmd {
             },
             Cmd::Read { target } => Command::Read {
                 target: target.as_deref().map(parse_target),
+            },
+            Cmd::Learned { cmd } => match cmd {
+                LearnedCmd::List => Command::LearnedList,
+                LearnedCmd::Forget { key } => Command::LearnedForget { key: key.clone() },
             },
             Cmd::Flow { cmd } => match cmd {
                 FlowCmd::List => Command::FlowList,
@@ -586,6 +603,31 @@ fn tab_line(t: &Value, current: Option<&str>) -> String {
     )
 }
 
+/// One line per remembered button: its key, then what it did and the user's choice.
+fn print_learned(list: &Value) {
+    let rows = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    if rows.is_empty() {
+        println!("nothing learned yet");
+    }
+    for l in rows {
+        let did = match (l["kind"].as_str(), l["last"].as_str()) {
+            (Some("commits"), Some(last)) => format!("sent {last}"),
+            (Some("ui_only"), _) => "only changes the page".into(),
+            _ => "not seen yet".into(),
+        };
+        let choice = match l["user"].as_str() {
+            Some("allow") => "always allow",
+            Some("ask") => "always ask",
+            _ => "learned",
+        };
+        println!(
+            "{}\n    {did}; seen {}x; {choice}",
+            l["key"].as_str().unwrap_or_default(),
+            l["seen"]
+        );
+    }
+}
+
 fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
     if json {
         println!("{}", serde_json::to_string(resp)?);
@@ -625,6 +667,12 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
                 );
             }
         }
+        Cmd::Learned {
+            cmd: LearnedCmd::List,
+        } => print_learned(&d["learned"]),
+        Cmd::Learned {
+            cmd: LearnedCmd::Forget { key },
+        } => println!("forgot {key}"),
         Cmd::Flow {
             cmd: FlowCmd::Export { out, .. },
         } => {

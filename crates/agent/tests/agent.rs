@@ -291,8 +291,16 @@ impl Browser for FakeBrowser {
             _ => {}
         }
         let url = self.url.lock().unwrap().clone();
+        // A click that moves to another page is a form submit: it posts, as a real one would.
+        let posted = matches!(action, Action::Click { .. }) && url != before;
         Ok(ActOutcome {
-            effects: Default::default(),
+            effects: bagent_core::Effects {
+                mutations: posted
+                    .then(|| "POST /apply".to_string())
+                    .into_iter()
+                    .collect(),
+                navigated: url != before,
+            },
             navigated: url != before,
             url,
         })

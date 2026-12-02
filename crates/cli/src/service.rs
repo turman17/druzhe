@@ -16,8 +16,8 @@ use bagent_core::{
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
-    AuditLog, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, TtyConfirm, Vault, VaultGrants,
-    detect_captcha, irreversible_reason, wrap_untrusted,
+    AuditLog, EffectsMemory, Guard, Guarded, NativeDialogConfirm, OriginAllowlist, TtyConfirm,
+    Vault, VaultGrants, detect_captcha, irreversible_reason, wrap_untrusted,
 };
 use bagent_page::CdpBrowser;
 use bagent_relay::{ExtRelay, RelayConfig};
@@ -359,6 +359,8 @@ pub struct Service {
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
     /// Approvals of profile keys on sites they are not bound to.
     grants: Arc<VaultGrants>,
+    /// Learned approvals: what buttons do, and the user's choices for them.
+    learned: Arc<EffectsMemory>,
     /// Our own services' ports: off limits to the agent and the screencast.
     fence: Arc<Fence>,
     /// Where confirmations are offered to the user (`open` only).
@@ -409,6 +411,7 @@ impl Service {
             relay: Arc::new(ExtRelay::new(RelayConfig::default())),
             conn: conn.clone(),
             grants: Arc::new(VaultGrants::in_memory()),
+            learned: Arc::new(EffectsMemory::in_memory()),
             fence,
             hub: None,
             active: Mutex::new(Instant::now()),
@@ -450,7 +453,13 @@ impl Service {
         hub.set_popup(svc.relay.clone());
         svc.hub = Some(hub);
         svc.grants = Arc::new(VaultGrants::load(&svc.paths.vault_grants())?);
+        svc.learned = Arc::new(EffectsMemory::load(&svc.paths.learned())?);
         Ok(svc)
+    }
+
+    /// Learned approvals, for listing and forgetting.
+    pub fn learned(&self) -> &EffectsMemory {
+        &self.learned
     }
 
     /// Where the dashboard and MCP elicitation subscribe to confirmations (`open` only).
@@ -662,6 +671,13 @@ impl Service {
             Command::FlowDelete { name } => {
                 let f = self.flow(&name).await?;
                 Ok(json!({"deleted": self.store.delete(&f.id).await?, "name": f.name}))
+            }
+            Command::LearnedList => Ok(json!({"learned": self.learned.list()})),
+            Command::LearnedForget { key } => {
+                if !self.learned.forget(&key)? {
+                    bail!("nothing remembered as {key:?}; see `bagent learned list`");
+                }
+                Ok(json!({"forgotten": key}))
             }
             Command::FlowRun { name, vars, allow } => {
                 self.flow_run(id, &name, vars.into_iter().collect(), &allow)
@@ -1247,6 +1263,7 @@ impl Service {
             .allowlist(self.allowlist(allow)?)
             .vault(self.vault.clone())
             .grants(self.grants.clone())
+            .effects(self.learned.clone())
             .audit(self.audit.clone())
             .off_limits(self.fence.ports()))
     }

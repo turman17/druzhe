@@ -194,6 +194,7 @@ pub fn confirmation_view(
         "summary": req.summary,
         "origin": req.origin,
         "reason": req.reason,
+        "learned": req.learned,
         "action": req.action,
         "unresolved": unresolved(&req.action),
     })

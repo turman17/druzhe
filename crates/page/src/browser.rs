@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bagent_cdp::{CdpTransport, Event};
 use bagent_core::{
-    ActOutcome, Action, Browser, Element, Error, Locator, Postcondition, Result, Snapshot,
+    ActOutcome, Action, Browser, Effects, Element, Error, Locator, Postcondition, Result, Snapshot,
     SnapshotOpts, Target, WaitCond,
 };
 use serde_json::json;
@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
 use crate::act::{self, ContextCache, Frames, Oopif};
+use crate::effects;
 use crate::overlay::{self, Overlay};
 use crate::page::Page;
 use crate::read::{tidy, truncate};
@@ -214,7 +215,13 @@ impl CdpBrowser {
         // Subscribe before auto-attach so existing iframes' attach events are seen.
         let watcher = tokio::spawn(watch(cdp.clone(), cdp.events(), Arc::downgrade(&oopifs)));
         let s = session;
-        for m in ["Page.enable", "DOM.enable", "Runtime.enable"] {
+        // Network: requests an action sends are its observed effects.
+        for m in [
+            "Page.enable",
+            "DOM.enable",
+            "Runtime.enable",
+            "Network.enable",
+        ] {
             cdp.send(s, m, json!({})).await?;
         }
         cdp.send(s, AUTO_ATTACH, auto_attach_params()).await?;
@@ -472,18 +479,29 @@ impl Browser for CdpBrowser {
         let cdp = self.cdp.as_ref();
         let (frame_id, before) = act::top_frame(cdp, self.top.as_deref()).await?;
         let mut events = cdp.events();
-        let mut r = self.run(&mut st, &frames, action).await;
-        if r.is_ok() && !matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
-            r = act::settle(cdp, &mut events, self.top.as_deref(), &frame_id).await;
-        }
+        let mut requests = cdp.events();
+        let mut sessions = vec![frames.top.clone()];
+        sessions.extend(frames.oopifs.keys().cloned().map(Some));
+        let work = async {
+            let r = self.run(&mut st, &frames, action).await;
+            if r.is_ok() && !matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
+                return act::settle(cdp, &mut events, self.top.as_deref(), &frame_id).await;
+            }
+            r
+        };
+        let (r, mutations) = effects::collect_while(&mut requests, &sessions, work).await;
         // Released whatever failed, settle included.
         self.release(&frames).await;
         r?;
         let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
+        let navigated = after != before;
         Ok(ActOutcome {
-            effects: Default::default(),
+            effects: Effects {
+                mutations,
+                navigated,
+            },
             url: self.url_now().await?,
-            navigated: after != before,
+            navigated,
         })
     }
 
@@ -629,6 +647,31 @@ mod tests {
             }
         );
         assert_eq!(f.calls("Input.dispatchKeyEvent").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn act_reports_the_data_changing_requests_it_sent() {
+        let f = fake_page();
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
+        assert_eq!(f.calls("Network.enable").len(), 1);
+        let tx = f.events.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(20)).await;
+            for (session, method) in [("T", "POST"), ("OTHER", "DELETE"), ("T", "GET")] {
+                let _ = tx.send(Event {
+                    session_id: Some(session.into()),
+                    method: "Network.requestWillBeSent".into(),
+                    params: json!({
+                        "request": {"method": method, "url": "https://a.test/save"},
+                        "type": "Fetch",
+                        "documentURL": "https://a.test/x",
+                    }),
+                });
+            }
+        });
+        let out = b.act(&Action::Press { key: "Tab".into() }).await.unwrap();
+        assert_eq!(out.effects.mutations, vec!["POST /save"]);
+        assert!(!out.effects.navigated);
     }
 
     #[tokio::test(start_paused = true)]

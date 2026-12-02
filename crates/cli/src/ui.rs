@@ -27,6 +27,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use bagent_core::relay::Remember;
 use bagent_core::{Decision, Flow};
 use bagent_flow::FlowStore;
 use bagent_guard::AuditEntry;
@@ -180,6 +181,8 @@ impl Ui {
             .route("/api/flows/{id}/export", get(flow_export))
             .route("/api/flows/{id}/run", post(flow_run))
             .route("/api/audit", get(audit))
+            .route("/api/learned", get(learned))
+            .route("/api/learned/{key}", axum::routing::delete(learned_forget))
             .route("/api/usage", get(usage))
             .route("/api/settings", get(settings_get).put(settings_put))
             .route("/api/connection", get(connection_get).put(connection_put))
@@ -356,13 +359,14 @@ impl Ui {
         self.send_status_changes();
     }
 
-    /// Answers a pending confirmation; false if it is not pending (any more).
-    fn resolve(&self, id: &str, d: Decision) -> bool {
+    /// Answers a pending confirmation; false if it is not pending (any more). `remember`
+    /// keeps the user's choice for the element on this site.
+    fn resolve(&self, id: &str, d: Decision, remember: Option<Remember>) -> bool {
         let n = id.strip_prefix("c-").and_then(|n| n.parse::<u64>().ok());
         let Some(p) = n.and_then(|n| lock(&self.pending).remove(&n)) else {
             return false;
         };
-        if !p.reply.respond(d) {
+        if !p.reply.respond_remembering(d, remember) {
             self.emit(
                 "confirmation_resolved",
                 json!({"id": id, "decision": "withdrawn"}),
@@ -729,7 +733,10 @@ async fn run_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResul
             .filter(|p| p.run_id.as_deref() == Some(id.as_str()))
             .filter_map(|p| p.view["id"].as_str().map(String::from))
             .collect();
-        let denied = ids.iter().filter(|c| ui.resolve(c, Decision::Deny)).count();
+        let denied = ids
+            .iter()
+            .filter(|c| ui.resolve(c, Decision::Deny, None))
+            .count();
         if !cancelled && denied == 0 {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -809,6 +816,9 @@ async fn confirmations(State(ui): State<Arc<Ui>>) -> ApiResult {
 #[derive(Deserialize)]
 struct DecideBody {
     decision: String,
+    /// "allow" (always allow on this site) or "ask" (always ask).
+    #[serde(default)]
+    remember: Option<Remember>,
 }
 
 async fn decide(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Bytes) -> ApiResult {
@@ -822,10 +832,22 @@ async fn decide(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Bytes) 
             )));
         }
     };
-    if !ui.resolve(&id, d) {
+    if !ui.resolve(&id, d, b.remember) {
         return Err(ApiError::not_found("pending confirmation with that id"));
     }
     Ok(Json(json!({"id": id, "decision": b.decision})))
+}
+
+/// Remembered buttons: site, button, what it did, the user's choice.
+async fn learned(State(ui): State<Arc<Ui>>) -> ApiResult {
+    Ok(Json(json!(ui.svc.learned().list())))
+}
+
+async fn learned_forget(State(ui): State<Arc<Ui>>, Path(key): Path<String>) -> ApiResult {
+    if !ui.svc.learned().forget(&key).map_err(anyhow::Error::from)? {
+        return Err(ApiError::not_found("remembered button with that key"));
+    }
+    Ok(Json(json!({"key": key})))
 }
 
 async fn flows(State(ui): State<Arc<Ui>>) -> ApiResult {

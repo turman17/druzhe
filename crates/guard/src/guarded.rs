@@ -9,7 +9,9 @@
 //!    press) at act time. Classification judges that, never names a caller wrote.
 //! 4. A profile key used on a site it is not bound to asks once per (key, site).
 //! 5. An irreversible action asks, unless the replayer just confirmed it through
-//!    `Confirm for Guarded`.
+//!    `Confirm for Guarded`. Before the classifier, learned approvals decide clicks and
+//!    checks ([`EffectsMemory`]): the user's standing choice, else what the element was seen
+//!    to do. After it runs, what it did is remembered.
 //! 6. A cancel check (the user may have pressed Stop while a confirmation was open), an
 //!    `attempt` audit line, then the action, then its outcome line: a dropped future can
 //!    never leave an action that ran unaudited.
@@ -20,10 +22,12 @@
 //! value replaced by its `{{profile.key}}`, so a model never holds a literal secret it could
 //! type on another origin.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use bagent_core::relay::Remember;
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, MAY_HAVE_RUN,
     Postcondition, Result, Snapshot, SnapshotOpts, Target,
@@ -31,6 +35,7 @@ use bagent_core::{
 use url::Url;
 
 use crate::classify::{element_label, live_reason};
+use crate::effects::{EffectsMemory, Rule, Sig};
 use crate::lock;
 use crate::untrusted::wrap_untrusted;
 use crate::vault::action_placeholders;
@@ -47,6 +52,7 @@ pub struct Guard {
     allow: OriginAllowlist,
     vault: Arc<Vault>,
     grants: Arc<VaultGrants>,
+    effects: Arc<EffectsMemory>,
     audit: Option<Arc<AuditLog>>,
     /// Loopback ports of our own services (dashboard, relay).
     off_limits: Vec<u16>,
@@ -62,6 +68,7 @@ impl Guard {
             allow: OriginAllowlist::default(),
             vault: Arc::new(Vault::empty()),
             grants: Arc::new(VaultGrants::in_memory()),
+            effects: Arc::new(EffectsMemory::in_memory()),
             audit: None,
             off_limits: Vec::new(),
             stop_on_captcha: false,
@@ -89,6 +96,12 @@ impl Guard {
     /// Where approvals of profile keys on unbound sites are remembered.
     pub fn grants(mut self, grants: Arc<VaultGrants>) -> Self {
         self.grants = grants;
+        self
+    }
+
+    /// Where what buttons do, and the user's choices for them, are remembered.
+    pub fn effects(mut self, memory: Arc<EffectsMemory>) -> Self {
+        self.effects = memory;
         self
     }
 
@@ -163,6 +176,21 @@ pub fn is_local_service(url: &str, ports: &[u16]) -> bool {
         && u.port_or_known_default()
             .is_some_and(|p| ports.contains(&p))
 }
+
+tokio::task_local! {
+    /// The "remember" choice that came with the answer a guard is waiting for.
+    static REMEMBER: Cell<Option<Remember>>;
+}
+
+/// For a `Confirm` whose answer came with "always allow on this site" or "always ask": the
+/// guard waiting on it keeps the choice for the element it asked about. Outside a guard's
+/// question (or for one that is not about an element) it does nothing.
+pub fn remember_answer(choice: Remember) {
+    let _ = REMEMBER.try_with(|c| c.set(Some(choice)));
+}
+
+/// Prompt text for an element never seen before.
+const FIRST_TIME: &str = "first time: Druzhe will learn what this does";
 
 /// A `Browser` behind the guard for one task. Also the `Confirm` the replayer uses, so an
 /// approved step is not asked again and is audited as `approved`.
@@ -245,8 +273,13 @@ impl Guarded {
     /// and cancelling while the question is open withdraws it (the pending confirmation is
     /// dropped, see `PendingConfirm::is_withdrawn`) and denies.
     async fn ask(&self, req: &ConfirmRequest) -> Result<Decision> {
+        Ok(self.ask_remembering(req).await?.0)
+    }
+
+    /// [`Self::ask`], and the "remember" choice the answer came with.
+    async fn ask_remembering(&self, req: &ConfirmRequest) -> Result<(Decision, Option<Remember>)> {
         if self.cancelled() {
-            return Ok(Decision::Deny);
+            return Ok((Decision::Deny, None));
         }
         let mut req = req.clone();
         req.task_id.clone_from(&self.task_id);
@@ -258,16 +291,57 @@ impl Guarded {
                 tokio::time::sleep(CANCEL_POLL).await;
             }
         };
-        let d = tokio::select! {
-            d = self.guard.confirm.confirm(&req) => d?,
-            () = cancelled => Decision::Deny,
-        };
+        let asked = REMEMBER.scope(Cell::new(None), async {
+            let d = tokio::select! {
+                d = self.guard.confirm.confirm(&req) => d,
+                () = cancelled => Ok(Decision::Deny),
+            };
+            (d, REMEMBER.with(Cell::get))
+        });
+        let (d, remember) = asked.await;
+        let d = d?;
         // Stop pressed as the answer came in: the run is over either way.
-        let d = if self.cancelled() { Decision::Deny } else { d };
-        if d == Decision::Deny {
+        if d == Decision::Deny || self.cancelled() {
             self.denied.store(true, Ordering::SeqCst);
+            // "Always allow" sent with a deny is no allow.
+            return Ok((Decision::Deny, remember.filter(|r| *r == Remember::Ask)));
         }
-        Ok(d)
+        Ok((d, remember))
+    }
+
+    /// Keeps the user's standing choice for `sig`; a failed save only means it is asked again.
+    fn remember(&self, sig: Option<&Sig>, choice: Option<Remember>) {
+        if let (Some(sig), Some(choice)) = (sig, choice)
+            && let Err(e) = self.guard.effects.set_user(sig, choice)
+        {
+            tracing::warn!("learned approvals: {e}");
+        }
+    }
+
+    /// What memory knows about the element `action` activates, and the rule it gives.
+    /// A form's submit button is never relaxed by what was seen: a GET form, or a post the
+    /// browser did not report, would teach "only changes the page". The classifier decides.
+    fn learned(&self, action: &Action, el: Option<&Element>, origin: &str) -> (Option<Sig>, Rule) {
+        let sig = Sig::of(action, el, origin);
+        let rule = match sig.as_ref().map(|s| self.guard.effects.rule(s)) {
+            Some(Rule::UiOnly) if el.is_some_and(|e| e.submits && !e.search) => Rule::Unknown,
+            Some(r) => r,
+            None => Rule::Unknown,
+        };
+        (sig, rule)
+    }
+
+    /// The prompt's line on what was learned about `sig`.
+    fn learned_text(&self, sig: Option<&Sig>, rule: &Rule) -> Option<String> {
+        let sig = sig?;
+        Some(match rule {
+            Rule::Commits(last) => format!("last time it sent {last}"),
+            Rule::UserAsk => match self.guard.effects.last(sig) {
+                Some(last) => format!("you chose to always ask; last time it sent {last}"),
+                None => "you chose to always ask here".into(),
+            },
+            Rule::UserAllow | Rule::UiOnly | Rule::Unknown => FIRST_TIME.into(),
+        })
     }
 
     /// The live element for `action`: its target, or the focused element for a key press
@@ -388,18 +462,41 @@ impl Guarded {
             ))));
         }
 
+        let (sig, rule) = self.learned(action, el.as_ref(), &key_origin);
+        let classified = || live_reason(action, el.as_ref(), focus.as_ref());
+        // Why it runs without asking, when memory decided that.
+        let mut note = None;
+        let ask = match &rule {
+            _ if replay_approved => None,
+            Rule::UserAllow => {
+                note = Some("you chose: always allow on this site".to_string());
+                None
+            }
+            Rule::UiOnly => {
+                note = Some("learned: only changes the page".to_string());
+                None
+            }
+            Rule::UserAsk => {
+                Some(classified().unwrap_or_else(|| "you chose to always ask here".into()))
+            }
+            Rule::Commits(last) => Some(format!("last time this sent {last}")),
+            Rule::Unknown => classified(),
+        };
         let mut gated = None;
         if replay_approved {
             decision = AuditDecision::Approved;
             gated = Some("confirmed by the replayed step".to_string());
-        } else if let Some(reason) = live_reason(action, el.as_ref(), focus.as_ref()) {
-            let req = self.request(
+        } else if let Some(reason) = ask {
+            let mut req = self.request(
                 summary(action, el.as_ref().or(focus.as_ref())),
                 &page_origin,
                 &reason,
                 action,
             );
-            if self.ask(&req).await? == Decision::Deny {
+            req.learned = self.learned_text(sig.as_ref(), &rule);
+            let (d, remember) = self.ask_remembering(&req).await?;
+            self.remember(sig.as_ref(), remember);
+            if d == Decision::Deny {
                 self.log(&page_origin, action, AuditDecision::Denied, Some(reason));
                 // The summary names a page element: fenced, like all page text.
                 return Err(Error::Denied(format!(
@@ -422,12 +519,23 @@ impl Guarded {
             return Err(e);
         }
         // Nothing runs unaudited: no attempt line, no action.
-        self.audit_line(&page_origin, action, decision.clone(), gated.clone(), true)?;
+        let why = gated.clone().or(note);
+        self.audit_line(&page_origin, action, decision.clone(), why.clone(), true)?;
         let out = self.inner.act(resolved.expose()).await;
-        let reason = out.as_ref().err().map(|e| format!("failed: {e}"));
+        let reason = match &out {
+            Ok(_) => why,
+            Err(e) => Some(format!("failed: {e}")),
+        };
         self.log(&page_origin, action, decision, reason);
         match out {
-            Ok(o) => Ok((o, gated)),
+            Ok(o) => {
+                if let Some(sig) = &sig
+                    && let Err(e) = self.guard.effects.observe(sig, &o.effects)
+                {
+                    tracing::warn!("learned approvals: {e}");
+                }
+                Ok((o, gated))
+            }
             // Refused before anything reached the page: nothing ran, so the host may fix the
             // page (close an overlay) and try again.
             Err(e @ Error::Refused(_)) => Err(e),
@@ -657,12 +765,28 @@ fn resolve_cond(vault: &Vault, c: &Postcondition) -> Result<Postcondition> {
 impl Confirm for Guarded {
     async fn confirm(&self, req: &ConfirmRequest) -> Result<Decision> {
         let mut req = req.clone();
+        let mut live = None;
         if let Some(t) = req.action.target()
             && let Ok(Some(e)) = self.inner.describe(Some(t)).await
         {
             req.summary = summary(&req.action, Some(&e));
+            live = Some(e);
         }
-        let d = self.ask(&req).await?;
+        let page = origin(&self.inner.url().await.unwrap_or_default());
+        let el_origin = live
+            .as_ref()
+            .and_then(|e| e.origin.clone())
+            .filter(|o| o.contains("://"))
+            .unwrap_or(page);
+        let (sig, rule) = self.learned(&req.action, live.as_ref(), &el_origin);
+        // Learned or chosen as safe to run: not asked, and the act is judged (and audited)
+        // by the same memory when it runs.
+        if matches!(rule, Rule::UserAllow | Rule::UiOnly) {
+            return Ok(Decision::Approve);
+        }
+        req.learned = self.learned_text(sig.as_ref(), &rule);
+        let (d, remember) = self.ask_remembering(&req).await?;
+        self.remember(sig.as_ref(), remember);
         self.approved
             .store(d == Decision::Approve, Ordering::SeqCst);
         if d == Decision::Deny {
@@ -697,6 +821,8 @@ mod tests {
         refuse: bool,
         /// What `snapshot` and `read_text` show.
         text: String,
+        /// Data-changing requests an act on a target (by `key`) sends.
+        sends: HashMap<String, Vec<String>>,
     }
 
     fn key(t: &Target) -> String {
@@ -737,8 +863,16 @@ mod tests {
             if let Action::Navigate { url } = a {
                 *lock(&self.url) = url.clone();
             }
+            let mutations = a
+                .target()
+                .and_then(|t| self.sends.get(&key(t)))
+                .cloned()
+                .unwrap_or_default();
             Ok(ActOutcome {
-                effects: Default::default(),
+                effects: bagent_core::Effects {
+                    mutations,
+                    navigated: false,
+                },
                 url: lock(&self.url).clone(),
                 navigated: false,
             })
@@ -803,6 +937,7 @@ mod tests {
         Page {
             url: Mutex::new(url.into()),
             elements,
+            sends: HashMap::from([("#delete".into(), vec!["POST /orders/1/delete".into()])]),
             ..Page::default()
         }
     }
@@ -1487,5 +1622,222 @@ mod tests {
     fn origin_of_url() {
         assert_eq!(origin("https://a.test:8443/x?y#z"), "https://a.test:8443");
         assert_eq!(origin("about:blank"), "about:blank");
+    }
+
+    /// Answers `d`, and says `remember` with it, as the hub does for a popup answer.
+    struct Remembering(Decision, Option<Remember>, Mutex<Vec<ConfirmRequest>>);
+
+    #[async_trait]
+    impl Confirm for Remembering {
+        async fn confirm(&self, r: &ConfirmRequest) -> Result<Decision> {
+            lock(&self.2).push(r.clone());
+            if let Some(c) = self.1 {
+                remember_answer(c);
+            }
+            Ok(self.0)
+        }
+    }
+
+    /// An editor: "Publish" opens a preview, "Publish now" posts the story, "Next" posts too
+    /// though its name looks harmless.
+    fn editor() -> Page {
+        let mut p = page("https://write.test/editor/");
+        p.elements
+            .insert("#publish".into(), el("button", "Publish"));
+        p.elements
+            .insert("#now".into(), el("button", "Publish now"));
+        p.sends
+            .insert("#now".into(), vec!["POST /editor/publish".into()]);
+        p.sends.insert("e1".into(), vec!["POST /draft".into()]);
+        p
+    }
+
+    fn learned_env(name: &str, confirm: Arc<dyn Confirm>) -> (Arc<Page>, Guarded, PathBuf) {
+        let dir = temp(name);
+        let audit = dir.join("audit.jsonl");
+        let page = Arc::new(editor());
+        let memory = Arc::new(EffectsMemory::load(&dir.join("effects.json")).unwrap());
+        let g = Guard::new(confirm)
+            .audit(AuditLog::open(&audit).unwrap())
+            .effects(memory)
+            .wrap(page.clone(), "t1");
+        (page, g, audit)
+    }
+
+    #[tokio::test]
+    async fn a_button_seen_to_only_change_the_page_is_not_asked_again() {
+        let c = Arc::new(Fixed(
+            Decision::Approve,
+            AtomicUsize::new(0),
+            Mutex::default(),
+        ));
+        let (_, g, audit) = learned_env("ui-only", c.clone());
+        let publish = click(Locator::css("#publish"));
+        g.act(&publish).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 1);
+        let first = lock(&c.2)[0].clone();
+        assert_eq!(first.learned.as_deref(), Some(FIRST_TIME));
+        g.act(&publish).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 1);
+        let last = lines(&audit).pop().unwrap();
+        assert_eq!(last["decision"], "allowed");
+        assert_eq!(last["reason"], "learned: only changes the page");
+    }
+
+    #[tokio::test]
+    async fn a_button_seen_to_send_data_asks_with_what_it_sent() {
+        let c = Arc::new(Fixed(
+            Decision::Approve,
+            AtomicUsize::new(0),
+            Mutex::default(),
+        ));
+        let (_, g, _) = learned_env("commits", c.clone());
+        let now = click(Locator::css("#now"));
+        g.act(&now).await.unwrap();
+        g.act(&now).await.unwrap();
+        let reqs = lock(&c.2).clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].reason, "last time this sent POST /editor/publish");
+        assert_eq!(
+            reqs[1].learned.as_deref(),
+            Some("last time it sent POST /editor/publish")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_harmless_name_that_sent_data_asks_from_then_on() {
+        let c = Arc::new(Fixed(
+            Decision::Approve,
+            AtomicUsize::new(0),
+            Mutex::default(),
+        ));
+        let (page, g, _) = learned_env("upgrade", c.clone());
+        // "Next": the classifier lets it through the first time.
+        g.act(&click(Ref(1))).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 0);
+        g.act(&click(Ref(1))).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&page.acts).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn always_allow_skips_the_question_and_always_ask_brings_it_back() {
+        let allow = Arc::new(Remembering(
+            Decision::Approve,
+            Some(Remember::Allow),
+            Mutex::default(),
+        ));
+        let (_, g, audit) = learned_env("override", allow.clone());
+        let now = click(Locator::css("#now"));
+        g.act(&now).await.unwrap();
+        g.act(&now).await.unwrap();
+        assert_eq!(lock(&allow.2).len(), 1);
+        let last = lines(&audit).pop().unwrap();
+        assert_eq!(last["reason"], "you chose: always allow on this site");
+
+        // "Always ask" on a button learned as only changing the page.
+        let ask = Arc::new(Remembering(
+            Decision::Approve,
+            Some(Remember::Ask),
+            Mutex::default(),
+        ));
+        let (_, g, _) = learned_env("override-ask", ask.clone());
+        let publish = click(Locator::css("#publish"));
+        g.act(&publish).await.unwrap();
+        g.act(&publish).await.unwrap();
+        let reqs = lock(&ask.2).clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[1].learned.as_deref(),
+            Some("you chose to always ask here")
+        );
+    }
+
+    #[tokio::test]
+    async fn always_allow_with_a_deny_is_not_kept() {
+        let c = Arc::new(Remembering(
+            Decision::Deny,
+            Some(Remember::Allow),
+            Mutex::default(),
+        ));
+        let (_, g, _) = learned_env("deny-allow", c.clone());
+        let now = click(Locator::css("#now"));
+        assert!(g.act(&now).await.is_err());
+        assert!(g.act(&now).await.is_err());
+        assert_eq!(lock(&c.2).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn uploads_always_ask_whatever_was_learned() {
+        let c = Arc::new(Remembering(
+            Decision::Approve,
+            Some(Remember::Allow),
+            Mutex::default(),
+        ));
+        let (_, g, _) = learned_env("upload", c.clone());
+        let up = Action::Upload {
+            target: Locator::css("#publish").into(),
+            paths: vec!["/tmp/cv.pdf".into()],
+        };
+        g.act(&up).await.unwrap();
+        g.act(&up).await.unwrap();
+        assert_eq!(lock(&c.2).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn replay_uses_the_same_memory() {
+        let c = Arc::new(Fixed(
+            Decision::Approve,
+            AtomicUsize::new(0),
+            Mutex::default(),
+        ));
+        let (_, g, _) = learned_env("replay-learned", c.clone());
+        let publish = click(Locator::css("#publish"));
+        let now = click(Locator::css("#now"));
+        g.act(&publish).await.unwrap();
+        g.act(&now).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 2);
+        let step = |action: &Action| ConfirmRequest {
+            learned: None,
+            summary: "x".into(),
+            origin: String::new(),
+            reason: "step marked irreversible".into(),
+            action: action.clone(),
+            run_id: None,
+            task_id: String::new(),
+        };
+        // The preview button: approved from memory, not asked, and allowed when it runs.
+        assert_eq!(g.confirm(&step(&publish)).await.unwrap(), Decision::Approve);
+        g.act(&publish).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 2);
+        // The one that posts: asked, with what it sent last time.
+        assert_eq!(g.confirm(&step(&now)).await.unwrap(), Decision::Approve);
+        g.act(&now).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            lock(&c.2)[2].learned.as_deref(),
+            Some("last time it sent POST /editor/publish")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_form_submit_seen_sending_nothing_still_asks() {
+        let c = Arc::new(Fixed(
+            Decision::Approve,
+            AtomicUsize::new(0),
+            Mutex::default(),
+        ));
+        let mut p = editor();
+        let mut submit = el("button", "Continue");
+        submit.submits = true;
+        p.elements.insert("#go".into(), submit);
+        let dir = temp("submit-floor");
+        let g = Guard::new(c.clone())
+            .effects(Arc::new(EffectsMemory::load(&dir.join("e.json")).unwrap()))
+            .wrap(Arc::new(p), "t1");
+        let go = click(Locator::css("#go"));
+        g.act(&go).await.unwrap();
+        g.act(&go).await.unwrap();
+        assert_eq!(c.1.load(Ordering::SeqCst), 2);
     }
 }

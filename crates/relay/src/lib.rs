@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bagent_cdp::{CdpTransport, Event};
-use bagent_core::relay::{RelayMsg, TabInfo};
+use bagent_core::relay::{RelayMsg, Remember, TabInfo};
 use bagent_core::{Error, Result};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -110,8 +110,8 @@ struct Inner {
     next_id: AtomicU64,
     /// Open `ConfirmAsk`s by id, sent again to each new link.
     asks: Mutex<BTreeMap<u64, RelayMsg>>,
-    /// The popup's answers: (ask id, approve).
-    answers: broadcast::Sender<(u64, bool)>,
+    /// The popup's answers: (ask id, approve, remember).
+    answers: broadcast::Sender<(u64, bool, Option<Remember>)>,
 }
 
 /// What the last extension reported, for status displays.
@@ -233,8 +233,8 @@ impl ExtRelay {
         }
     }
 
-    /// The popup's answers to open asks, as (id, approve).
-    pub fn confirm_answers(&self) -> broadcast::Receiver<(u64, bool)> {
+    /// The popup's answers to open asks, as (id, approve, the user's "remember" choice).
+    pub fn confirm_answers(&self) -> broadcast::Receiver<(u64, bool, Option<Remember>)> {
         self.inner.answers.subscribe()
     }
 
@@ -588,9 +588,13 @@ impl Inner {
                 let _ = self.events.send(ev);
             }
             RelayMsg::Policy { any_tab } => self.any_tab.store(any_tab, Ordering::SeqCst),
-            RelayMsg::ConfirmAnswer { id, approve, .. } => {
+            RelayMsg::ConfirmAnswer {
+                id,
+                approve,
+                remember,
+            } => {
                 if lock(&self.asks).contains_key(&id) {
-                    let _ = self.answers.send((id, approve));
+                    let _ = self.answers.send((id, approve, remember));
                 } else {
                     tracing::debug!("relay: answer to unknown or finished ask {id}");
                 }
