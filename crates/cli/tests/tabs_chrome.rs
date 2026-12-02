@@ -1,5 +1,6 @@
 //! Multi-tab in direct mode against a real Chrome: the agent opens two tabs of its own, acts
 //! in each, switches between them and closes them, leaving the user's tab alone.
+//! A saved two-tab flow replays the same way with no model calls.
 //! Run: `CHROME_PATH=... cargo test -p bagent --test tabs_chrome -- --ignored`.
 
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use bagent::api::{Command, Request};
 use bagent::config::{Config, Paths};
 use bagent::service::{Parts, Service};
 use bagent_cdp::{CdpTransport, Chrome, WsTransport, find_chrome};
-use bagent_core::{Action, Confirm, ConfirmRequest, Decision, Locator, Postcondition};
+use bagent_core::{Action, Confirm, ConfirmRequest, Decision, Flow, Locator, Postcondition, Step};
 use bagent_flow::FlowStore;
 use bagent_guard::{AuditLog, Vault};
 use serde_json::{Value, json};
@@ -120,13 +121,11 @@ async fn page_urls(t: &dyn CdpTransport) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-#[ignore = "needs Chrome (CHROME_PATH)"]
-async fn the_agent_works_in_two_tabs_of_its_own_and_closes_them() {
-    let base = base_url().await;
+/// A headless Chrome and a service attached (directly) to its first tab, the user's.
+async fn attached(name: &str) -> (Chrome, Service, String) {
     let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
     let chrome = Chrome::launch(&bin, true).await.unwrap();
-    let dir = std::env::temp_dir().join(format!("bagent-tabs-chrome-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bagent-{name}-chrome-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let paths = Paths {
         config_dir: dir.join("c"),
@@ -158,6 +157,14 @@ async fn the_agent_works_in_two_tabs_of_its_own_and_closes_them() {
         .as_str()
         .unwrap()
         .to_string();
+    (chrome, svc, user)
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome (CHROME_PATH)"]
+async fn the_agent_works_in_two_tabs_of_its_own_and_closes_them() {
+    let base = base_url().await;
+    let (chrome, svc, user) = attached("tabs").await;
 
     let form = ok(
         &svc,
@@ -232,4 +239,80 @@ async fn the_agent_works_in_two_tabs_of_its_own_and_closes_them() {
         "{urls:?}"
     );
     assert!(!urls.is_empty(), "the user's tab is still open");
+}
+
+fn step(action: Action, url_has: Option<&str>) -> Step {
+    Step {
+        action,
+        locators: vec![],
+        postcondition: url_has.map(|u| Postcondition::UrlMatches(format!("*{u}*"))),
+        irreversible: false,
+        note: None,
+    }
+}
+
+fn fill_step(css: &str, value: &str) -> Step {
+    step(
+        Action::Fill {
+            target: Locator::css(css).into(),
+            value: value.into(),
+        },
+        None,
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome (CHROME_PATH)"]
+async fn a_two_tab_flow_replays_with_no_model_calls() {
+    let base = base_url().await;
+    let (chrome, svc, user) = attached("tabs-replay").await;
+    let flow = Flow {
+        id: "two-tabs".into(),
+        name: "two tabs".into(),
+        version: 1,
+        url_patterns: vec![format!("{base}/*")],
+        vars: vec![],
+        steps: vec![
+            step(
+                Action::Navigate {
+                    url: format!("{base}/ats/"),
+                },
+                Some("/ats/"),
+            ),
+            step(
+                Action::OpenTab {
+                    url: format!("{base}/editor/"),
+                    tab: "t2".into(),
+                },
+                Some("/editor/"),
+            ),
+            fill_step("#title", "Hello"),
+            step(Action::SwitchTab { tab: "t1".into() }, Some("/ats/")),
+            fill_step("#first_name", "Ada"),
+            step(Action::CloseTab { tab: "t2".into() }, None),
+        ],
+        created_at: 0,
+        updated_at: 0,
+    };
+    let json = serde_json::to_string(&flow).unwrap();
+    ok(&svc, Command::FlowImport { json }).await;
+    let r = ok(
+        &svc,
+        Command::FlowRun {
+            name: "two tabs".into(),
+            vars: Default::default(),
+            allow: vec![],
+        },
+    )
+    .await;
+    assert_eq!(r["outcome"], "done", "{r}");
+    assert_eq!(r["llm_calls"], 0);
+
+    // t1 is the user's tab the run started in; it is current again and kept its fill.
+    let tabs = ok(&svc, Command::Tabs).await;
+    assert_eq!(tabs["current"], user.as_str());
+    assert!(has_value(&svc, "#first_name", "Ada").await);
+    let t = WsTransport::connect(chrome.ws_url()).await.unwrap();
+    let urls = page_urls(&t).await;
+    assert!(!urls.iter().any(|u| u.contains("/editor/")), "{urls:?}");
 }

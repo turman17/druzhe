@@ -517,6 +517,28 @@ mod tests {
     }
 
     #[test]
+    fn tab_actions_are_never_irreversible() {
+        let email = filled(Locator::role("textbox", "Email"));
+        let focus = Element {
+            role: "textbox".into(),
+            tag: "input".into(),
+            in_form: true,
+            ..Element::default()
+        };
+        for a in [
+            Action::OpenTab {
+                url: "https://x.test/".into(),
+                tab: "t2".into(),
+            },
+            Action::SwitchTab { tab: "t1".into() },
+            Action::CloseTab { tab: "t2".into() },
+        ] {
+            assert!(irreversible_reason(&step(a.clone()), Some(&email), None).is_none());
+            assert!(live_reason(&a, None, Some(&focus)).is_none(), "{a:?}");
+        }
+    }
+
+    #[test]
     fn enter_with_unknown_focus_fails_closed() {
         assert!(irreversible_reason(&press("Enter"), None, None).is_some());
         let nav = step(Action::Navigate {

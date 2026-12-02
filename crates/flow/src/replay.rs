@@ -11,6 +11,10 @@
 //! step recorded with only a `Target::Ref` and no locators is a recorder bug, and replay
 //! sends it straight to the heal hook.
 //!
+//! Tab actions (`OpenTab`, `SwitchTab`, `CloseTab`) are ordinary steps: the browser runs
+//! them by the flow's tab alias, and their postcondition is checked on the tab they leave
+//! current.
+//!
 //! Confirmation: a step is confirmed before it acts when its stored flag OR the injected
 //! `Classify` (`bagent_guard::irreversible_reason` in production) says it is irreversible,
 //! so an imported or host-saved step with a dropped flag still asks. Heals keep the old flag

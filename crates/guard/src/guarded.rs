@@ -318,7 +318,7 @@ impl Guarded {
         let page_origin = origin(&url);
         let blocked = |e| self.refuse(&page_origin, action, e);
         self.fence(&url).map_err(blocked)?;
-        if let Action::Navigate { url: dest } = action {
+        if let Action::Navigate { url: dest } | Action::OpenTab { url: dest, .. } = action {
             self.fence(dest).map_err(blocked)?;
         }
         let resolved = self.guard.vault.resolve_action(action).map_err(blocked)?;
@@ -1106,6 +1106,39 @@ mod tests {
             assert!(matches!(e.g.act(&go).await, Err(Error::Denied(_))), "{url}");
         }
         assert!(lock(&e.page.acts).is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_tab_is_fenced_and_allowlisted_and_never_asks() {
+        let open = |url: &str| Action::OpenTab {
+            url: url.into(),
+            tab: "t2".into(),
+        };
+        let e = env("open-tab", Decision::Deny);
+        for url in ["http://127.0.0.1:7777/#token=x", "file:///etc/passwd"] {
+            assert!(
+                matches!(e.g.act(&open(url)).await, Err(Error::Denied(_))),
+                "{url}"
+            );
+        }
+        let e = env_with(
+            "open-tab-allow",
+            Decision::Deny,
+            page("https://shop.test/cart"),
+            |g| g.allowlist(OriginAllowlist::new(["shop.test", "mail.test"]).unwrap()),
+        );
+        let r = e.g.act(&open("https://evil.test/")).await;
+        assert!(matches!(r, Err(Error::Denied(_))), "{r:?}");
+        assert!(lock(&e.page.acts).is_empty());
+        e.g.act(&open("https://mail.test/")).await.unwrap();
+        e.g.act(&Action::SwitchTab { tab: "t1".into() })
+            .await
+            .unwrap();
+        e.g.act(&Action::CloseTab { tab: "t2".into() })
+            .await
+            .unwrap();
+        assert_eq!(lock(&e.page.acts).len(), 3);
+        assert_eq!(asked(&e), 0);
     }
 
     #[tokio::test]

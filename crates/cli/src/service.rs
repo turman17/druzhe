@@ -133,6 +133,144 @@ impl Browser for Counted {
     }
 }
 
+/// Where a replay's tab actions run, by browser tab id.
+#[async_trait::async_trait]
+trait TabHost: Send + Sync {
+    /// The current tab; `None` once it closed.
+    async fn current(&self) -> Option<Arc<dyn Browser>>;
+    /// Opens `url` in a new tab, makes it current and returns its id.
+    async fn open(&self, url: &str) -> Result<String>;
+    async fn switch(&self, id: &str) -> Result<()>;
+    async fn close(&self, id: &str) -> Result<()>;
+}
+
+/// The browser a replay drives: each call goes to the current tab, and the tab actions
+/// open, switch and close tabs by the flow's alias. `t1` is the tab current when the run
+/// starts. With no current tab the URL reads `about:blank`, so a flow can still open or
+/// switch after closing the tab it was in.
+struct TabsBrowser<H> {
+    host: H,
+    /// Flow alias to browser tab id, for this run.
+    aliases: Mutex<HashMap<String, String>>,
+}
+
+impl<H: TabHost> TabsBrowser<H> {
+    fn new(host: H, home: Option<String>) -> Self {
+        let aliases = home.map(|id| ("t1".to_string(), id)).into_iter().collect();
+        Self {
+            host,
+            aliases: Mutex::new(aliases),
+        }
+    }
+
+    async fn current(&self) -> bagent_core::Result<Arc<dyn Browser>> {
+        self.host
+            .current()
+            .await
+            .ok_or_else(|| bagent_core::Error::Other("no current tab: the flow closed it".into()))
+    }
+
+    fn id(&self, alias: &str) -> bagent_core::Result<String> {
+        lock(&self.aliases).get(alias).cloned().ok_or_else(|| {
+            bagent_core::Error::Other(format!("tab {alias:?} is not open in this run"))
+        })
+    }
+}
+
+fn tab_err(e: anyhow::Error) -> bagent_core::Error {
+    bagent_core::Error::Other(format!("{e:#}"))
+}
+
+#[async_trait::async_trait]
+impl<H: TabHost> Browser for TabsBrowser<H> {
+    async fn snapshot(&self, opts: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
+        self.current().await?.snapshot(opts).await
+    }
+
+    async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
+        match action {
+            Action::OpenTab { url, tab } => {
+                let id = self.host.open(url).await.map_err(tab_err)?;
+                lock(&self.aliases).insert(tab.clone(), id);
+            }
+            Action::SwitchTab { tab } => {
+                self.host.switch(&self.id(tab)?).await.map_err(tab_err)?;
+            }
+            Action::CloseTab { tab } => {
+                self.host.close(&self.id(tab)?).await.map_err(tab_err)?;
+                lock(&self.aliases).remove(tab);
+            }
+            a => return self.current().await?.act(a).await,
+        }
+        // Another tab's refs, or none: the host's refs are void either way.
+        Ok(ActOutcome {
+            url: self.url().await?,
+            navigated: true,
+        })
+    }
+
+    async fn describe(&self, target: Option<&Target>) -> bagent_core::Result<Option<Element>> {
+        self.current().await?.describe(target).await
+    }
+
+    async fn read_text(&self, scope: Option<&Target>) -> bagent_core::Result<String> {
+        self.current().await?.read_text(scope).await
+    }
+
+    async fn url(&self) -> bagent_core::Result<String> {
+        match self.host.current().await {
+            Some(b) => b.url().await,
+            None => Ok("about:blank".into()),
+        }
+    }
+
+    async fn check(&self, cond: &Postcondition) -> bagent_core::Result<bool> {
+        self.current().await?.check(cond).await
+    }
+}
+
+enum TabOp {
+    Open(String),
+    Switch(String),
+    Close(String),
+}
+
+/// A tab change the replay asks for, answered with the tab's id.
+type TabReq = (TabOp, tokio::sync::oneshot::Sender<Result<String>>);
+
+/// The service's tabs for a replay. The replay runs on another thread while `flow_run` holds
+/// the tab, so tab changes go back to `flow_run` (see `Service::tab_op`).
+struct ServiceTabs {
+    conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
+    ops: mpsc::UnboundedSender<TabReq>,
+}
+
+impl ServiceTabs {
+    async fn ask(&self, op: TabOp) -> Result<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.ops
+            .send((op, tx))
+            .map_err(|_| anyhow!("the run ended"))?;
+        rx.await.context("the run ended")?
+    }
+}
+
+#[async_trait::async_trait]
+impl TabHost for ServiceTabs {
+    async fn current(&self) -> Option<Arc<dyn Browser>> {
+        Some(self.conn.lock().await.as_ref()?.cur()?.browser.clone())
+    }
+    async fn open(&self, url: &str) -> Result<String> {
+        self.ask(TabOp::Open(url.into())).await
+    }
+    async fn switch(&self, id: &str) -> Result<()> {
+        self.ask(TabOp::Switch(id.into())).await.map(drop)
+    }
+    async fn close(&self, id: &str) -> Result<()> {
+        self.ask(TabOp::Close(id.into())).await.map(drop)
+    }
+}
+
 /// Loopback ports of our own services, which the agent, the screencast and recordings never
 /// reach: the dashboard (this process's, or the one `bagent ui` announced).
 #[derive(Default)]
@@ -766,6 +904,11 @@ impl Service {
     /// it current.
     pub async fn open_tab(&self, url: &str) -> Result<Value> {
         let _busy = self.exclusive("a tab change").await?;
+        self.open_tab_held(url).await
+    }
+
+    /// `open_tab` for a caller that already holds the tab (`exclusive`).
+    async fn open_tab_held(&self, url: &str) -> Result<Value> {
         self.guard(&[])?.check_url(url)?;
         let mut conn = self.conn.lock().await;
         let (source, cdp) = self.ensure_link(&mut conn).await?;
@@ -795,6 +938,11 @@ impl Service {
     /// one the user handed over, or any with `any_tab`. Brings it to the front.
     pub async fn switch_tab(&self, id: &str) -> Result<Value> {
         let _busy = self.exclusive("a tab change").await?;
+        self.switch_tab_held(id).await
+    }
+
+    /// `switch_tab` for a caller that already holds the tab (`exclusive`).
+    async fn switch_tab_held(&self, id: &str) -> Result<Value> {
         let mut conn = self.conn.lock().await;
         if let Some(c) = conn.as_mut() {
             self.prune(c);
@@ -848,6 +996,11 @@ impl Service {
     /// open or attach.
     pub async fn close_tab(&self, id: &str) -> Result<Value> {
         let _busy = self.exclusive("a tab change").await?;
+        self.close_tab_held(id).await
+    }
+
+    /// `close_tab` for a caller that already holds the tab (`exclusive`).
+    async fn close_tab_held(&self, id: &str) -> Result<Value> {
         let mut conn = self.conn.lock().await;
         let c = conn.as_mut().ok_or_else(|| anyhow!("not connected"))?;
         let ours = c.tabs.get(id).and_then(|t| t.owner) == Some(Owner::Agent);
@@ -871,6 +1024,26 @@ impl Service {
         }
         self.bump();
         Ok(json!({"closed": id, "current": c.current}))
+    }
+
+    /// The browser id of the current tab, if any.
+    pub async fn current_tab_id(&self) -> Option<String> {
+        self.conn.lock().await.as_ref()?.current.clone()
+    }
+
+    /// Runs a replay's tab change; the replay's `flow_run` holds the tab.
+    async fn tab_op(&self, op: TabOp) -> Result<String> {
+        match op {
+            TabOp::Open(url) => {
+                let v = self.open_tab_held(&url).await?;
+                v["tab"]["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("opened a tab with no id")
+            }
+            TabOp::Switch(id) => self.switch_tab_held(&id).await.map(|_| id),
+            TabOp::Close(id) => self.close_tab_held(&id).await.map(|_| id),
+        }
     }
 
     /// Whether the agent may switch to tabs that are neither its own nor handed over.
@@ -1223,12 +1396,34 @@ impl Service {
         let (run_id, cancel) = self.start_run(request_id);
         let res = async {
             let _busy = self.exclusive(&format!("flow {:?}", flow.name)).await?;
+            self.browser().await?;
+            let (ops, mut asks) = mpsc::unbounded_channel();
+            let tabs = ServiceTabs {
+                conn: self.conn.clone(),
+                ops,
+            };
+            let tabs = TabsBrowser::new(tabs, self.current_tab_id().await);
             let g = self
                 .guard(allow)?
                 .run(run_id.clone(), cancel)
-                .wrap(self.browser().await?, format!("flow:{}", flow.name));
+                .wrap(Arc::new(tabs), format!("flow:{}", flow.name));
             let g = Arc::new(g);
-            let r = replay(g.clone(), heal, self.store.clone(), flow.clone(), vars).await;
+            let mut run = std::pin::pin!(replay(
+                g.clone(),
+                heal,
+                self.store.clone(),
+                flow.clone(),
+                vars
+            ));
+            let r = loop {
+                tokio::select! {
+                    r = &mut run => break r,
+                    Some((op, reply)) = asks.recv() => {
+                        // The replay waits for the answer; it may have stopped meanwhile.
+                        let _ = reply.send(self.tab_op(op).await);
+                    }
+                }
+            };
             Ok::<_, anyhow::Error>((g, r))
         }
         .await;
@@ -1610,6 +1805,123 @@ mod tests {
         let acts = fake.acts.lock().unwrap();
         assert_eq!(acts.len(), 2);
         assert!(matches!(&acts[0], Action::Fill { value, .. } if value == "hi"));
+    }
+
+    /// Tabs by browser id for `TabsBrowser`; opened ones are numbered from 100.
+    #[derive(Default)]
+    struct FakeHost {
+        tabs: Mutex<HashMap<String, Arc<FakeBrowser>>>,
+        current: Mutex<Option<String>>,
+        closed: Mutex<Vec<String>>,
+        opened: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TabHost for FakeHost {
+        async fn current(&self) -> Option<Arc<dyn Browser>> {
+            let id = lock(&self.current).clone()?;
+            let b: Arc<dyn Browser> = lock(&self.tabs).get(&id)?.clone();
+            Some(b)
+        }
+        async fn open(&self, url: &str) -> Result<String> {
+            let id = (100 + self.opened.fetch_add(1, Ordering::SeqCst)).to_string();
+            lock(&self.tabs).insert(id.clone(), Arc::new(FakeBrowser::new(url)));
+            *lock(&self.current) = Some(id.clone());
+            Ok(id)
+        }
+        async fn switch(&self, id: &str) -> Result<()> {
+            if !lock(&self.tabs).contains_key(id) {
+                bail!("no tab {id}");
+            }
+            *lock(&self.current) = Some(id.into());
+            Ok(())
+        }
+        async fn close(&self, id: &str) -> Result<()> {
+            lock(&self.tabs).remove(id).context("no such tab")?;
+            lock(&self.closed).push(id.into());
+            let mut cur = lock(&self.current);
+            if cur.as_deref() == Some(id) {
+                *cur = None;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tabs_browser_maps_flow_aliases_to_the_tabs_it_opens() {
+        let home = Arc::new(FakeBrowser::new("https://shop.test/form"));
+        let host = FakeHost::default();
+        lock(&host.tabs).insert("home".into(), home.clone());
+        *lock(&host.current) = Some("home".into());
+        let b = TabsBrowser::new(host, Some("home".into()));
+        let open = |tab: &str| Action::OpenTab {
+            url: "https://mail.test/inbox".into(),
+            tab: tab.into(),
+        };
+        let switch = |tab: &str| Action::SwitchTab { tab: tab.into() };
+
+        let out = b.act(&open("t2")).await.unwrap();
+        assert_eq!(out.url, "https://mail.test/inbox");
+        assert!(out.navigated, "refs of the old tab are void");
+        let click = Action::Click {
+            target: Ref(1).into(),
+        };
+        b.act(&click).await.unwrap();
+        let mail = lock(&b.host.tabs)["100"].clone();
+        assert_eq!(*lock(&mail.acts), vec![click.clone()]);
+
+        b.act(&switch("t1")).await.unwrap();
+        assert_eq!(b.url().await.unwrap(), "https://shop.test/form");
+        b.act(&click).await.unwrap();
+        assert_eq!(lock(&home.acts).len(), 1);
+
+        b.act(&Action::CloseTab { tab: "t2".into() }).await.unwrap();
+        assert_eq!(*lock(&b.host.closed), vec!["100".to_string()]);
+        let e = b.act(&switch("t2")).await.unwrap_err();
+        assert!(e.to_string().contains("t2"), "{e}");
+        let e = b.act(&switch("t9")).await.unwrap_err();
+        assert!(e.to_string().contains("t9"), "{e}");
+
+        // The current tab closed: tab actions still run, nothing else does.
+        b.act(&Action::CloseTab { tab: "t1".into() }).await.unwrap();
+        assert_eq!(b.url().await.unwrap(), "about:blank");
+        assert!(b.act(&click).await.is_err());
+        b.act(&open("t2")).await.unwrap();
+        assert_eq!(b.url().await.unwrap(), "https://mail.test/inbox");
+    }
+
+    #[tokio::test]
+    async fn flow_run_switches_tabs_through_the_service() {
+        let (s, fake, _) = svc("runtabs", Decision::Approve).await;
+        let b = Arc::new(FakeBrowser::new("https://b.test/editor"));
+        s.add_test_tab("B", b.clone(), true).await;
+        let mut f: Flow = serde_json::from_str(&flow_json("tabs")).unwrap();
+        let tab = |action| Step {
+            action,
+            locators: vec![],
+            postcondition: None,
+            irreversible: false,
+            note: None,
+        };
+        // t1 is the tab current when the run starts.
+        f.steps = vec![
+            f.steps[0].clone(),
+            tab(Action::SwitchTab { tab: "t1".into() }),
+            tab(Action::SwitchTab { tab: "t2".into() }),
+        ];
+        let json = serde_json::to_string(&f).unwrap();
+        call(&s, json!({"action": "flow_import", "json": json})).await;
+        let r = call(
+            &s,
+            json!({"action": "flow_run", "name": "tabs", "vars": {"q": "hi"}}),
+        )
+        .await;
+        let d = r.data.unwrap();
+        assert_eq!(d["outcome"], "needs_heal", "{d}");
+        assert_eq!(d["step_index"], 2);
+        assert_eq!(fake.acts.lock().unwrap().len(), 1);
+        assert!(b.acts.lock().unwrap().is_empty());
+        assert_eq!(s.current_tab_id().await.as_deref(), Some(EMBEDDED));
     }
 
     #[tokio::test]

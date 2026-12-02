@@ -64,13 +64,15 @@ impl OriginAllowlist {
         }
     }
 
-    /// Checks the page the action runs on and, for `Navigate`, the destination. Pass the
-    /// destination with placeholders already resolved.
+    /// Checks the page the action runs on and, for `Navigate` and `OpenTab`, the
+    /// destination. Switching or closing a tab touches no page: the next action is checked
+    /// on the tab it lands on. Pass the destination with placeholders already resolved.
     pub fn check_action(&self, page_url: &str, action: &Action) -> Result<()> {
-        if let Action::Navigate { url } = action {
-            return self.check_url(url);
+        match action {
+            Action::Navigate { url } | Action::OpenTab { url, .. } => self.check_url(url),
+            Action::SwitchTab { .. } | Action::CloseTab { .. } => Ok(()),
+            _ => self.check_url(page_url),
         }
-        self.check_url(page_url)
     }
 }
 
@@ -231,6 +233,41 @@ mod tests {
             .check_action("https://example.com/", &go("https://evil.test/"))
             .unwrap_err();
         assert!(matches!(err, Error::Denied(_)));
+    }
+
+    #[test]
+    fn open_tab_checks_its_destination() {
+        let l = list(&["example.com"]);
+        let open = |url: &str| Action::OpenTab {
+            url: url.into(),
+            tab: "t2".into(),
+        };
+        assert!(
+            l.check_action("https://other.test/", &open("https://example.com/"))
+                .is_ok()
+        );
+        assert!(matches!(
+            l.check_action("https://example.com/", &open("https://evil.test/")),
+            Err(Error::Denied(_))
+        ));
+        assert!(
+            OriginAllowlist::default()
+                .check_action("https://x.test/", &open("file:///etc/passwd"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn switching_or_closing_a_tab_touches_no_page() {
+        // The next action is checked against the tab it lands on; a closed current tab has
+        // no page at all.
+        let l = list(&["example.com"]);
+        for a in [
+            Action::SwitchTab { tab: "t1".into() },
+            Action::CloseTab { tab: "t2".into() },
+        ] {
+            assert!(l.check_action("about:blank", &a).is_ok(), "{a:?}");
+        }
     }
 
     #[test]
