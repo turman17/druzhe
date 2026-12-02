@@ -52,17 +52,17 @@ Branch `feat/captcha-handover` off `feat/speed`.
 
 ## Tasks (herdr; F by the lead; A is the only Rust builder, with `nice -n 15` and 4 jobs; B runs in parallel)
 - [x] **F (S), contract.** core relay.rs + protocol.ts + the fixture.
-- [ ] **A (M), Rust.**
+- [x] **A (M), Rust.**
   - Files: crates/cli (service handover, the mcp `wait_for_user` tool and instructions, the ui SSE
     event, the system notification), crates/relay (passing attention through), crates/agent (using
     the handover).
   - Tests: the handover clears when the fake page stops showing a CAPTCHA, times out, and sends
     attention and clear; a live `#[ignore]` test on fixtures/sites/captcha where the test removes the
     widget, the handover returns "solved", and the system notification goes through a stub command.
-- [ ] **B (M), extension and webui.**
+- [x] **B (M), extension and webui.**
   - The Attention handling, notification, popup state and dashboard banner.
   - Tests: view states, notification calls (fake chrome), clear; webui mock and tests.
-- [ ] **C (S), lead: floating cursor** (user request).
+- [x] **C (S), lead: floating cursor** (user request).
   - The cursor never sits still. While idle and between steps it floats: a gentle 3–4 px bob with a
     slight tilt on a ~2.4 s loop, applied to the inner arrow and tag only. The wrapper's translate
     stays exact, so the click-position check (`drawn()`) is unaffected.
@@ -70,7 +70,7 @@ Branch `feat/captcha-handover` off `feat/speed`.
   - Gliding pauses the float.
   - Reduced motion turns all of it off.
   - Files: crates/page/src/overlay/overlay.js, and the overlay test (state reports `floating`).
-- [ ] **D (S), lead.** Merge, verify, docs (README Safety: CAPTCHAs are handed to you), CHANGELOG, and a
+- [x] **D (S), lead.** Merge, verify, docs (README Safety: CAPTCHAs are handed to you), CHANGELOG, and a
   live check in a visible test Chrome on the captcha fixture.
 
 ## Verify

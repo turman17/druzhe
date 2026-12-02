@@ -84,6 +84,12 @@ change it. It closes only tabs it opened. For open-ended requests it reports wha
 which items to start, and it always asks before publishing, sending, submitting, paying or deleting.
 In direct mode (no extension) the same rule comes from `[chrome] any_tab` in the config.
 
+### CAPTCHAs
+
+Druzhe never solves CAPTCHAs. When one appears it brings that tab to the front and asks you: a Chrome
+notification ("Druzhe needs you: solve the check on <site>"), the amber icon and the popup's **Go to tab**,
+and a banner on the dashboard. Solve it, and Druzhe notices and continues by itself (it waits up to 5 minutes).
+
 ### Approvals and watching
 
 Druzhe learns which buttons matter. The first time it meets a button that might commit something it asks,

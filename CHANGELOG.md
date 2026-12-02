@@ -7,6 +7,11 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 The first v1 build. Not released yet.
 
 ### Added
+- CAPTCHA handover: when a page shows a CAPTCHA or another human check, Druzhe brings the tab to the
+  front, notifies you (Chrome notification, amber icon, popup "Needs you", dashboard banner, or a system
+  notification without the extension), waits while the cursor breathes, and continues by itself once you
+  pass the check. It never tries to solve it. MCP tool `wait_for_user`.
+- The cursor floats between steps, glides by distance, presses on click and carries a "Druzhe" tag.
 - Learned approvals: Druzhe watches what each button does (sends data to the site, navigates, or only
   changes the page) and remembers it per site. Buttons that only change the page stop asking, and buttons
   that sent data always ask, saying what they sent last time. The popup and dashboard offer "Always allow
