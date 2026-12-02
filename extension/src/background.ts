@@ -1,7 +1,7 @@
 // MV3 service worker: wires chrome.* into the Router and keeps the native port to the bridge up.
 // Runs again on every worker start, so it reconnects whenever Chrome wakes it.
 
-import { Approvals, indicator, type IconName } from "./approvals";
+import { Approvals, indicator, type IconName, type Remember } from "./approvals";
 import { Connection, type ConnStatus } from "./connection";
 import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
 import type { PopupState, UsableTab } from "./view";
@@ -155,7 +155,7 @@ export type PopupRequest =
   | { kind: "attach_tab"; tabId: number }
   | { kind: "remove_tab"; tabId: number }
   | { kind: "set_any_tab"; value: boolean }
-  | { kind: "answer"; id: number; approve: boolean }
+  | { kind: "answer"; id: number; approve: boolean; remember?: Remember }
   | { kind: "retry" };
 
 async function popupState(): Promise<PopupState> {
@@ -192,7 +192,7 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
       await router.setAnyTab(req.value);
       break;
     case "answer":
-      approvals.answer(req.id, req.approve);
+      approvals.answer(req.id, req.approve, req.remember);
       break;
     case "retry":
       conn.connect();

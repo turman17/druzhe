@@ -1,7 +1,8 @@
-/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults. */
+/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults,
+   and the buttons the guard has learned per site. */
 (function () {
-  const { Button, Card, Field, Input, Select, Dot, Loading, ErrorLine, PageHead, useAsync } = window.BA.ui;
-  const { settingsErrors } = window.BA.view;
+  const { Button, Card, Field, Input, Select, Dot, Empty, Loading, ErrorLine, PageHead, useAsync } = window.BA.ui;
+  const { settingsErrors, learnedRow } = window.BA.view;
 
   const KINDS = ['anthropic', 'openai', 'openrouter', 'ollama', 'gemini'];
   const TIERS = [
@@ -25,6 +26,44 @@
             onChange={(e) => onChange(`${pid}/${e.target.value}`)} />
         </Field>
       </div>
+    );
+  }
+
+  // What each button did when clicked, and whether the user overrode it. Forget makes it unknown again.
+  function Remembered({ api, toast }) {
+    const res = useAsync(() => api.learned(), [api]);
+    const [busy, setBusy] = React.useState(null);
+    const forget = async (l) => {
+      setBusy(l.key);
+      try {
+        await api.forgetLearned(l.key);
+        res.setData(res.data.filter((x) => x.key !== l.key));
+        toast(`forgot ${l.name}`);
+      } catch (e) { toast(e.message, 'danger'); }
+      setBusy(null);
+    };
+    return (
+      <Card title="Remembered buttons" meta="learned from what each click sent; forget one to ask about it again" pad={false}>
+        {!res.data
+          ? <div style={{ padding: 12 }}><ErrorLine error={res.error} onRetry={res.reload} />{!res.error && <Loading />}</div>
+          : res.data.length === 0
+            ? <Empty>nothing remembered yet</Empty>
+            : <div className="ba-table-wrap"><table className="ba-table">
+              <thead><tr><th>Site</th><th>Button</th><th>What it did</th><th>Your choice</th><th></th></tr></thead>
+              <tbody>{res.data.map((l) => {
+                const r = learnedRow(l);
+                return (
+                  <tr key={l.key}>
+                    <td className="mono">{r.site}</td>
+                    <td className="mono">{r.button}</td>
+                    <td>{r.did}</td>
+                    <td>{r.choice}</td>
+                    <td><Button size="sm" variant="ghost" onClick={() => forget(l)} disabled={busy === l.key} aria-label={`Forget ${l.name} on ${r.site}`}>Forget</Button></td>
+                  </tr>
+                );
+              })}</tbody>
+            </table></div>}
+      </Card>
     );
   }
 
@@ -92,6 +131,8 @@
               </label>
             </div>
           </Card>
+
+          <Remembered api={api} toast={toast} />
         </div>
       </div>
     );

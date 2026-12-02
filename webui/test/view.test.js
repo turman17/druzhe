@@ -96,3 +96,22 @@ test('tone covers every status the API sends', () => {
   }
   assert.equal(v.tone('nope'), 'off');
 });
+
+test('rememberFor: always allow only with approve, always ask with either', () => {
+  assert.equal(v.rememberFor('allow', 'approve'), 'allow');
+  assert.equal(v.rememberFor('allow', 'deny'), undefined);
+  assert.equal(v.rememberFor('ask', 'approve'), 'ask');
+  assert.equal(v.rememberFor('ask', 'deny'), 'ask');
+  assert.equal(v.rememberFor(null, 'approve'), undefined);
+});
+
+test('learnedRow says what the button did and the choice', () => {
+  const base = { key: 'k', origin: 'https://substack.com', role: 'button', name: 'Publish now', seen: 1 };
+  assert.deepEqual(v.learnedRow({ ...base, kind: 'commits', last: 'POST /publish' }),
+    { site: 'substack.com', button: 'button "Publish now"', did: 'sent POST /publish', choice: 'asks (learned)' });
+  assert.equal(v.learnedRow({ ...base, kind: 'ui_only' }).did, 'only changes the page');
+  assert.equal(v.learnedRow({ ...base, kind: 'ui_only' }).choice, 'allowed (learned)');
+  assert.equal(v.learnedRow({ ...base, kind: 'commits', user: 'allow' }).choice, 'always allow');
+  assert.equal(v.learnedRow({ ...base, kind: 'ui_only', user: 'ask' }).choice, 'always ask');
+  assert.equal(v.siteOf('not a url'), 'not a url');
+});

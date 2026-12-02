@@ -192,6 +192,28 @@
     return TONE[status] || 'off';
   }
 
+  // What an approval remembers for the element on its site. "Always allow" only counts with
+  // approve, so a deny never stops the asking; "always ask" counts with either decision.
+  function rememberFor(choice, decision) {
+    if (choice === 'allow') return decision === 'approve' ? 'allow' : undefined;
+    return choice === 'ask' ? 'ask' : undefined;
+  }
+
+  // "https://substack.com:8080" -> "substack.com:8080"; anything unparsable as is.
+  function siteOf(origin) {
+    try { return new URL(origin).host || origin; } catch (e) { return origin; }
+  }
+
+  // One remembered button as Settings shows it: what it did and the user's choice.
+  function learnedRow(l) {
+    return {
+      site: siteOf(l.origin),
+      button: `${l.role} "${l.name}"`,
+      did: l.kind === 'commits' ? (l.last ? `sent ${l.last}` : 'sends data') : 'only changes the page',
+      choice: l.user === 'allow' ? 'always allow' : l.user === 'ask' ? 'always ask' : l.kind === 'commits' ? 'asks (learned)' : 'allowed (learned)',
+    };
+  }
+
   // Applies one SSE event to the live state {run, confirmations, connection}; returns a new state.
   function applyEvent(state, type, data) {
     switch (type) {
@@ -232,5 +254,6 @@
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
     sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
+    rememberFor, siteOf, learnedRow,
   };
 });

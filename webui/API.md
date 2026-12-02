@@ -27,7 +27,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/runs/{id}/screenshot` | | `image/jpeg`: the newest live-view frame seen during the run (up to 5s after it ended); 404 if none |
 | GET | `/api/runs/{id}/recording` | | `image/gif` from `data_dir/recordings/<id>.gif`; 404 if none, 400 for an id outside `[A-Za-z0-9_.-]` |
 | GET | `/api/confirmations` | | `Confirmation[]` (pending only, oldest first) |
-| POST | `/api/confirmations/{id}` | `{ "decision": "approve" \| "deny" }` | `{ "id", "decision" }` |
+| POST | `/api/confirmations/{id}` | `{ "decision": "approve" \| "deny", "remember"?: "allow" \| "ask" }` | `{ "id", "decision" }` (`remember` saves a per-site choice for the element) |
 | GET | `/api/flows` | | `FlowSummary[]` |
 | GET | `/api/flows/{id}` | | `FlowDetail` |
 | PUT | `/api/flows/{id}/vars` | `{ "defaults": { name: value } }` | `FlowDetail` |
@@ -39,6 +39,8 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/usage?days=30` | | `Usage` |
 | GET | `/api/settings` | | `Settings` |
 | PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref) |
+| GET | `/api/learned` | | `Learned[]` |
+| DELETE | `/api/learned/{key}` | | `{ "key" }` (404 if not remembered) |
 | GET | `/api/connection` | | `Connection` |
 | PUT | `/api/connection` | `{ "mode": "auto_connect" \| "extension" }` | `Connection` |
 | POST | `/api/connection/tabs/{id}/attach` | `{}` | `Connection` |
@@ -70,6 +72,8 @@ Provider      { id, kind: "anthropic"|"openai"|"openrouter"|"ollama"|"gemini", b
                 api_key: "env:NAME"|null, key_present }   // key_present: the env var is set (read-only)
                 // tiers.*: "auto" or "<provider id>/<model>"
 Allowlist     { default_origins: string[], ask_on_new_origin }
+Learned       { key, origin, role, name, kind: "ui_only"|"commits", last?: "POST /path", seen,
+                user?: "allow"|"ask" }                   // user: the override from an approval
 Connection    { mode: "auto_connect"|"extension", status: ConnectionStatus, chrome: { version, endpoint } | null,
                 extension: { connected, version, last_seen, host_installed } | null, tabs: Tab[] }
 ConnectionStatus "connected"|"connecting"|"disconnected"|"not_set_up"|"waiting"

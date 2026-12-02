@@ -60,6 +60,7 @@
     if (s.run && s.run.started_at) rebase(s, now() - 120 - s.run.started_at);
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
+    s.learned = s.learned || [];
     let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection };
     const subs = new Set();
     let script = (s.events || []).slice();
@@ -152,6 +153,7 @@
         const c = live.confirmations.find((x) => x.id === m[1]);
         if (!c) return err(404, 'confirmation not found or already resolved');
         if (body.decision !== 'approve' && body.decision !== 'deny') return err(400, 'decision must be approve or deny');
+        if (body.remember != null && body.remember !== 'allow' && body.remember !== 'ask') return err(400, 'remember must be allow or ask');
         emit('confirmation_resolved', { id: c.id, decision: body.decision });
         if (live.run && live.run.id === c.run_id) {
           emit('run_status', { run_id: c.run_id, status: body.decision === 'approve' ? 'running' : 'stopped', totals: live.run.totals });
@@ -222,6 +224,12 @@
         if (first) return err(400, `${first[0]}: ${first[1]}`);
         s.settings = body;
         return json(200, s.settings);
+      }],
+      ['GET', /^\/api\/learned$/, () => json(200, s.learned)],
+      ['DELETE', /^\/api\/learned\/(.+)$/, (m) => {
+        if (!s.learned.some((x) => x.key === m[1])) return err(404, 'not remembered');
+        s.learned = s.learned.filter((x) => x.key !== m[1]);
+        return json(200, { key: m[1] });
       }],
       ['GET', /^\/api\/connection$/, () => json(200, live.connection)],
       ['PUT', /^\/api\/connection$/, (m, q, body) => {

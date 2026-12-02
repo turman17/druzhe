@@ -1,0 +1,39 @@
+[
+  {
+    "key": "https://substack.com|button|publish",
+    "origin": "https://substack.com",
+    "role": "button",
+    "name": "Publish",
+    "kind": "ui_only",
+    "seen": 3
+  },
+  {
+    "key": "https://substack.com|button|publish now",
+    "origin": "https://substack.com",
+    "role": "button",
+    "name": "Publish now",
+    "kind": "commits",
+    "last": "POST /api/v1/drafts/publish",
+    "seen": 2
+  },
+  {
+    "key": "https://boards.greenhouse.io|button|submit application",
+    "origin": "https://boards.greenhouse.io",
+    "role": "button",
+    "name": "Submit application",
+    "kind": "commits",
+    "last": "POST /embed/job_app",
+    "seen": 1,
+    "user": "ask"
+  },
+  {
+    "key": "https://mail.example.com|button|archive",
+    "origin": "https://mail.example.com",
+    "role": "button",
+    "name": "Archive",
+    "kind": "commits",
+    "last": "POST /mail/archive",
+    "seen": 6,
+    "user": "allow"
+  }
+]

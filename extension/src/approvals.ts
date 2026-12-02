@@ -40,9 +40,9 @@ export class Approvals {
   }
 
   /** Sends the answer at most once, and only for a request still pending. */
-  answer(id: number, approve: boolean): boolean {
+  answer(id: number, approve: boolean, remember?: Remember): boolean {
     if (!this.drop(id)) return false;
-    this.send({ type: "confirm_answer", id, approve });
+    this.send({ type: "confirm_answer", id, approve, ...(remember !== undefined && { remember }) });
     this.changed();
     return true;
   }
@@ -60,6 +60,15 @@ export class Approvals {
     this.pending = rest;
     return true;
   }
+}
+
+export type Remember = "allow" | "ask";
+
+/** What to remember for the element on this site. "Always allow" only counts with Approve, so a
+ *  Deny never teaches the daemon to stop asking; "Always ask" counts with either button. */
+export function rememberFor(choice: Remember | undefined, approve: boolean): Remember | undefined {
+  if (choice === "allow") return approve ? "allow" : undefined;
+  return choice;
 }
 
 export type IconName = "idle" | "active" | "attention";
