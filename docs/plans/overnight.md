@@ -18,7 +18,7 @@ If usage limits stop the session, resume from the first unchecked step here
 ## 2. Audit again (review wave 3)
 - [x] code-reviewer over the whole of feat/v1 (not only the last diff): security, correctness, fake
       tests, spec coverage of docs/specs/v1.md acceptance criteria.
-- [ ] Route findings to fix tasks; fix highs before anything else; verify green.
+- [x] Route findings to fix tasks; fix highs before anything else; verify green.
 - [ ] /simplify pass and docs (README, CHANGELOG, ADRs if a decision changed).
 
 ## 3. Name (Nadsat-style Ukrainian)
