@@ -21,7 +21,7 @@
 //! type on another origin.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bagent_core::{
@@ -31,16 +31,13 @@ use bagent_core::{
 use url::Url;
 
 use crate::classify::{element_label, live_reason};
+use crate::lock;
 use crate::untrusted::wrap_untrusted;
 use crate::vault::action_placeholders;
 use crate::{
     AuditDecision, AuditEntry, AuditLog, CaptchaKind, OriginAllowlist, Vault, VaultGrants,
     detect_captcha,
 };
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// The rules for a session: who confirms, which origins, which profile, where to audit.
 /// Cheap to clone; [`Guard::wrap`] puts a browser behind it for one task.
@@ -72,8 +69,8 @@ impl Guard {
         }
     }
 
-    /// Ties every `Guarded` this wraps to daemon run `run_id` (as `Guarded::for_run`), for
-    /// callers that wrap internally (the agent).
+    /// Ties every `Guarded` this wraps to daemon run `run_id`, which `cancel` can stop
+    /// between steps.
     pub fn run(mut self, run_id: impl Into<String>, cancel: Arc<AtomicBool>) -> Self {
         self.run = Some((run_id.into(), cancel));
         self
@@ -120,12 +117,18 @@ impl Guard {
     /// The origin rules for a URL fetched outside the browser (`web_read`): our own services
     /// are off limits, and the allowlist applies.
     pub fn check_url(&self, url: &str) -> Result<()> {
+        self.fence(url)?;
+        self.allow.check_url(url)
+    }
+
+    /// Refuses `url` when it is one of our own local services.
+    fn fence(&self, url: &str) -> Result<()> {
         if self.is_off_limits(url) {
             return Err(Error::Denied(
                 "the browser-agent dashboard and relay are off limits".into(),
             ));
         }
-        self.allow.check_url(url)
+        Ok(())
     }
 
     pub fn wrap(&self, inner: Arc<dyn Browser>, task_id: impl Into<String>) -> Guarded {
@@ -179,13 +182,6 @@ pub struct Guarded {
 }
 
 impl Guarded {
-    /// Ties this guard to a daemon run that `cancel` can stop between steps.
-    pub fn for_run(mut self, run_id: impl Into<String>, cancel: Arc<AtomicBool>) -> Self {
-        self.run_id = Some(run_id.into());
-        self.cancel = cancel;
-        self
-    }
-
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
@@ -208,23 +204,7 @@ impl Guarded {
     }
 
     fn fence(&self, url: &str) -> Result<()> {
-        if self.guard.is_off_limits(url) {
-            return Err(Error::Denied(
-                "the browser-agent dashboard and relay are off limits".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Writes one audit line.
-    pub fn audit(
-        &self,
-        origin: &str,
-        action: &Action,
-        decision: AuditDecision,
-        reason: Option<String>,
-    ) -> Result<()> {
-        self.audit_line(origin, action, decision, reason, false)
+        self.guard.fence(url)
     }
 
     fn audit_line(
@@ -256,7 +236,7 @@ impl Guarded {
 
     /// An audit line that can't stop anything any more (refusals, outcomes): log a failure.
     fn log(&self, origin: &str, action: &Action, d: AuditDecision, reason: Option<String>) {
-        if let Err(e) = self.audit(origin, action, d, reason) {
+        if let Err(e) = self.audit_line(origin, action, d, reason, false) {
             tracing::error!("audit log: {e}");
         }
     }
@@ -337,21 +317,15 @@ impl Guarded {
         let url = self.inner.url().await?;
         let page_origin = origin(&url);
         let blocked = |e| self.refuse(&page_origin, action, e);
-        if let Err(e) = self.fence(&url) {
-            return Err(blocked(e));
+        self.fence(&url).map_err(blocked)?;
+        if let Action::Navigate { url: dest } = action {
+            self.fence(dest).map_err(blocked)?;
         }
-        if let Action::Navigate { url: dest } = action
-            && let Err(e) = self.fence(dest)
-        {
-            return Err(blocked(e));
-        }
-        let resolved = match self.guard.vault.resolve_action(action) {
-            Ok(r) => r,
-            Err(e) => return Err(blocked(e)),
-        };
-        if let Err(e) = self.guard.allow.check_action(&url, resolved.expose()) {
-            return Err(blocked(e));
-        }
+        let resolved = self.guard.vault.resolve_action(action).map_err(blocked)?;
+        self.guard
+            .allow
+            .check_action(&url, resolved.expose())
+            .map_err(blocked)?;
         let keys = action_placeholders(action);
         let (el, focus) = match self.element(action, !keys.is_empty()).await {
             Ok(v) => v,
@@ -514,7 +488,7 @@ fn error_kind(e: &Error) -> &'static str {
 }
 
 /// `scheme://host[:port]`, or the URL unchanged when it has none.
-pub fn origin(url: &str) -> String {
+pub(crate) fn origin(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
             let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -526,7 +500,7 @@ pub fn origin(url: &str) -> String {
 
 /// e.g. `click button "Submit application"`, for a confirmation prompt; the element is the
 /// live one when known, else the target as written.
-pub fn summary(action: &Action, el: Option<&Element>) -> String {
+pub(crate) fn summary(action: &Action, el: Option<&Element>) -> String {
     let verb = serde_json::to_value(action)
         .ok()
         .and_then(|v| v["action"].as_str().map(String::from))
@@ -1219,9 +1193,14 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_runs_stop_and_deny() {
-        let e = env("cancel", Decision::Approve);
         let cancel = Arc::new(AtomicBool::new(true));
-        let g = e.g.for_run("run-1", cancel);
+        let e = env_with(
+            "cancel",
+            Decision::Approve,
+            page("https://shop.test/cart"),
+            |g| g.run("run-1", cancel),
+        );
+        let g = e.g;
         assert!(g.act(&click(Ref(1))).await.is_err());
         assert!(g.snapshot(&SnapshotOpts::default()).await.is_err());
         assert!(lock(&e.page.acts).is_empty());

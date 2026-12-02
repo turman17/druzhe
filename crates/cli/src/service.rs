@@ -28,6 +28,7 @@ use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::{ConfirmChain, PairingSlot};
 use crate::connect::{self, Tab};
+use crate::lock;
 use crate::record::{self, Live};
 
 /// Where a command streams progress events (`bagent run` steps) to the client.
@@ -37,10 +38,6 @@ pub type Events = mpsc::UnboundedSender<Value>;
 const PAIR_WAIT: Duration = Duration::from_secs(120);
 /// How long an action waits for another client's action or run on the tab to finish.
 const ACTION_WAIT: Duration = Duration::from_secs(30);
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
@@ -120,6 +117,11 @@ impl Fence {
         let relay = *lock(&self.relay_port);
         mine.into_iter().chain(announced).chain(relay).collect()
     }
+
+    /// True when `url` is one of our own services.
+    fn blocks(&self, url: &str) -> bool {
+        bagent_guard::is_local_service(url, &self.ports())
+    }
 }
 
 /// The screencast runs on the attached tab: its transport and flat session (`None`: the
@@ -139,7 +141,7 @@ impl record::Source for ConnSource {
             ((c.cdp.clone()?, c.session.clone()), c.browser.clone())
         };
         let url = browser.url().await.ok()?;
-        (!bagent_guard::is_local_service(&url, &self.fence.ports())).then_some(target)
+        (!self.fence.blocks(&url)).then_some(target)
     }
 }
 
@@ -178,7 +180,6 @@ pub struct Service {
     pairing: Arc<PairingSlot>,
     /// Shared with the screencast source, which reads the attached tab from it.
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
-    last: Arc<Mutex<Option<Snapshot>>>,
     /// Approvals of profile keys on sites they are not bound to.
     grants: Arc<VaultGrants>,
     /// Our own services' ports: off limits to the agent and the screencast.
@@ -230,7 +231,6 @@ impl Service {
             relay_error: None,
             pairing: Arc::new(PairingSlot::new(PAIR_WAIT)),
             conn: conn.clone(),
-            last: Arc::default(),
             grants: Arc::new(VaultGrants::in_memory()),
             fence,
             confirm_queue: Mutex::new(None),
@@ -255,11 +255,11 @@ impl Service {
         let db = format!("sqlite://{}", paths.flows_db().display());
         let store = FlowStore::open(&db).await.with_context(|| db.clone())?;
         let audit = AuditLog::open(&paths.audit_log())?;
-        let profile = paths.config_dir.join("profile.toml");
+        let profile = paths.profile();
         let vault = if profile.exists() {
             Vault::load(&profile)?
         } else {
-            Vault::from_toml("")?
+            Vault::empty()
         };
         let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
         let (channel, rx) = ChannelConfirm::new(timeout);
@@ -278,9 +278,7 @@ impl Service {
             confirm,
         });
         svc.listening = listening;
-        svc.grants = Arc::new(VaultGrants::load(
-            &svc.paths.data_dir.join("vault-grants.json"),
-        )?);
+        svc.grants = Arc::new(VaultGrants::load(&svc.paths.vault_grants())?);
         *lock(&svc.confirm_queue) = Some(rx);
         if svc.config.chrome.mode != ChromeMode::Direct {
             let mut rc = RelayConfig::new(svc.paths.relay_token());
@@ -321,7 +319,6 @@ impl Service {
             page: None,
             chrome_version: None,
         });
-        *lock(&self.last) = None;
     }
 
     /// The flow store, shared with in-process callers (MCP `flow_save` / `flow_heal`).
@@ -380,14 +377,9 @@ impl Service {
         self.touch();
         let res = self.dispatch(&req.id, req.cmd, events).await;
         self.touch();
-        match res {
+        match self.reset_on_disconnect(res).await {
             Ok(data) => Response::ok(req.id, data),
-            Err(e) => {
-                if is_disconnect(&e) {
-                    *self.conn.lock().await = None;
-                }
-                Response::err(req.id, format!("{e:#}"))
-            }
+            Err(e) => Response::err(req.id, format!("{e:#}")),
         }
     }
 
@@ -440,9 +432,6 @@ impl Service {
                 }
                 let g = self.guarded(task_id(id, "act"), &allow).await?;
                 let out = g.act(&step).await?;
-                if out.navigated {
-                    *lock(&self.last) = None;
-                }
                 Ok(serde_json::to_value(out)?)
             }
             Command::Read { target } => self.read(target.as_ref()).await,
@@ -654,7 +643,6 @@ impl Service {
             page: Some(page),
             chrome_version,
         });
-        *lock(&self.last) = None;
         Ok(json!({"transport": transport, "tab": tab, "tabs": tabs}))
     }
 
@@ -700,7 +688,6 @@ impl Service {
             .ok_or_else(|| anyhow!("not connected"))
     }
 
-    /// The screencast of the attached tab (created on first use).
     pub fn host_overlay(&self) -> bool {
         self.host_overlay.load(Ordering::SeqCst)
     }
@@ -716,6 +703,7 @@ impl Service {
         }
     }
 
+    /// The screencast of the attached tab (created on first use).
     pub fn live(&self) -> Arc<Live> {
         self.live.clone()
     }
@@ -734,17 +722,10 @@ impl Service {
         *lock(&self.fence.ui_port) = Some(port);
     }
 
-    /// Loopback ports of our own services: the dashboard (this process's, or the one
-    /// `bagent ui` announced) and the extension relay.
-    fn off_limits(&self) -> Vec<u16> {
-        self.fence.ports()
-    }
-
     /// `tabs` without our own dashboard and relay pages.
     fn visible(&self, tabs: Vec<Tab>) -> Vec<Tab> {
-        let ports = self.off_limits();
         tabs.into_iter()
-            .filter(|t| !bagent_guard::is_local_service(&t.url, &ports))
+            .filter(|t| !self.fence.blocks(&t.url))
             .collect()
     }
 
@@ -768,18 +749,26 @@ impl Service {
     /// The guard rules every client shares. `allow` overrides the config allowlist when
     /// non-empty.
     pub fn guard(&self, allow: &[String]) -> Result<Guard> {
-        let config = self.live_config();
-        let patterns = if allow.is_empty() {
-            &config.guard.allowlist
-        } else {
-            allow
-        };
         Ok(Guard::new(self.confirm.clone())
-            .allowlist(OriginAllowlist::new(patterns)?)
+            .allowlist(self.allowlist(allow)?)
             .vault(self.vault.clone())
             .grants(self.grants.clone())
             .audit(self.audit.clone())
-            .off_limits(self.off_limits()))
+            .off_limits(self.fence.ports()))
+    }
+
+    /// `allow` when non-empty, else the live config's allowlist.
+    pub fn allowlist(&self, allow: &[String]) -> Result<OriginAllowlist> {
+        let config = self
+            .live_config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let patterns = if allow.is_empty() {
+            &config.guard.allowlist[..]
+        } else {
+            allow
+        };
+        Ok(OriginAllowlist::new(patterns)?)
     }
 
     /// A guarded browser for one task.
@@ -805,7 +794,6 @@ impl Service {
         }
         .await;
         let s = self.reset_on_disconnect(res).await?;
-        *lock(&self.last) = Some(s.clone());
         Ok((s, self.generation.load(Ordering::SeqCst)))
     }
 
@@ -920,9 +908,10 @@ impl Service {
         // Replayer classifies each step against the live snapshot, so imported or hand-edited
         // flows that lack the irreversible flag still confirm before a submit.
         let flow = self.flow(name).await?;
-        let heal: Arc<dyn HealHook> = match request_id.starts_with(HOST_ID_PREFIX) {
-            true => Arc::new(NoHeal),
-            false => match crate::run::heal_router(&self.config) {
+        let heal: Arc<dyn HealHook> = if request_id.starts_with(HOST_ID_PREFIX) {
+            Arc::new(NoHeal)
+        } else {
+            match crate::run::heal_router(&self.config) {
                 Ok(router) => {
                     let mut task = Task::new(&flow.name, &flow.name).flow(&flow.name);
                     task.params = vars.clone().into_iter().collect();
@@ -932,13 +921,16 @@ impl Service {
                     tracing::debug!("flow run heals in the caller: {e:#}");
                     Arc::new(NoHeal)
                 }
-            },
+            }
         };
         let (run_id, cancel) = self.start_run(request_id);
         let res = async {
             let _busy = self.exclusive(&format!("flow {:?}", flow.name)).await?;
-            let g = self.guarded(format!("flow:{}", flow.name), allow).await?;
-            let g = Arc::new(g.for_run(run_id.clone(), cancel));
+            let g = self
+                .guard(allow)?
+                .run(run_id.clone(), cancel)
+                .wrap(self.browser().await?, format!("flow:{}", flow.name));
+            let g = Arc::new(g);
             let r = replay(g.clone(), heal, self.store.clone(), flow.clone(), vars).await;
             Ok::<_, anyhow::Error>((g, r))
         }

@@ -204,17 +204,11 @@ pub fn parse_plan(resp: &ChatResponse) -> Option<Vec<String>> {
     (!steps.is_empty()).then_some(steps)
 }
 
-pub fn parse_verdict(resp: &ChatResponse) -> (bool, String) {
-    match resp.tool_calls().find(|c| c.name == "verdict") {
-        Some(c) => (
-            c.arguments["ok"].as_bool().unwrap_or(false),
-            c.arguments["reason"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        ),
-        None => (false, "verifier gave no verdict".into()),
-    }
+/// The verifier's verdict; no verdict is a fail.
+pub fn parse_verdict(resp: &ChatResponse) -> bool {
+    resp.tool_calls()
+        .find(|c| c.name == "verdict")
+        .is_some_and(|c| c.arguments["ok"].as_bool().unwrap_or(false))
 }
 
 /// Task header shared by all prompts: goal, params (values are task inputs, not secrets)

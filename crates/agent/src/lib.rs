@@ -10,7 +10,8 @@ mod record;
 mod router;
 
 pub use agent::{
-    Agent, AgentError, AgentOpts, RunReport, RunStatus, Screenshot, Task, new_id, unix_now,
+    Agent, AgentError, AgentOpts, RunReport, RunStatus, Screenshot, Task, interactive, new_id,
+    unix_now,
 };
 pub use bagent_guard::{Guard, Guarded};
 pub use metrics::Metrics;

@@ -20,7 +20,7 @@ pub fn clean(s: &str) -> String {
 }
 
 /// The confirmation text every channel shows, cleaned of page-controlled escapes.
-pub fn message(req: &ConfirmRequest) -> String {
+pub(crate) fn message(req: &ConfirmRequest) -> String {
     format!(
         "{TITLE} needs your confirmation\n\nAction: {}\nSite: {}\nReason: {}",
         clean(&req.summary),

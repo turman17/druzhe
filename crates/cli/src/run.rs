@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -29,12 +29,9 @@ use crate::api::{Command, RunArgs};
 use crate::config::{Config, Paths, ProviderConfig, resolve_secret};
 use crate::daemon::Client;
 use crate::fetchira::Fetchira;
+use crate::lock;
 use crate::record::Live;
 use crate::service::{Events, Service};
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Key variables used when the config has no `[providers]`, in order of preference.
 const ENV_PROVIDERS: &[(&str, &str)] = &[
@@ -564,7 +561,7 @@ async fn via_web(web: &dyn Web, task: &WebTask, allow: &OriginAllowlist) -> Resu
 }
 
 fn load_profile(paths: &Paths) -> Result<(Vault, Vec<String>)> {
-    let path = paths.config_dir.join("profile.toml");
+    let path = paths.profile();
     let text = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -653,13 +650,7 @@ async fn run_task(
         && args.vars.is_empty()
         && let Some(web) = web_task(&args.task)
     {
-        let config = svc.live_config();
-        let allow = if args.allow.is_empty() {
-            &config.guard.allowlist
-        } else {
-            &args.allow
-        };
-        match via_web(&Fetchira::from_env(), &web, &OriginAllowlist::new(allow)?).await {
+        match via_web(&Fetchira::from_env(), &web, &svc.allowlist(&args.allow)?).await {
             Ok(Some(v)) => return Ok(v),
             Ok(None) => {}
             // fetchira missing or failing: the browser can still do it.

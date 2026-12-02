@@ -11,9 +11,9 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -38,6 +38,7 @@ use crate::config::{Config, Paths};
 use crate::daemon;
 use crate::record::{self, Live};
 use crate::service::Service;
+use crate::{lock, now_ms};
 use runs::{AuditQuery, RunStatus, Runs};
 
 /// Same policy as the `<meta>` tag in webui/src/index.html.
@@ -50,16 +51,6 @@ const SHOT_GRACE_MS: u64 = 5_000;
 #[derive(RustEmbed)]
 #[folder = "../../webui/dist/"]
 struct Assets;
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
 
 #[derive(Debug, Clone)]
 struct Event {
@@ -264,8 +255,12 @@ impl Ui {
         let changed: Vec<String> = {
             let mut sent = lock(&self.sent);
             now.into_iter()
-                .filter(|(id, st)| sent.insert(id.clone(), *st) != Some(*st))
-                .map(|(id, _)| id)
+                .filter_map(|(id, st)| {
+                    (sent.get(&id) != Some(&st)).then(|| {
+                        sent.insert(id.clone(), st);
+                        id
+                    })
+                })
                 .collect()
         };
         for id in changed {
@@ -494,7 +489,7 @@ impl Ui {
     }
 
     fn vars_file(&self) -> PathBuf {
-        self.svc.paths.data_dir.join("flow-vars.json")
+        self.svc.paths.flow_vars()
     }
 
     fn var_defaults(&self) -> HashMap<String, BTreeMap<String, String>> {
@@ -1217,22 +1212,6 @@ fn gen_token() -> Result<String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn init_logging(path: &FsPath) -> Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open log {}", path.display()))?;
-    let filter = tracing_subscriber::EnvFilter::try_from_env("BAGENT_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(Mutex::new(file))
-        .try_init();
-    Ok(())
-}
-
 fn open_browser(url: &str) {
     let opener = if cfg!(target_os = "macos") {
         "open"
@@ -1253,7 +1232,7 @@ fn open_browser(url: &str) {
 /// The dashboard takes the confirmation queue, so confirmations wait for it (never a dialog).
 pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<()> {
     std::fs::create_dir_all(&paths.data_dir)?;
-    init_logging(&paths.log_file())?;
+    daemon::init_logging(&paths.log_file())?;
     let socket = daemon::bind(&paths.socket())
         .await
         .context("`bagent ui` runs the daemon itself; stop the running one with `bagent stop`")?;

@@ -1,8 +1,8 @@
 //! Test doubles shared by the cli unit tests.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bagent_core::{
@@ -10,9 +10,7 @@ use bagent_core::{
     RefInfo, Result, Snapshot, SnapshotOpts, Target,
 };
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::lock;
 
 /// Records actions; snapshots a page with a "Next" button @e1 and a "Submit" button @e2,
 /// and describes those two (by ref, or by a locator naming them) as the live elements.

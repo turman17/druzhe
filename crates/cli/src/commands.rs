@@ -431,7 +431,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         .ok_or_else(|| anyhow!("not a daemon command"))?;
     // Refs come from this CLI's last snapshot; the daemon refuses them once anyone snapshots
     // again (or the page navigates).
-    let seen = paths.runtime_dir.join("cli-snapshot.generation");
+    let seen = paths.snapshot_generation();
     if let Command::Act {
         step, generation, ..
     } = &mut cmd

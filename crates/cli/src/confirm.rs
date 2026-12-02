@@ -3,7 +3,7 @@
 //! codes wait in a slot for `bagent pair` to confirm.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,9 +12,7 @@ use bagent_guard::ChannelConfirm;
 use bagent_relay::ConfirmPairing;
 use tokio::sync::{Notify, oneshot};
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::lock;
 
 pub struct ConfirmChain {
     pub channel: ChannelConfirm,
@@ -29,15 +27,23 @@ impl Confirm for ConfirmChain {
         if self.listening.load(Ordering::SeqCst) {
             return self.channel.confirm(req).await;
         }
-        for f in &self.fallbacks {
-            match f.confirm(req).await {
-                Ok(d) => return Ok(d),
-                Err(e) => tracing::warn!("confirm fallback failed: {e}"),
-            }
-        }
-        // Nobody could be asked; never act without a human.
-        Ok(Decision::Deny)
+        Ok(ask_fallbacks(&self.fallbacks, req).await)
     }
+}
+
+/// Asks each of `fallbacks` in order until one answers. Nobody could be asked: deny, never
+/// act without a human.
+pub(crate) async fn ask_fallbacks(
+    fallbacks: &[Arc<dyn Confirm>],
+    req: &ConfirmRequest,
+) -> Decision {
+    for f in fallbacks {
+        match f.confirm(req).await {
+            Ok(d) => return d,
+            Err(e) => tracing::warn!("confirm fallback failed: {e}"),
+        }
+    }
+    Decision::Deny
 }
 
 struct Pending {
