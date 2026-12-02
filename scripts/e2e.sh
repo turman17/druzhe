@@ -100,6 +100,48 @@ trap 'kill "$server" 2>/dev/null || true' EXIT
 unset BAGENT_CONFIG_DIR BAGENT_DATA_DIR BAGENT_RUNTIME_DIR
 # ---- end bagent CLI scenarios ----------------------------------------------------------
 
+# ---- learned approvals (ADR 0013) --------------------------------------------------------
+# Publishing twice on the editor: the first time both "Publish" (opens a preview) and "Publish
+# now" (POSTs the story) ask; then the preview button is known to only change the page, and only
+# "Publish now" asks, saying what it sent. A stub dialog approves and logs each question.
+l=$(mktemp -d /tmp/bgl.XXXXXX)
+mkdir -p "$l/c" "$l/d" "$l/r" "$l/bin"
+for d in osascript zenity; do
+  printf '#!/bin/sh\necho asked >>"%s/asked.log"\necho "button returned:Approve"\n' "$l" >"$l/bin/$d"
+  chmod +x "$l/bin/$d"
+done
+"$CHROME_PATH" --headless=new --no-sandbox --disable-gpu --no-first-run \
+  --remote-debugging-port=0 --user-data-dir="$l/profile" about:blank >/dev/null 2>&1 &
+learn_chrome=$!
+learn_cleanup() {
+  "$bagent" stop >/dev/null 2>&1 || true
+  kill "$learn_chrome" 2>/dev/null || true
+  wait "$learn_chrome" 2>/dev/null || true
+  rm -rf "$l"
+}
+trap 'learn_cleanup; kill "$server" 2>/dev/null || true' EXIT
+for _ in $(seq 100); do [ -s "$l/profile/DevToolsActivePort" ] && break; sleep 0.1; done
+printf '[chrome]\nmode = "direct"\nuser_data_dir = "%s/profile"\n' "$l" >"$l/c/config.toml"
+publish() { # one publish on a fresh editor tab; prints how many questions it took
+  : >"$l/asked.log"
+  "$bagent" tab open "$FIXTURE_BASE_URL/editor/" >/dev/null
+  "$bagent" act fill '#title' 'Hello' >/dev/null
+  "$bagent" act type '#body' 'A short post.' >/dev/null
+  "$bagent" act click '#publish' >/dev/null
+  "$bagent" act click '#publish-now' >/dev/null
+  wc -l <"$l/asked.log" | tr -d ' '
+}
+(
+  export PATH="$l/bin:$PATH" BAGENT_CONFIG_DIR="$l/c" BAGENT_DATA_DIR="$l/d" BAGENT_RUNTIME_DIR="$l/r"
+  first=$(publish); second=$(publish)
+  [ "$first" = 2 ] && [ "$second" = 1 ] || { echo "e2e.sh: learned approvals asked $first then $second times (want 2 then 1)" >&2; exit 1; }
+  "$bagent" --json learned list | grep -q '"kind":"commits"' || { echo "e2e.sh: Publish now was not learned as commits" >&2; exit 1; }
+)
+echo "→ learned approvals ok"
+learn_cleanup
+trap 'kill "$server" 2>/dev/null || true' EXIT
+# ---- end learned approvals -------------------------------------------------------------
+
 # ---- extension over native messaging (ADR 0010) ----------------------------------------
 # The real Druzhe extension in Chrome: `bagent setup` registers the host in the profile, the
 # extension links with no pairing, actions land in the page,

@@ -61,7 +61,7 @@ Branch `feat/learned-approvals` off `feat/approvals`.
 ## Tasks (herdr panes; F by the lead, then A and B in parallel, then D)
 - [x] **F (S), contract.** `ActOutcome.effects` in core, `ConfirmAnswer.remember` (core relay.rs,
   protocol.ts and the fixture), and `ConfirmRequest.learned: Option<String>` for the prompt text.
-- [ ] **A (L), Rust.**
+- [x] **A (L), Rust.**
   - Files: crates/page (effect capture), crates/guard (effects.rs, the decision, the audit
     reasons), crates/cli (the hub `remember` path, `bagent learned`, ui routes, service commands),
     crates/relay (pass `remember` through).
@@ -71,13 +71,13 @@ Branch `feat/learned-approvals` off `feat/approvals`.
     - the decision table;
     - a live `#[ignore]` Chrome test on the editor fixture: the preview "Publish" asks once, then
       not again; "Publish now" asks and shows the POST; an override allow skips it.
-- [ ] **B (M), extension and webui.**
+- [x] **B (M), extension and webui.**
   - The popup's "Always allow on <site>" checkbox and `remember` in the answer.
   - The prompt shows the learned line.
   - The webui Settings "Remembered buttons" list with Forget, and the dashboard approve or deny with
     remember. Rebuild webui/dist.
   - Tests: view states and the answer payload; webui mock and tests.
-- [ ] **D (M), lead.**
+- [x] **D (M), lead.**
   - Merge, verify, and the fixture POST.
   - An e2e block on the editor: run 1 asks for both buttons (stub approve); run 2 asks only for
     "Publish now".

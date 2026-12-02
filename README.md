@@ -86,6 +86,11 @@ In direct mode (no extension) the same rule comes from `[chrome] any_tab` in the
 
 ### Approvals and watching
 
+Druzhe learns which buttons matter. The first time it meets a button that might commit something it asks,
+and it watches what the click actually did. A button that only opened a preview or a menu is clicked
+freely next time. One that sent data to the site keeps asking, and the question says what it sent last
+time. You can also tick "Always allow on this site" or "Always ask"; Settings lists what it remembers.
+
 Before anything irreversible (publish, submit, send, pay, delete) Druzhe asks you. The Druzhe icon turns
 amber and the popup shows what it wants to do. You can also answer on the dashboard, in Claude, or in the
 macOS dialog. The first answer counts and the others close. To watch a run that Claude drives, run

@@ -7,6 +7,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 The first v1 build. Not released yet.
 
 ### Added
+- Learned approvals: Druzhe watches what each button does (sends data to the site, navigates, or only
+  changes the page) and remembers it per site. Buttons that only change the page stop asking, and buttons
+  that sent data always ask, saying what they sent last time. The popup and dashboard offer "Always allow
+  on this site" and "Always ask". Settings lists remembered buttons; `bagent learned list|forget`.
 - Approve from the popup: a gated action turns the Druzhe icon amber with a count, and the popup shows
   the action, site, reason and profile keys. Deny is the default (Enter); approve with Cmd/Ctrl+Enter. Every
   channel is asked at once (popup, dashboard, Claude, macOS dialog) and the first answer wins.
