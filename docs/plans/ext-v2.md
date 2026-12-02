@@ -59,7 +59,7 @@ it into `feat/v1`. Then branch `feat/ext-v2` off `feat/v1`.
   `relay.json` fixture, with serde round-trip tests.
   - owns: `crates/core/src/relay.rs`, `extension/src/protocol.ts`, `extension/test/fixtures/relay.json`
   - verify: `cargo test -p bagent-core`, `npm --prefix extension test -- protocol`
-- [ ] **A (L), Rust.**
+- [x] **A (L), Rust.**
   - Stream relay: `serve(reader, writer)`; delete `auth.rs`, the WS/axum/Origin checks, pairing
     and token.
   - `Command::ExtensionLink` in daemon, ui and mcp.
@@ -74,7 +74,7 @@ it into `feat/v1`. Then branch `feat/ext-v2` off `feat/v1`.
     - framing tests (length prefix, oversize);
     - `setup` writes the expected JSON into a temp HOME;
     - `scripts/verify.sh`.
-- [ ] **B (M), extension.**
+- [x] **B (M), extension.**
   - Manifest: name Druzhe, `"key"` (the public key is committed; the private key is not kept),
     `nativeMessaging`, icons.
   - `connection.ts` becomes a `connectNative` port with reconnect backoff. Errors distinguish
@@ -91,14 +91,14 @@ it into `feat/v1`. Then branch `feat/ext-v2` off `feat/v1`.
   - Icons exported from Figma symbols `22:12`…`22:76` to `extension/static/icons/{idle,active,attention}-{16,32,48,128}.png`.
   - owns: `extension/**` except the files F owns
   - verify: `npm --prefix extension test`, covering router without the handshake, a fake-Port connection, and `view()` for each state.
-- [ ] **C (S), webui and docs.**
+- [x] **C (S), webui and docs.**
   - The Connection page drops the pairing form and shows the extension as connected, not set up
     (with the `bagent setup` command), or offline.
   - README install steps; AGENTS.md map and commands; ADR 0010; CHANGELOG; `docs/api.md` and
     `webui/API.md` routes.
   - owns: `webui/**`, `README.md`, `AGENTS.md`, `CHANGELOG.md`, `docs/adr/0010-*.md`, `docs/api.md`
   - verify: `npm --prefix webui test`, `scripts/verify.sh`
-- [ ] **D (M), live end-to-end** (lead, after merging A, B and C). A new `scripts/e2e.sh` block uses
+- [x] **D (M), live end-to-end** (lead, after merging A, B and C). A new `scripts/e2e.sh` block uses
   Chrome for Testing with `--load-extension=extension/dist` and the host manifest written into
   `<user-data-dir>/NativeMessagingHosts`. It starts the daemon, then `bagent attach --extension`
   (with no tab given it should pick the fixture tab), then snapshot, click, and stop the daemon

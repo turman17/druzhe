@@ -100,6 +100,54 @@ trap 'kill "$server" 2>/dev/null || true' EXIT
 unset BAGENT_CONFIG_DIR BAGENT_DATA_DIR BAGENT_RUNTIME_DIR
 # ---- end bagent CLI scenarios ----------------------------------------------------------
 
+# ---- extension over native messaging (ADR 0010) ----------------------------------------
+# The real Druzhe extension in Chrome: `bagent setup` registers the host in the profile, the
+# extension links with no pairing, attach picks the fixture tab, an action lands in the page,
+# and a restarted daemon is relinked with no clicks. Branded Chrome ignores --load-extension,
+# so this needs Chrome for Testing or Chromium.
+if "$CHROME_PATH" --version | grep -q "^Google Chrome [0-9]"; then
+  echo "→ extension: skipped (branded Chrome cannot --load-extension; unset CHROME_PATH)"
+else
+  npm --prefix extension ci --silent && npm --prefix extension run build --silent >/dev/null
+  x=$(mktemp -d /tmp/bgx.XXXXXX)
+  mkdir -p "$x/c" "$x/d" "$x/r"
+  printf '[chrome]\nmode = "extension"\n' >"$x/c/config.toml"
+  export BAGENT_CONFIG_DIR="$x/c" BAGENT_DATA_DIR="$x/d" BAGENT_RUNTIME_DIR="$x/r"
+  "$bagent" setup --user-data-dir "$x/profile" >/dev/null
+  "$CHROME_PATH" --headless=new --no-first-run --user-data-dir="$x/profile" \
+    --load-extension="$PWD/extension/dist" "$FIXTURE_BASE_URL/ats/" >/dev/null 2>&1 &
+  ext_chrome=$!
+  ext_cleanup() {
+    "$bagent" stop >/dev/null 2>&1 || true
+    kill "$ext_chrome" 2>/dev/null || true
+    wait "$ext_chrome" 2>/dev/null || true
+    rm -rf "$x"
+  }
+  trap 'ext_cleanup; kill "$server" 2>/dev/null || true' EXIT
+  linked() { # waits up to 20 s for the extension link
+    for _ in $(seq 40); do
+      "$bagent" --json status 2>/dev/null | grep -q '"extension":{"connected":true' && return 0
+      sleep 0.5
+    done
+    echo "e2e.sh: extension did not link" >&2
+    return 1
+  }
+  "$bagent" daemon >/dev/null 2>&1 &
+  linked
+  "$bagent" attach --extension | grep -q "/ats/" || { echo "e2e.sh: attach did not pick the fixture tab" >&2; exit 1; }
+  "$bagent" attach --extension >/dev/null # the tab it already holds answers too
+  "$bagent" act fill '#first_name' Ada >/dev/null
+  "$bagent" snapshot | grep -q 'textbox "First Name \*".*: Ada' || { echo "e2e.sh: fill did not land" >&2; exit 1; }
+  "$bagent" stop >/dev/null
+  "$bagent" daemon >/dev/null 2>&1 &
+  linked
+  echo "→ extension ok"
+  ext_cleanup
+  trap 'kill "$server" 2>/dev/null || true' EXIT
+  unset BAGENT_CONFIG_DIR BAGENT_DATA_DIR BAGENT_RUNTIME_DIR
+fi
+# ---- end extension ---------------------------------------------------------------------
+
 # ---- host mode (opt-in: HOST_E2E=1; spends Claude subscription tokens) -------------------
 # A real host: headless `claude -p` (haiku) with only `bagent mcp` (from PATH, so run
 # `cargo install --path crates/cli --locked` first). Run 1 fills ats/ with profile
