@@ -188,7 +188,7 @@
   const TONE = {
     running: 'accent', waiting_confirm: 'warn', done: 'ok', ok: 'ok', healed: 'warn', failed: 'danger',
     stopped: 'off', denied: 'danger', blocked: 'danger', approved: 'ok', error: 'danger',
-    connected: 'ok', connecting: 'warn', pairing: 'warn', disconnected: 'danger',
+    connected: 'ok', connecting: 'warn', waiting: 'warn', not_set_up: 'warn', disconnected: 'danger',
   };
   function tone(status) {
     return TONE[status] || 'off';
@@ -437,8 +437,6 @@
       saveSettings: (s) => request('PUT', '/api/settings', s),
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
-      pair: (code) => request('POST', '/api/connection/pair', { code }),
-      unpair: () => request('POST', '/api/connection/unpair', {}),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
     };
   }
@@ -676,24 +674,10 @@
       ['PUT', /^\/api\/connection$/, (m, q, body) => {
         if (body.mode !== 'auto_connect' && body.mode !== 'extension') return err(400, 'mode must be auto_connect or extension');
         const c = { ...live.connection, mode: body.mode };
-        const paired = !!(c.extension && c.extension.paired);
-        c.pairing_required = body.mode === 'extension' && !paired;
-        c.status = c.pairing_required ? 'pairing' : 'connected';
+        const ext = c.extension || {};
+        c.status = body.mode === 'auto_connect' ? 'connected' : ext.connected ? 'connected' : ext.host_installed ? 'waiting' : 'not_set_up';
         emit('connection', c);
         return json(200, c);
-      }],
-      ['POST', /^\/api\/connection\/pair$/, (m, q, body) => {
-        if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/.test(String(body.code || '').trim().toUpperCase())) return err(400, 'bad pairing code');
-        const c = { ...live.connection, pairing_required: false, status: 'connected', extension: { paired: true, version: '0.1.0', last_seen: now() } };
-        emit('connection', c);
-        return json(200, c);
-      }],
-      ['POST', /^\/api\/connection\/unpair$/, () => {
-        const c = live.connection;
-        const next = { ...c, extension: c.extension && { ...c.extension, paired: false }, pairing_required: c.mode === 'extension' };
-        if (next.pairing_required) next.status = 'pairing';
-        emit('connection', next);
-        return json(200, next);
       }],
       ['POST', /^\/api\/connection\/tabs\/([^/]+)\/attach$/, (m) => {
         const c = live.connection;
@@ -2826,7 +2810,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 
 /* ---- pages/Connection.jsx ---- */
 (function () {
-/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, pairing. */
+/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup. */
 (function () {
   const {
     Button,
@@ -2842,61 +2826,89 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
   const {
     fmtAgo
   } = window.BA.view;
-  function Pairing({
-    api,
+  function CopyCommand({
+    cmd,
     toast
   }) {
-    const [code, setCode] = React.useState('');
-    const [busy, setBusy] = React.useState(false);
-    const [error, setError] = React.useState(null);
-    const pair = async e => {
-      e.preventDefault();
-      setBusy(true);
-      setError(null);
+    const copy = async () => {
       try {
-        await api.pair(code.trim().toUpperCase());
-        toast('extension paired');
-        setCode('');
-      } catch (err) {
-        setError(err.message);
+        await navigator.clipboard.writeText(cmd);
+        toast('copied');
+      } catch (e) {
+        toast('copy failed', 'danger');
       }
-      setBusy(false);
     };
-    return /*#__PURE__*/React.createElement("form", {
-      onSubmit: pair,
+    return /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         gap: 8,
-        alignItems: 'flex-start',
+        alignItems: 'center',
         flexWrap: 'wrap'
       }
-    }, /*#__PURE__*/React.createElement("div", {
+    }, /*#__PURE__*/React.createElement("code", {
+      className: "ba-well mono",
       style: {
-        flex: '0 1 220px'
+        padding: '6px 10px',
+        fontSize: 'var(--fs-sm)'
       }
-    }, /*#__PURE__*/React.createElement(Field, {
-      label: "Pairing code",
-      error: error,
-      hint: "shown in the extension popup"
-    }, /*#__PURE__*/React.createElement(Input, {
-      mono: true,
-      value: code,
-      onChange: e => setCode(e.target.value),
-      placeholder: "ABCD-1234",
-      autoComplete: "off",
-      maxLength: 9,
-      style: {
-        letterSpacing: '0.12em',
-        textTransform: 'uppercase'
-      }
-    }))), /*#__PURE__*/React.createElement(Button, {
-      variant: "primary",
-      type: "submit",
-      disabled: busy || code.trim().length < 8,
-      style: {
-        marginTop: 22
-      }
-    }, busy ? 'Pairing…' : 'Pair'));
+    }, cmd), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      onClick: copy
+    }, "Copy"));
+  }
+  function Extension({
+    ext,
+    status,
+    toast
+  }) {
+    if (status === 'connected') {
+      return /*#__PURE__*/React.createElement("div", {
+        style: {
+          display: 'flex',
+          gap: 8,
+          alignItems: 'center',
+          flexWrap: 'wrap'
+        }
+      }, /*#__PURE__*/React.createElement(Badge, {
+        tone: "ok"
+      }, "Connected"), ext && ext.version && /*#__PURE__*/React.createElement("span", {
+        className: "mono",
+        style: {
+          fontSize: 'var(--fs-micro)',
+          color: 'var(--text-lo)'
+        }
+      }, "v", ext.version, " \xB7 seen ", fmtAgo(ext.last_seen)));
+    }
+    if (status === 'not_set_up') {
+      return /*#__PURE__*/React.createElement("div", {
+        className: "ba-grid",
+        style: {
+          gap: 8
+        }
+      }, /*#__PURE__*/React.createElement(Badge, {
+        tone: "warn"
+      }, "Not set up"), /*#__PURE__*/React.createElement(CopyCommand, {
+        cmd: "bagent setup",
+        toast: toast
+      }), /*#__PURE__*/React.createElement("div", {
+        className: "ba-hint"
+      }, "then load the extension"));
+    }
+    if (status === 'waiting') {
+      return /*#__PURE__*/React.createElement("div", {
+        className: "ba-grid",
+        style: {
+          gap: 8
+        }
+      }, /*#__PURE__*/React.createElement(Badge, {
+        tone: "warn"
+      }, "Waiting for the extension"), /*#__PURE__*/React.createElement("div", {
+        className: "ba-hint"
+      }, "open Chrome and click the Druzhe icon"));
+    }
+    return /*#__PURE__*/React.createElement(Badge, {
+      tone: "danger"
+    }, "Disconnected");
   }
   function Connection({
     api,
@@ -2915,16 +2927,6 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       setBusy(true);
       try {
         await api.setConnectionMode(mode);
-      } catch (e) {
-        toast(e.message, 'danger');
-      }
-      setBusy(false);
-    };
-    const forget = async () => {
-      setBusy(true);
-      try {
-        await api.unpair();
-        toast('pairing forgotten');
       } catch (e) {
         toast(e.message, 'danger');
       }
@@ -2996,38 +2998,11 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
         fontSize: 'var(--fs-sm)',
         color: 'var(--text-mid)'
       }
-    }, "Uses the sideloaded browser-agent extension. Chrome shows a debugging banner on attached tabs."), /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'center',
-        flexWrap: 'wrap'
-      }
-    }, /*#__PURE__*/React.createElement(Badge, {
-      tone: c.extension && c.extension.paired ? 'ok' : 'warn'
-    }, c.extension && c.extension.paired ? 'paired' : 'not paired'), c.extension && c.extension.version && /*#__PURE__*/React.createElement("span", {
-      className: "mono",
-      style: {
-        fontSize: 'var(--fs-micro)',
-        color: 'var(--text-lo)'
-      }
-    }, "v", c.extension.version, " \xB7 seen ", fmtAgo(c.extension.last_seen))), (c.pairing_required || !(c.extension && c.extension.paired)) && /*#__PURE__*/React.createElement(Pairing, {
-      api: api,
+    }, "Uses the Druzhe extension through native messaging. Chrome shows a debugging banner on attached tabs."), /*#__PURE__*/React.createElement(Extension, {
+      ext: c.extension,
+      status: c.status,
       toast: toast
-    }), c.extension && c.extension.paired && /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'center',
-        flexWrap: 'wrap'
-      }
-    }, /*#__PURE__*/React.createElement(Button, {
-      size: "sm",
-      onClick: forget,
-      disabled: busy
-    }, "Forget pairing"), /*#__PURE__*/React.createElement("span", {
-      className: "ba-hint"
-    }, "after reinstalling the extension, so it can pair again")))), /*#__PURE__*/React.createElement(Card, {
+    }))), /*#__PURE__*/React.createElement(Card, {
       title: "Tabs",
       meta: `${c.tabs.length}`,
       pad: false

@@ -6,11 +6,11 @@
     "endpoint": "ws://127.0.0.1:9222/devtools/browser/3f0c…"
   },
   "extension": {
-    "paired": false,
+    "connected": false,
     "version": null,
-    "last_seen": null
+    "last_seen": null,
+    "host_installed": false
   },
-  "pairing_required": false,
   "tabs": [
     {
       "id": "T1",

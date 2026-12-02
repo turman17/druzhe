@@ -24,7 +24,7 @@ test('fixtures match the contract shapes', async () => {
   assert.equal(st.pending_confirmations, fixtures.confirmations.length);
   const u = await api.usage(7);
   assert.equal(u.by_day.length, 7);
-  has(await api.connection(), ['mode', 'status', 'tabs', 'pairing_required']);
+  has(await api.connection(), ['mode', 'status', 'tabs', 'extension']);
 });
 
 test('flow vars, export, import, run, delete', async () => {
@@ -67,23 +67,16 @@ test('audit filters server-side', async () => {
   assert.ok(denied.entries.length > 0 && denied.entries.every((e) => e.outcome === 'denied'));
 });
 
-test('settings reject raw keys; connection pairing and mode', async () => {
+test('settings reject raw keys; connection mode', async () => {
   const api = client();
   const s = await api.settings();
   await assert.rejects(api.saveSettings({ ...s, providers: [{ ...s.providers[0], api_key: 'sk-ant-raw' }] }), (e) => e.status === 400);
   const saved = await api.saveSettings({ ...s, tiers: { ...s.tiers, cheap: 'auto' } });
   assert.equal(saved.tiers.cheap, 'auto');
   const c = await api.setConnectionMode('extension');
-  assert.equal(c.status, 'pairing');
-  await assert.rejects(api.pair('nope'), (e) => e.status === 400);
-  const p = await api.pair('ABCD-1234');
-  assert.equal(p.status, 'connected');
-  assert.equal(p.extension.paired, true);
+  assert.equal(c.status, 'not_set_up');
   const a = await api.attachTab('T2');
   assert.deepEqual(a.tabs.filter((t) => t.attached).map((t) => t.id), ['T2']);
-  const u = await api.unpair();
-  assert.equal(u.extension.paired, false);
-  assert.equal(u.pairing_required, true);
 });
 
 test('mock event stream replays scripted run steps', async () => {

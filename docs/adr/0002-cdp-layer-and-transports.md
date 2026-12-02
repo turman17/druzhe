@@ -1,6 +1,6 @@
 # 0002: Own thin CDP layer behind a transport trait
 
-Date: 2026-12-01 · Status: accepted
+Date: 2026-12-01 · Status: accepted (superseded in part by 0010: the extension relay transport)
 
 ## Context
 chromiumoxide releases rarely (last 2026-02) and fails on unknown events. headless_chrome is sync.

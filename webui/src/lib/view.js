@@ -186,7 +186,7 @@
   const TONE = {
     running: 'accent', waiting_confirm: 'warn', done: 'ok', ok: 'ok', healed: 'warn', failed: 'danger',
     stopped: 'off', denied: 'danger', blocked: 'danger', approved: 'ok', error: 'danger',
-    connected: 'ok', connecting: 'warn', pairing: 'warn', disconnected: 'danger',
+    connected: 'ok', connecting: 'warn', waiting: 'warn', not_set_up: 'warn', disconnected: 'danger',
   };
   function tone(status) {
     return TONE[status] || 'off';
