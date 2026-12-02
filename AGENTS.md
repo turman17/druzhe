@@ -38,7 +38,7 @@ constraints: cheaper and faster than Claude in Chrome, and never act irreversibl
 
 ## Gotchas
 - Each worktree builds its own `target/` (~11 GB); `wt rm` merged worktrees promptly or the disk fills and builds fail with os error 28.
-- macOS: `touch target/.metadata_never_index` in each worktree, or Spotlight indexes the build output at full CPU. With several builders running, use `CARGO_BUILD_JOBS=6`.
+- macOS: `touch target/.metadata_never_index` in each worktree, or Spotlight indexes the build output at full CPU. Builds use 4 jobs (`.cargo/config.toml`); run at most one Rust builder at a time, and `nice -n 15` long builds.
 
 ## Docs
 Specs `docs/specs/` · Plans `docs/plans/` · Decisions `docs/adr/` · Solved problems `docs/solutions/` · Agents and models `docs/agents.md`

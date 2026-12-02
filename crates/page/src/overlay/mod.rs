@@ -77,6 +77,7 @@ impl Overlay {
             && let Some(ms) = ms.as_u64().filter(|&ms| ms > 0)
         {
             sleep(Duration::from_millis(ms)).await;
+            let _ = run(cdp, top, "__bagentOverlay.land()").await;
         }
     }
 

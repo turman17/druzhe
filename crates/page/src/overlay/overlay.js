@@ -4,28 +4,40 @@
 (() => {
   const KEY = '__bagentOverlay';
   if (globalThis[KEY]) return;
-  const GLIDE_MS = 320;
-  // After the last action the glow and caption fade, so an idle tab looks like any other.
+  // Glide time grows with distance so the eye can follow it, within these bounds.
+  const GLIDE_MIN = 250;
+  const GLIDE_MAX = 700;
+  // After the last action the glow and caption fade and the cursor dims, so an idle tab looks
+  // calm while still showing where Druzhe is.
   const IDLE_MS = 2000;
+  const ACCENT = '184, 64, 28'; // Druzhe vermilion #B8401C
   const CSS = `
     .border { position: fixed; inset: 0; opacity: 0; transition: opacity 400ms ease;
-      box-shadow: inset 0 0 0 1px rgba(217, 119, 87, .55), inset 0 0 18px 2px rgba(217, 119, 87, .18); }
+      box-shadow: inset 0 0 0 1px rgba(${ACCENT}, .5), inset 0 0 18px 2px rgba(${ACCENT}, .16); }
     .border.on { opacity: 1; }
-    .cursor { position: fixed; left: 0; top: 0; width: 22px; height: 22px;
-      transition: transform ${GLIDE_MS}ms cubic-bezier(.22, .61, .36, 1);
-      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .35)); }
-    .ripple { position: fixed; width: 36px; height: 36px; margin: -18px 0 0 -18px; border-radius: 50%;
-      border: 2px solid rgba(217, 119, 87, .9); animation: ripple 500ms ease-out forwards; }
+    .cursor { position: fixed; left: 0; top: 0; transition-property: transform, opacity;
+      transition-timing-function: cubic-bezier(.22, .61, .36, 1), ease; transition-duration: ${GLIDE_MIN}ms, 400ms; }
+    .cursor.idle { opacity: .45; }
+    .arrow { display: block; width: 30px; height: 30px; transform-origin: 3px 2px;
+      transition: transform 120ms ease; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .35))
+        drop-shadow(0 0 10px rgba(${ACCENT}, .45)); }
+    .arrow.press { transform: scale(.82); }
+    .tag { position: absolute; left: 24px; top: 26px; padding: 3px 8px; border-radius: 999px;
+      background: rgb(${ACCENT}); color: #fff; font: 600 11px/1.3 system-ui, sans-serif;
+      white-space: nowrap; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); }
+    .ripple { position: fixed; width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%;
+      border: 2px solid rgba(${ACCENT}, .9); background: rgba(${ACCENT}, .12);
+      animation: ripple 550ms ease-out forwards; }
     .chip { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); display: none;
       max-width: min(60vw, 480px); padding: 6px 12px; border-radius: 999px;
       background: rgba(28, 25, 23, .88); color: #fff; font: 500 12px/1.4 system-ui, sans-serif;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    @keyframes ripple { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
+    @keyframes ripple { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.5); opacity: 0; } }
     @media (prefers-reduced-motion: reduce) {
       * { transition: none !important; animation: none !important; }
     }`;
-  const ARROW = '<svg viewBox="0 0 22 22" width="22" height="22"><path d="M2 1l17 9.5-7.5 1.7L8 19.5z" ' +
-    'fill="#d97757" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+  const ARROW = '<svg class="arrow" viewBox="0 0 30 30"><path d="M3 2l22 12.5-10 2.3L9.6 27z" ' +
+    `fill="rgb(${ACCENT})" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>`;
 
   const host = document.createElement('bagent-overlay');
   host.setAttribute('aria-hidden', 'true');
@@ -34,10 +46,11 @@
     'display: block !important; pointer-events: none !important; z-index: 2147483647 !important;';
   const root = host.attachShadow({ mode: 'closed' });
   root.innerHTML = `<style>${CSS}</style><div class="border"></div>` +
-    `<div class="cursor">${ARROW}</div><div class="chip"></div>`;
-  const [border, cursor, chip] = ['.border', '.cursor', '.chip'].map((s) => root.querySelector(s));
+    `<div class="cursor">${ARROW}<span class="tag">Druzhe</span></div><div class="chip"></div>`;
+  const [border, cursor, arrow, tag, chip] = ['.border', '.cursor', '.arrow', '.tag', '.chip']
+    .map((s) => root.querySelector(s));
   const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const s = { cursor: null, down: null, idle: 0 };
+  const s = { cursor: null, down: null, idle: 0, glide: 0 };
 
   const attach = () => {
     if (!host.isConnected && document.documentElement) document.documentElement.appendChild(host);
@@ -49,12 +62,19 @@
   const say = (text) => {
     chip.textContent = text || '';
     chip.style.display = text ? 'block' : 'none';
+    tag.textContent = /^Typing/.test(text || '') ? 'Druzhe · typing…' : 'Druzhe';
   };
-  // Shows the glow while acting; hides it and the caption once nothing happened for IDLE_MS.
+  // Shows the glow while acting; once nothing happened for IDLE_MS, hides it and the caption and
+  // dims the cursor.
   const busy = () => {
     border.classList.add('on');
+    cursor.classList.remove('idle');
     clearTimeout(s.idle);
-    s.idle = setTimeout(() => { border.classList.remove('on'); say(''); }, IDLE_MS);
+    s.idle = setTimeout(() => {
+      border.classList.remove('on');
+      cursor.classList.add('idle');
+      say('');
+    }, IDLE_MS);
   };
   // Where the cursor is drawn right now (mid-glide too), for checks at mousedown.
   const drawn = () => {
@@ -82,9 +102,26 @@
         void cursor.offsetWidth;
         cursor.style.transition = '';
       }
-      const moved = s.cursor.x !== x || s.cursor.y !== y;
+      const dist = Math.hypot(x - s.cursor.x, y - s.cursor.y);
+      if (dist === 0 || reduced()) {
+        moveCursor(x, y);
+        s.glide = 0;
+        return 0;
+      }
+      const ms = Math.round(Math.min(GLIDE_MAX, Math.max(GLIDE_MIN, GLIDE_MIN + dist * 0.6)));
+      cursor.style.transitionDuration = `${ms}ms, 400ms`;
       moveCursor(x, y);
-      return moved && !reduced() ? GLIDE_MS : 0;
+      s.glide = ms;
+      return ms;
+    },
+    // Ends a glide where it was headed: a busy machine can paint the transition late, and the
+    // click must land under the drawn cursor.
+    land() {
+      if (!s.cursor) return;
+      cursor.style.transition = 'none';
+      moveCursor(s.cursor.x, s.cursor.y);
+      void cursor.offsetWidth;
+      cursor.style.transition = '';
     },
     say(text) {
       attach();
@@ -93,11 +130,13 @@
     },
     ripple() {
       if (!s.cursor) return;
+      arrow.classList.add('press');
+      setTimeout(() => arrow.classList.remove('press'), 140);
       const r = document.createElement('div');
       r.className = 'ripple';
       Object.assign(r.style, { left: `${s.cursor.x}px`, top: `${s.cursor.y}px` });
       root.appendChild(r);
-      setTimeout(() => r.remove(), reduced() ? 150 : 500);
+      setTimeout(() => r.remove(), reduced() ? 150 : 550);
     },
     remove() {
       off.abort();
@@ -111,6 +150,8 @@
         working: border.classList.contains('on'),
         cursor: s.cursor,
         down: s.down,
+        // How long the last move glided (ms); 0 when it jumped.
+        glide: s.glide,
         caption: chip.style.display !== 'block' ? '' : chip.textContent,
       };
     },

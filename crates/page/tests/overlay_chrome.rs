@@ -261,23 +261,22 @@ async fn overlay_on_ats_form() {
         "Ada"
     );
 
+    // A move across the page glides, and the glide grows with distance.
+    assert!(st["glide"].as_u64().unwrap() >= 250, "{st}");
+
     // reduced motion: the cursor jumps, so there is no glide to wait for.
     e.send(
         "Emulation.setEmulatedMedia",
         json!({"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}),
     )
     .await;
-    let t = std::time::Instant::now();
     e.act(Action::Click {
         target: css("#phone"),
     })
     .await;
-    assert!(
-        t.elapsed() < Duration::from_millis(250),
-        "{:?}",
-        t.elapsed()
-    );
-    assert_points_at(&e.overlay().await, e.rect("#phone").await);
+    let st = e.overlay().await;
+    assert_eq!(st["glide"], 0, "{st}");
+    assert_points_at(&st, e.rect("#phone").await);
 
     // idle: the glow and the caption fade out on their own.
     tokio::time::sleep(Duration::from_millis(2600)).await;
