@@ -16,7 +16,7 @@ If usage limits stop the session, resume from the first unchecked step here
       docs/h2-checklist.md.
 
 ## 2. Audit again (review wave 3)
-- [ ] code-reviewer over the whole of feat/v1 (not only the last diff): security, correctness, fake
+- [x] code-reviewer over the whole of feat/v1 (not only the last diff): security, correctness, fake
       tests, spec coverage of docs/specs/v1.md acceptance criteria.
 - [ ] Route findings to fix tasks; fix highs before anything else; verify green.
 - [ ] /simplify pass and docs (README, CHANGELOG, ADRs if a decision changed).
