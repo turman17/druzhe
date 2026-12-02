@@ -155,7 +155,7 @@ pub async fn clickable_point(
         )
         .await?;
         if let Some(desc) = cover.as_str() {
-            return Err(Error::Other(format!(
+            return Err(Error::Refused(format!(
                 "click refused: the element is covered by {desc} at ({x}, {y}); \
                  close or scroll past the overlay, then take a new snapshot"
             )));

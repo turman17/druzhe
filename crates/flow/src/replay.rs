@@ -478,6 +478,7 @@ fn error_kind(e: &bagent_core::Error) -> String {
         E::Denied(_) => "denied".into(),
         E::Io(_) => "io error".into(),
         E::Json(_) => "json error".into(),
+        E::Refused(_) => "refused".into(),
         E::Other(_) => "error".into(),
     }
 }

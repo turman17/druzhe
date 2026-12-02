@@ -428,6 +428,9 @@ impl Guarded {
         self.log(&page_origin, action, decision, reason);
         match out {
             Ok(o) => Ok((o, gated)),
+            // Refused before anything reached the page: nothing ran, so the host may fix the
+            // page (close an overlay) and try again.
+            Err(e @ Error::Refused(_)) => Err(e),
             // The action was sent: retrying, healing or asking again could submit twice.
             Err(e) if gated.is_some() => Err(Error::Denied(format!(
                 "{MAY_HAVE_RUN} ({}); check the page before doing anything else, do not \
@@ -452,6 +455,7 @@ impl Guarded {
             Error::Timeout(s) => Error::Timeout(m(s)),
             Error::NotFound(s) => Error::NotFound(m(s)),
             Error::Denied(s) => Error::Denied(m(s)),
+            Error::Refused(s) => Error::Refused(m(s)),
             Error::Other(s) => Error::Other(m(s)),
             e @ (Error::Io(_) | Error::Json(_)) => Error::Other(m(e.to_string())),
         }
@@ -501,6 +505,7 @@ fn error_kind(e: &Error) -> &'static str {
         Error::Denied(_) => "denied",
         Error::Io(_) => "io error",
         Error::Json(_) => "json error",
+        Error::Refused(_) => "refused",
         Error::Other(_) => "error",
     }
 }
@@ -687,6 +692,8 @@ mod tests {
         hang: bool,
         /// `act` reaches the page, then errors (a submit whose navigation timed out).
         fail: bool,
+        /// `act` refuses before sending anything (a click on a covered element).
+        refuse: bool,
         /// What `snapshot` and `read_text` show.
         text: String,
     }
@@ -720,6 +727,11 @@ mod tests {
             }
             if self.fail {
                 return Err(Error::Timeout("navigation after click 123-45-6789".into()));
+            }
+            if self.refuse {
+                return Err(Error::Refused(
+                    "the element is covered by <div#modal>".into(),
+                ));
             }
             if let Action::Navigate { url } = a {
                 *lock(&self.url) = url.clone();
@@ -1381,6 +1393,21 @@ mod tests {
         let e = env("confirmed", Decision::Approve);
         assert!(e.g.act_confirmed(&click(Ref(2))).await.unwrap().1);
         assert!(!e.g.act_confirmed(&click(Ref(1))).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn an_approved_action_refused_before_sending_did_not_run() {
+        // A covered Publish button was reported as "may have run", so the host gave up
+        // instead of closing the overlay and trying again.
+        let mut p = page("https://shop.test/");
+        p.refuse = true;
+        let e = env_with("refused", Decision::Approve, p, |g| g);
+        let err = e.g.act_confirmed(&click(Ref(2))).await.unwrap_err();
+        assert!(!err.may_have_run(), "{err}");
+        assert!(
+            matches!(&err, Error::Refused(m) if m.contains("covered")),
+            "{err}"
+        );
     }
 
     /// Approves only after `wait`; counts calls.

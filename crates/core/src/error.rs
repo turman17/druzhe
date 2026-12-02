@@ -19,6 +19,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// The page was checked and the action refused before anything was sent to it (a
+    /// covered element): nothing ran, so it is safe to fix the page and try again.
+    #[error("{0}")]
+    Refused(String),
     #[error("{0}")]
     Other(String),
 }
