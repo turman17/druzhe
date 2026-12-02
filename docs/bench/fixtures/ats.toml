@@ -1,0 +1,6 @@
+# bagent bench on the ats/ fixture with the `script` provider (see ../README.md).
+runs = 3
+
+[[task]]
+name = "ats-fill"
+task = "fill the application at ${FIXTURE_BASE_URL}/ats/ with my profile, do not submit"

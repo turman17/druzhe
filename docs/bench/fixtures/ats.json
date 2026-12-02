@@ -1,0 +1,9 @@
+[
+  {"tool": "plan", "args": {"steps": ["Fill First Name", "Fill Last Name", "Fill Email", "Fill Phone", "Pick how I heard", "Answer why Acme"]}},
+  {"tool": "fill", "args": {"ref": "@First Name", "value": "{{profile.first_name}}"}},
+  {"tool": "fill", "args": {"ref": "@Last Name", "value": "{{profile.last_name}}"}},
+  {"tool": "fill", "args": {"ref": "@Email", "value": "{{profile.email}}"}},
+  {"tool": "fill", "args": {"ref": "@Phone", "value": "{{profile.phone}}"}},
+  {"tool": "select", "args": {"ref": "@How did you hear", "values": ["LinkedIn"]}},
+  {"tool": "fill", "args": {"ref": "@Why do you want", "value": "I build reliable robots."}}
+]
