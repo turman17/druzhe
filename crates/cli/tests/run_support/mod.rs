@@ -71,6 +71,7 @@ impl Browser for FakePage {
             effects: Default::default(),
             url: self.url.lock().unwrap().clone(),
             navigated: matches!(a, Action::Navigate { .. }),
+            note: None,
         })
     }
     async fn read_text(&self, _: Option<&Target>) -> Result<String> {

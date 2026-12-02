@@ -64,6 +64,20 @@ impl AuditEntry {
     }
 }
 
+/// How long a host tool that runs no action took (snapshot, read, tabs), so the dashboard can
+/// time its steps. It shares the audit file but is no decision: audit readers skip it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTiming {
+    /// Unix milliseconds when the tool started.
+    pub ts_ms: u64,
+    pub task_id: String,
+    /// The tool's name, e.g. `snapshot`, `read`, `tab_open`.
+    pub tool: String,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Append-only JSONL log. Each entry is written with one `write_all` and fsynced before
 /// `record` returns.
 #[derive(Debug)]
@@ -96,6 +110,14 @@ impl AuditLog {
         let mut f = crate::lock(&self.file);
         f.write_all(&line)?;
         f.sync_data()?;
+        Ok(())
+    }
+
+    /// Appends a timing line, unsynced: it records no decision.
+    pub fn record_timing(&self, t: &ToolTiming) -> Result<()> {
+        let mut line = serde_json::to_vec(t)?;
+        line.push(b'\n');
+        crate::lock(&self.file).write_all(&line)?;
         Ok(())
     }
 }

@@ -875,6 +875,7 @@ mod tests {
                 },
                 url: lock(&self.url).clone(),
                 navigated: false,
+                note: None,
             })
         }
         async fn describe(&self, t: Option<&Target>) -> Result<Option<Element>> {

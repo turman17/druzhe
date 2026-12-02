@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Postcondition, Ref,
-    RefInfo, Result, Snapshot, SnapshotOpts, Target,
+    RefInfo, Result, Snapshot, SnapshotOpts, Target, WaitCond,
 };
 
 use crate::lock;
@@ -60,6 +60,13 @@ impl Browser for FakeBrowser {
             effects: Default::default(),
             url: lock(&self.url).clone(),
             navigated: matches!(a, Action::Navigate { .. }),
+            note: matches!(
+                a,
+                Action::Wait {
+                    cond: WaitCond::Idle
+                }
+            )
+            .then(|| "network still busy after 3s; continued".into()),
         })
     }
     async fn describe(&self, t: Option<&Target>) -> Result<Option<Element>> {

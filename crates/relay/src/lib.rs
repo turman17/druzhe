@@ -23,24 +23,36 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 const EVENT_CAPACITY: usize = 1024;
 
 pub struct RelayConfig {
+    /// A CDP command (`Runtime.evaluate` included).
     pub command_timeout: Duration,
+    /// An extension request: `list_tabs`, `attach`, `open_tab`, `close_tab`.
+    pub request_timeout: Duration,
     pub ping_interval: Duration,
+    /// Silence after which a linked extension counts as dead and its link is dropped.
+    pub dead_after: Duration,
 }
 
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
-            command_timeout: Duration::from_secs(30),
-            ping_interval: Duration::from_secs(20),
+            command_timeout: Duration::from_secs(15),
+            request_timeout: Duration::from_secs(10),
+            ping_interval: Duration::from_secs(5),
+            dead_after: Duration::from_secs(15),
         }
     }
 }
 
-/// Non-CDP replies the extension sends, plus our own disconnect marker so waiters stop early.
+const STOPPED: &str = "the Druzhe extension stopped responding; it reconnects by itself, \
+                       or reload it in chrome://extensions";
+const DISCONNECTED: &str = "extension disconnected";
+
+/// Non-CDP replies the extension sends, plus our own disconnect marker (with the reason) so
+/// waiters stop early.
 #[derive(Clone)]
 enum Notice {
     Msg(RelayMsg),
-    Disconnected,
+    Disconnected(&'static str),
 }
 
 #[derive(Default)]
@@ -270,6 +282,8 @@ impl ExtRelay {
         let mut generation = None;
         let every = inner.config.ping_interval;
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        let mut heard = tokio::time::Instant::now();
+        let mut reason = DISCONNECTED;
         let res = loop {
             tokio::select! {
                 msg = out_rx.recv() => match msg {
@@ -279,7 +293,16 @@ impl ExtRelay {
                 _ = ping.tick(), if generation.is_some() => {
                     if let Err(e) = send_line(&mut writer, &RelayMsg::Ping).await { break Err(e) }
                 }
-                line = lines.next_line() => match line {
+                // Ended here, the native host sees the stream close and links again.
+                _ = tokio::time::sleep_until(heard + inner.config.dead_after), if generation.is_some() => {
+                    tracing::warn!("relay: no message from the extension in {:?}; dropping the link",
+                        inner.config.dead_after);
+                    reason = STOPPED;
+                    break Err(Error::Transport(STOPPED.into()));
+                }
+                line = lines.next_line() => {
+                    heard = tokio::time::Instant::now();
+                    match line {
                     Ok(Some(l)) if l.trim().is_empty() => {}
                     Ok(Some(l)) => match serde_json::from_str::<RelayMsg>(&l) {
                         Ok(RelayMsg::Hello { ext_version }) => {
@@ -308,11 +331,12 @@ impl ExtRelay {
                     },
                     Ok(None) => break Ok(()),
                     Err(e) => break Err(e.into()),
-                },
+                    }
+                }
             }
         };
         if let Some(g) = generation {
-            inner.deactivate(Some(g));
+            inner.deactivate(Some(g), reason);
         }
         res
     }
@@ -402,14 +426,15 @@ impl ExtRelay {
                             return res;
                         }
                     }
-                    Ok(Notice::Disconnected) | Err(broadcast::error::RecvError::Closed) => {
-                        return Err(Error::Transport("extension disconnected".into()));
+                    Ok(Notice::Disconnected(why)) => return Err(Error::Transport(why.into())),
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(Error::Transport(DISCONNECTED.into()));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
         };
-        tokio::time::timeout(self.inner.config.command_timeout, wait)
+        tokio::time::timeout(self.inner.config.request_timeout, wait)
             .await
             .map_err(|_| Error::Timeout("waiting for extension".into()))?
     }
@@ -520,13 +545,14 @@ impl Inner {
         c.replies.clear();
         drop(c);
         if had {
-            let _ = self.notices.send(Notice::Disconnected);
+            let _ = self.notices.send(Notice::Disconnected(DISCONNECTED));
         }
         generation
     }
 
-    /// Deactivates `generation` (or whatever is active for `None`) if it is still current.
-    fn deactivate(&self, generation: Option<u64>) {
+    /// Deactivates `generation` (or whatever is active for `None`) if it is still current,
+    /// failing its in-flight commands and requests with `reason`.
+    fn deactivate(&self, generation: Option<u64>, reason: &'static str) {
         let mut c = lock(&self.conn);
         match (&c.active, generation) {
             (Some((g, _)), Some(want)) if *g != want => return,
@@ -534,11 +560,14 @@ impl Inner {
             _ => {}
         }
         c.active = None;
-        c.replies.clear();
+        let replies = std::mem::take(&mut c.replies);
         drop(c);
+        for reply in replies.into_values() {
+            let _ = reply.send(Err(Error::Transport(reason.into())));
+        }
         // The extension's debugger sessions end with it.
         lock(&self.tabs).detached(None);
-        let _ = self.notices.send(Notice::Disconnected);
+        let _ = self.notices.send(Notice::Disconnected(reason));
     }
 
     fn is_current(&self, generation: u64) -> bool {

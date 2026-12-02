@@ -1,5 +1,6 @@
 //! Navigation and waits on the top-level frame.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use bagent_cdp::{CdpTransport, Event};
@@ -139,46 +140,114 @@ pub async fn wait_load(cdp: &dyn CdpTransport, top: Option<&str>, limit: Duratio
     }
 }
 
-/// Waits for the load to complete and then for no network requests in flight (counted from
-/// the call on) for a quiet period.
-pub async fn wait_idle(cdp: &dyn CdpTransport, top: Option<&str>, limit: Duration) -> Result<()> {
+/// Longest `wait idle` waits before it continues anyway.
+pub const IDLE_CAP: Duration = Duration::from_secs(3);
+/// A request open this long is a long poll and stops counting.
+const LONG_POLL: Duration = Duration::from_secs(2);
+/// Hosts whose requests never count: analytics and ads that keep firing on real sites.
+const ANALYTICS: &[&str] = &[
+    "google-analytics.com",
+    "googletagmanager.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "facebook.net",
+    "connect.facebook.com",
+    "segment.io",
+    "segment.com",
+    "mixpanel.com",
+    "hotjar.com",
+    "amplitude.com",
+    "clarity.ms",
+    "plausible.io",
+    "sentry.io",
+    "newrelic.com",
+    "nr-data.net",
+    "intercom.io",
+];
+
+/// Requests that never let a page go idle and that nothing waits on.
+fn ignored(params: &serde_json::Value) -> bool {
+    if matches!(
+        params["type"].as_str(),
+        Some("WebSocket" | "EventSource" | "Ping" | "CSPViolationReport")
+    ) {
+        return true;
+    }
+    let url = params["request"]["url"].as_str().unwrap_or_default();
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|r| r.split(['/', '?', '#']).next())
+        .map(|h| h.rsplit_once('@').map_or(h, |(_, h)| h))
+        .map(|h| h.split(':').next().unwrap_or(h))
+        .unwrap_or_default();
+    ANALYTICS
+        .iter()
+        .any(|a| host == *a || host.ends_with(&format!(".{a}")))
+}
+
+/// Waits for the load to complete and then for a quiet network (no counted request in flight,
+/// counted from the call on, for a short period). Streams, beacons, analytics and long polls
+/// do not count. Never fails on a busy page: after `limit` it continues and says so.
+pub async fn wait_idle(
+    cdp: &dyn CdpTransport,
+    top: Option<&str>,
+    limit: Duration,
+) -> Result<Option<String>> {
     let deadline = Instant::now() + limit;
     let mut events = cdp.events();
     cdp.send(top, "Network.enable", json!({})).await?;
-    wait_load(cdp, top, limit).await?;
-    let mut inflight: i64 = 0;
+    if wait_load(cdp, top, limit).await.is_err() {
+        return Ok(Some("page still loading; continued".into()));
+    }
+    // Counted requests in flight, by id, with when they started.
+    let mut open: HashMap<String, Instant> = HashMap::new();
     let mut quiet_since = Instant::now();
     loop {
         let now = Instant::now();
-        if inflight == 0 && now >= quiet_since + IDLE_QUIET {
-            return Ok(());
+        // A request that turned into a long poll ends the busy spell when it crosses over.
+        let mut busy_until = None;
+        for started in open.values() {
+            let poll = *started + LONG_POLL;
+            if poll > now {
+                busy_until = Some(busy_until.map_or(poll, |b: Instant| b.min(poll)));
+            } else {
+                quiet_since = quiet_since.max(poll);
+            }
+        }
+        if busy_until.is_none() && now >= quiet_since + IDLE_QUIET {
+            return Ok(None);
         }
         if now >= deadline {
-            return Err(Error::Timeout(format!(
-                "network did not go idle in {}s ({inflight} requests in flight)",
+            return Ok(Some(format!(
+                "network still busy after {}s; continued",
                 limit.as_secs()
             )));
         }
-        let wake = if inflight == 0 {
-            (quiet_since + IDLE_QUIET).min(deadline)
-        } else {
-            deadline
-        };
+        let wake = busy_until.unwrap_or(quiet_since + IDLE_QUIET).min(deadline);
         match timeout(wake - now, events.recv()).await {
             Err(_) => {}
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                 // Dropped request events make the count unreliable: start over from now.
-                inflight = 0;
+                open.clear();
                 quiet_since = Instant::now();
             }
             Ok(Err(broadcast::error::RecvError::Closed)) => {
                 return Err(Error::Transport("connection closed".into()));
             }
             Ok(Ok(e)) if e.session_id.as_deref() == top => {
+                let id = e.params["requestId"].as_str().unwrap_or_default();
                 match e.method.as_str() {
-                    "Network.requestWillBeSent" => inflight += 1,
+                    "Network.requestWillBeSent" if !ignored(&e.params) => {
+                        // A redirect keeps its id and its start.
+                        open.entry(id.to_string()).or_insert_with(Instant::now);
+                    }
                     "Network.loadingFinished" | "Network.loadingFailed" => {
-                        inflight = (inflight - 1).max(0)
+                        // An unknown or long-poll request ending changes nothing.
+                        match open.remove(id) {
+                            Some(started) if started + LONG_POLL > Instant::now() => {}
+                            _ => continue,
+                        }
                     }
                     _ => continue,
                 }
@@ -189,15 +258,22 @@ pub async fn wait_idle(cdp: &dyn CdpTransport, top: Option<&str>, limit: Duratio
     }
 }
 
+/// Longest an action waits for the document it navigated to before it continues anyway.
+pub const SETTLE_CAP: Duration = Duration::from_secs(5);
+
 /// After an input action: if the top frame starts navigating within a short window, waits for
-/// that navigation to stop loading. `events` must be subscribed before the action ran. When
-/// events were dropped, polls the document's `readyState` instead.
+/// the new document's DOMContentLoaded (not its full load), up to `SETTLE_CAP`; past that it
+/// continues and says so. `events` must be subscribed before the action ran, and `loader` is
+/// the top frame's loader from then. A prerendered page activates already loaded and may fire
+/// no load events, so a new loader past `loading` also ends the wait. When events were dropped,
+/// polls the document's `readyState` instead.
 pub async fn settle(
     cdp: &dyn CdpTransport,
     events: &mut broadcast::Receiver<Event>,
     top: Option<&str>,
     frame_id: &str,
-) -> Result<()> {
+    loader: &str,
+) -> Result<Option<String>> {
     let started = next_event(events, SETTLE_WINDOW, |e| {
         e.session_id.as_deref() == top
             && matches!(
@@ -210,30 +286,75 @@ pub async fn settle(
     })
     .await?;
     let seen = match started {
-        Seen::Timeout => return Ok(()),
+        Seen::Timeout => return Ok(None),
         Seen::Lagged => Seen::Lagged,
         Seen::Event => {
-            next_event(events, NAV_TIMEOUT, |e| {
-                is_load(e, top)
-                    || (e.session_id.as_deref() == top
-                        && e.method == "Page.frameStoppedLoading"
-                        && e.params["frameId"].as_str() == Some(frame_id))
-            })
-            .await?
+            let loaded = next_event(events, SETTLE_CAP, |e| {
+                e.session_id.as_deref() == top
+                    && (matches!(
+                        e.method.as_str(),
+                        "Page.domContentEventFired" | "Page.loadEventFired"
+                    ) || (e.method == "Page.frameStoppedLoading"
+                        && e.params["frameId"].as_str() == Some(frame_id)))
+            });
+            tokio::select! {
+                seen = loaded => seen?,
+                true = new_document_ready(cdp, top, loader, SETTLE_CAP) => Seen::Event,
+            }
         }
     };
-    let timed_out = || {
-        Error::Timeout(format!(
-            "navigation did not finish in {}s",
-            NAV_TIMEOUT.as_secs()
-        ))
+    let ready = match seen {
+        Seen::Event => true,
+        Seen::Lagged => wait_ready(cdp, top, SETTLE_CAP).await,
+        Seen::Timeout => false,
     };
-    match seen {
-        Seen::Event => Ok(()),
-        Seen::Lagged => wait_load(cdp, top, NAV_TIMEOUT)
-            .await
-            .map_err(|_| timed_out()),
-        Seen::Timeout => Err(timed_out()),
+    Ok((!ready).then(|| {
+        format!(
+            "page still loading after {}s; continued",
+            SETTLE_CAP.as_secs()
+        )
+    }))
+}
+
+/// Polls until the top frame shows a document other than `loader`'s that is past `loading`;
+/// false if it does not within `limit`.
+async fn new_document_ready(
+    cdp: &dyn CdpTransport,
+    top: Option<&str>,
+    loader: &str,
+    limit: Duration,
+) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Ok((_, l)) = top_frame(cdp, top).await
+            && !l.is_empty()
+            && l != loader
+            && let Ok(v) = evaluate(cdp, top, None, "document.readyState").await
+            && (v == "interactive" || v == "complete")
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(POLL).await;
+    }
+}
+
+/// Polls until the top document is past `loading`; false if it is not within `limit`.
+async fn wait_ready(cdp: &dyn CdpTransport, top: Option<&str>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        // Evaluation fails while a navigation swaps documents; keep polling.
+        if let Ok(v) = evaluate(cdp, top, None, "document.readyState").await
+            && (v == "interactive" || v == "complete")
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(POLL).await;
     }
 }
 
@@ -291,8 +412,68 @@ mod tests {
         let f = Fake::new(|_, _, _| Ok(json!({})));
         let mut rx = f.events.subscribe();
         let t = Instant::now();
-        settle(&f, &mut rx, Some("T"), "F").await.unwrap();
+        assert_eq!(
+            settle(&f, &mut rx, Some("T"), "F", "L").await.unwrap(),
+            None
+        );
         assert!(t.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn settle_stops_at_dom_content_loaded() {
+        let f = Fake::new(|_, _, _| Ok(json!({})));
+        let mut rx = f.events.subscribe();
+        f.events
+            .send(ev("Page.frameStartedLoading", json!({"frameId": "F"})))
+            .unwrap();
+        f.events
+            .send(ev("Page.domContentEventFired", json!({})))
+            .unwrap();
+        let t = Instant::now();
+        assert_eq!(
+            settle(&f, &mut rx, Some("T"), "F", "L").await.unwrap(),
+            None
+        );
+        assert!(t.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn settle_ends_when_an_activated_document_is_already_loaded() {
+        // A prerender activation commits a loaded document and fires no load events.
+        let f = Fake::new(|_, m, _| match m {
+            "Page.getFrameTree" => {
+                Ok(json!({"frameTree": {"frame": {"id": "F", "loaderId": "L2"}}}))
+            }
+            "Runtime.evaluate" => Ok(json!({"result": {"value": "complete"}})),
+            _ => Ok(json!({})),
+        });
+        let mut rx = f.events.subscribe();
+        f.events
+            .send(ev("Page.frameStartedNavigating", json!({"frameId": "F"})))
+            .unwrap();
+        let t = Instant::now();
+        assert_eq!(
+            settle(&f, &mut rx, Some("T"), "F", "L").await.unwrap(),
+            None
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_continues_with_a_note_after_5s() {
+        let f = Fake::new(|_, _, _| Ok(json!({})));
+        let mut rx = f.events.subscribe();
+        f.events
+            .send(ev("Page.frameStartedLoading", json!({"frameId": "F"})))
+            .unwrap();
+        let t = Instant::now();
+        let note = settle(&f, &mut rx, Some("T"), "F", "L").await.unwrap();
+        assert!(note.unwrap().contains("still loading"));
+        assert!(t.elapsed() >= SETTLE_CAP && t.elapsed() < SETTLE_CAP + Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -305,7 +486,10 @@ mod tests {
         f.events
             .send(ev("Page.frameStoppedLoading", json!({"frameId": "F"})))
             .unwrap();
-        settle(&f, &mut rx, Some("T"), "F").await.unwrap();
+        assert_eq!(
+            settle(&f, &mut rx, Some("T"), "F", "L").await.unwrap(),
+            None
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -318,9 +502,11 @@ mod tests {
         let tx = f.events.clone();
         tokio::spawn(async move {
             sleep(Duration::from_millis(100)).await;
-            tx.send(ev("Network.requestWillBeSent", json!({}))).unwrap();
+            tx.send(request("1", "Fetch", "https://a.test/data"))
+                .unwrap();
             sleep(Duration::from_millis(700)).await;
-            tx.send(ev("Network.loadingFinished", json!({}))).unwrap();
+            tx.send(ev("Network.loadingFinished", json!({"requestId": "1"})))
+                .unwrap();
         });
         let t = Instant::now();
         wait_idle(f.as_ref(), Some("T"), Duration::from_secs(5))
@@ -330,6 +516,92 @@ mod tests {
             t.elapsed() >= Duration::from_millis(1200),
             "{:?}",
             t.elapsed()
+        );
+    }
+
+    fn loaded() -> std::sync::Arc<Fake> {
+        std::sync::Arc::new(Fake::new(|_, m, _| match m {
+            "Runtime.evaluate" => Ok(json!({"result": {"value": "complete"}})),
+            _ => Ok(json!({})),
+        }))
+    }
+
+    fn request(id: &str, kind: &str, url: &str) -> Event {
+        ev(
+            "Network.requestWillBeSent",
+            json!({"requestId": id, "type": kind, "request": {"url": url}}),
+        )
+    }
+
+    #[tokio::test]
+    async fn idle_ignores_streams_beacons_and_analytics() {
+        let f = loaded();
+        let tx = f.events.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            tx.send(request("1", "EventSource", "https://a.test/events"))
+                .unwrap();
+            tx.send(request("2", "WebSocket", "wss://a.test/live"))
+                .unwrap();
+            tx.send(request("3", "Ping", "https://a.test/beacon"))
+                .unwrap();
+            tx.send(request(
+                "4",
+                "Fetch",
+                "https://www.google-analytics.com/g/collect?v=2",
+            ))
+            .unwrap();
+        });
+        let t = Instant::now();
+        let note = wait_idle(f.as_ref(), Some("T"), IDLE_CAP).await.unwrap();
+        assert_eq!(note, None);
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_stops_counting_a_long_poll_after_2s() {
+        let f = loaded();
+        let tx = f.events.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            tx.send(request("1", "XHR", "https://a.test/poll")).unwrap();
+        });
+        let t = Instant::now();
+        let note = wait_idle(f.as_ref(), Some("T"), IDLE_CAP).await.unwrap();
+        assert_eq!(note, None);
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(2400), "{took:?}");
+        assert!(took < IDLE_CAP, "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn idle_continues_with_a_note_when_the_network_stays_busy() {
+        let f = loaded();
+        let tx = f.events.clone();
+        tokio::spawn(async move {
+            for i in 0.. {
+                let id = i.to_string();
+                if tx
+                    .send(request(&id, "Fetch", "https://a.test/tick"))
+                    .is_err()
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+                let _ = tx.send(ev("Network.loadingFinished", json!({"requestId": id})));
+            }
+        });
+        let t = Instant::now();
+        let note = wait_idle(f.as_ref(), Some("T"), IDLE_CAP).await.unwrap();
+        assert!(note.unwrap().contains("network still busy"));
+        let took = t.elapsed();
+        assert!(
+            took >= IDLE_CAP && took < Duration::from_millis(3500),
+            "{took:?}"
         );
     }
 
@@ -377,13 +649,16 @@ mod tests {
         let f = Fake::new(move |_, m, _| match m {
             "Runtime.evaluate" => {
                 let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(json!({"result": {"value": if i < 3 { "loading" } else { "complete" }}}))
+                Ok(json!({"result": {"value": if i < 3 { "loading" } else { "interactive" }}}))
             }
             _ => Ok(json!({})),
         });
         let mut rx = f.events.subscribe();
         flood(&f.events);
-        settle(&f, &mut rx, Some("T"), "F").await.unwrap();
+        assert_eq!(
+            settle(&f, &mut rx, Some("T"), "F", "L").await.unwrap(),
+            None
+        );
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 

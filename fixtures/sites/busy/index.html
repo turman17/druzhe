@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Live scores</title></head>
+<body><main><h1>Live scores</h1><p id="ticks">0 updates</p></main>
+<script>
+// Never goes quiet: a short fetch every 100 ms, like a polling ticker.
+let n = 0;
+setInterval(() => fetch('tick.txt?' + n).then(() => {
+  document.getElementById('ticks').textContent = ++n + ' updates';
+}), 100);
+</script></body></html>

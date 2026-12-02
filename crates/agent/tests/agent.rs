@@ -302,6 +302,7 @@ impl Browser for FakeBrowser {
                 navigated: url != before,
             },
             navigated: url != before,
+            note: None,
             url,
         })
     }

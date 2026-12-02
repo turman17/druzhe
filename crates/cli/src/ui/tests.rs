@@ -1209,3 +1209,38 @@ async fn always_allow_from_the_dashboard_is_remembered_listed_and_forgotten() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
+
+#[tokio::test]
+async fn host_steps_show_how_long_they_took() {
+    let e = env("ui-timings").await;
+    let log = AuditLog::open(&e.paths.audit_log()).unwrap();
+    let mut a = AuditEntry::now(
+        "act:mcp-2",
+        "https://shop.test",
+        &Action::Press { key: "Tab".into() },
+        bagent_guard::AuditDecision::Allowed,
+    );
+    a.attempt = true;
+    log.record(&a).unwrap();
+    log.record_timing(&bagent_guard::ToolTiming {
+        ts_ms: a.ts_ms,
+        task_id: "act:mcp-1".into(),
+        tool: "snapshot".into(),
+        duration_ms: 120,
+        error: None,
+    })
+    .unwrap();
+    let mut done = a.clone();
+    done.attempt = false;
+    done.ts_ms += 450;
+    log.record(&done).unwrap();
+    e.ui.ingest_audit();
+    let list = get_ok(&e.app, "/api/runs").await;
+    let id = run_by_task(&list, "host actions");
+    let d = get_ok(&e.app, &format!("/api/runs/{id}")).await;
+    let steps = d["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{d}");
+    assert_eq!(steps[0]["summary"], "snapshot");
+    assert_eq!(steps[0]["duration_ms"], 120);
+    assert_eq!(steps[1]["duration_ms"], 450);
+}

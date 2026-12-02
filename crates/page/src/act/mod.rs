@@ -28,7 +28,9 @@ pub use keys::{KeyCombo, press, type_text};
 pub use locate::{ContextCache, glob_match, locate_all, locate_unique};
 pub(crate) use mouse::frame_offset;
 pub use mouse::{click, clickable_point, scroll};
-pub use wait::{NAV_TIMEOUT, navigate, settle, top_frame, wait_idle, wait_load};
+pub use wait::{
+    IDLE_CAP, NAV_TIMEOUT, SETTLE_CAP, navigate, settle, top_frame, wait_idle, wait_load,
+};
 
 /// Object group for remote objects created by actions; released after each action.
 pub const ACT_GROUP: &str = "bagent-act";
