@@ -154,6 +154,61 @@ describe("Connection", () => {
     expect(ports).toHaveLength(4);
   });
 
+  it("keeps Chrome's reason, and reports a new one even when the status stays", () => {
+    const FORBIDDEN = "Access to the specified native messaging host is forbidden.";
+    conn.connect();
+    ports[0].drop(FORBIDDEN);
+    expect(conn.status).toBe("setup");
+    expect(conn.reason).toBe(FORBIDDEN);
+    vi.advanceTimersByTime(500);
+    ports[1].drop(NOT_FOUND);
+    expect(conn.reason).toBe(NOT_FOUND);
+    expect(statuses).toEqual(["setup", "setup"]);
+    vi.advanceTimersByTime(1000);
+    ports[2].emit({ type: "host_status", daemon: true });
+    expect(conn.reason).toBeUndefined();
+  });
+
+  it("treats connectNative throwing synchronously like a disconnect and retries", () => {
+    let throws = true;
+    const c = new Connection(
+      (host) => {
+        if (throws) throw new Error("Access to the specified native messaging host is forbidden.");
+        const p = new FakePort(host);
+        ports.push(p);
+        return p;
+      },
+      () => undefined,
+      { hello: () => hello, onMessage: () => {}, onStatus: (s) => statuses.push(s) },
+    );
+    expect(() => c.connect()).not.toThrow();
+    expect(c.status).toBe("setup");
+    expect(c.reason).toBe("Access to the specified native messaging host is forbidden.");
+    throws = false;
+    vi.advanceTimersByTime(500);
+    expect(ports).toHaveLength(1);
+    ports[0].emit({ type: "host_status", daemon: true });
+    expect(c.status).toBe("connected");
+  });
+
+  it("survives postMessage throwing on a port Chrome already closed", () => {
+    const c = new Connection(
+      (host) => {
+        const p = new FakePort(host);
+        p.postMessage = () => {
+          throw new Error("Attempting to use a disconnected port object");
+        };
+        ports.push(p);
+        return p;
+      },
+      () => lastError,
+      { hello: () => hello, onMessage: () => {} },
+    );
+    expect(() => c.connect()).not.toThrow();
+    ports[0].drop(NOT_FOUND);
+    expect(c.status).toBe("setup");
+  });
+
   it("a manual connect drops the old port with no stray reconnect", () => {
     conn.connect();
     conn.connect();

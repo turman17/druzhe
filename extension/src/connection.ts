@@ -33,6 +33,8 @@ export function needsSetup(lastError: string | undefined): boolean {
 
 export class Connection {
   status: ConnStatus = "connecting";
+  /** Chrome's message for the last failed connect, shown with `setup` and `offline`. */
+  reason?: string;
   private port?: PortLike;
   private attempt = 0;
   private timer?: ReturnType<typeof setTimeout>;
@@ -66,7 +68,14 @@ export class Connection {
     this.port = undefined;
     old?.disconnect();
 
-    const port = this.connectNative(HOST_NAME);
+    let port: PortLike;
+    try {
+      port = this.connectNative(HOST_NAME);
+    } catch (e) {
+      // Chrome throws for some refusals instead of disconnecting; retry like a disconnect.
+      this.failed(e instanceof Error ? e.message : String(e));
+      return;
+    }
     this.port = port;
     port.onMessage.addListener((data) => {
       if (this.port !== port) return;
@@ -79,6 +88,7 @@ export class Connection {
       }
       this.attempt = 0;
       if (msg.type === "host_status") {
+        this.reason = undefined;
         this.setStatus(msg.daemon ? "connected" : "offline");
         if (msg.daemon) port.postMessage(this.handlers.hello());
         return;
@@ -90,11 +100,24 @@ export class Connection {
       const error = this.lastError();
       if (this.port !== port) return;
       this.port = undefined;
-      this.setStatus(needsSetup(error) ? "setup" : "offline");
-      this.timer = setTimeout(() => this.open(false), backoffMs(this.attempt++));
+      this.failed(error);
     });
     if (announce) this.setStatus("connecting");
-    port.postMessage(this.handlers.hello());
+    try {
+      port.postMessage(this.handlers.hello());
+    } catch {
+      // Already disconnected; onDisconnect reports why.
+    }
+  }
+
+  private failed(error: string | undefined): void {
+    const status = needsSetup(error) ? "setup" : "offline";
+    // A new reason is news even when the status stays the same.
+    const news = status !== this.status || error !== this.reason;
+    this.status = status;
+    this.reason = error;
+    if (news) this.handlers.onStatus?.(status);
+    this.timer = setTimeout(() => this.open(false), backoffMs(this.attempt++));
   }
 
   private setStatus(status: ConnStatus): void {

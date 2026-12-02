@@ -2,21 +2,40 @@
 // Runs again on every worker start, so it reconnects whenever Chrome wakes it.
 
 import { Connection, type ConnStatus } from "./connection";
-import { Router, errorMessage, type Browser } from "./router";
-import type { PopupState } from "./view";
+import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
+import type { PopupState, UsableTab } from "./view";
 
 const browser: Browser = {
   async queryTabs() {
-    const tabs = await chrome.tabs.query({});
+    const [tabs, groups] = await Promise.all([chrome.tabs.query({}), chrome.tabGroups.query({ title: GROUP_TITLE })]);
+    const ours = new Set(groups.map((g) => g.id));
     return tabs
       .filter((t) => t.id !== undefined)
-      .map((t) => ({ id: t.id!, url: t.url ?? "", title: t.title ?? "", active: t.active }));
+      .map((t) => ({ id: t.id!, url: t.url ?? "", title: t.title ?? "", active: t.active, group: ours.has(t.groupId) }));
   },
   attach: (tabId) => chrome.debugger.attach({ tabId }, "1.3"),
   detach: (tabId) => chrome.debugger.detach({ tabId }),
   sendCommand: (target, method, params) =>
     chrome.debugger.sendCommand(target, method, (params ?? undefined) as { [key: string]: unknown } | undefined),
+  async createTab(url, active) {
+    const t = await chrome.tabs.create({ url, active });
+    return { id: t.id!, windowId: t.windowId };
+  },
+  closeTab: (tabId) => chrome.tabs.remove(tabId),
+  async activateTab(tabId) {
+    const t = await chrome.tabs.update(tabId, { active: true });
+    if (t?.windowId !== undefined) await chrome.windows.update(t.windowId, { focused: true });
+  },
+  queryGroups: (windowId) => chrome.tabGroups.query({ windowId }),
+  groupTab: (tabId, groupId) => chrome.tabs.group({ tabIds: tabId, ...(groupId !== undefined && { groupId }) }),
+  async styleGroup(groupId, title, color) {
+    await chrome.tabGroups.update(groupId, { title, color });
+  },
 };
+
+const ANY_TAB = "any_tab";
+// Grants outlive a worker restart for the browser session, not across restarts of Chrome.
+const OWNERS = "owners";
 
 const SIZES = [16, 32, 48, 128] as const;
 
@@ -24,15 +43,21 @@ function iconPaths(name: "idle" | "active"): Record<number, string> {
   return Object.fromEntries(SIZES.map((s) => [s, `icons/${name}-${s}.png`]));
 }
 
-let iconTabId: number | undefined;
+let iconActive = false;
+let savedOwners: RouterState["owners"] | undefined;
 
-/** Tells an open popup to refresh (no listener when it is closed, which is fine) and syncs the toolbar icon. */
+/** Tells an open popup to refresh (no listener when it is closed, which is fine), syncs the toolbar icon and saves grants. */
 function changed(): void {
   chrome.runtime.sendMessage({ kind: "state_changed" }).catch(() => {});
-  const { tabId } = router.state;
-  if (tabId === iconTabId) return;
-  iconTabId = tabId;
-  chrome.action.setIcon({ path: iconPaths(tabId === undefined ? "idle" : "active") }).catch(() => {});
+  const { attached, owners } = router.state;
+  if (owners !== savedOwners) {
+    savedOwners = owners;
+    chrome.storage.session.set({ [OWNERS]: [...owners] }).catch(() => {});
+  }
+  const active = attached.length > 0;
+  if (active === iconActive) return;
+  iconActive = active;
+  chrome.action.setIcon({ path: iconPaths(active ? "active" : "idle") }).catch(() => {});
 }
 
 let welcome: { mode?: string; dashboardUrl?: string } = {};
@@ -47,8 +72,9 @@ const conn = new Connection(
     onMessage: (m) => {
       if (m.type === "welcome") {
         welcome = { mode: m.mode, ...(m.dashboard_url !== undefined && { dashboardUrl: m.dashboard_url }) };
-        // A restarted daemon does not know the tab we kept attached; let it adopt it again.
-        if (router.state.tabId !== undefined) conn.send({ type: "attached", tab_id: router.state.tabId });
+        conn.send(router.policy());
+        // A restarted daemon does not know the tabs we kept attached; let it adopt them again, last one last.
+        for (const tabId of router.state.attached) conn.send({ type: "attached", tab_id: tabId });
         changed();
         return;
       }
@@ -66,21 +92,33 @@ const conn = new Connection(
 
 chrome.debugger.onEvent.addListener((source, method, params) => router.onEvent(source, method, params));
 chrome.debugger.onDetach.addListener((source, reason) => router.onDetach(source, reason));
+chrome.tabs.onRemoved.addListener((tabId) => router.onTabRemoved(tabId));
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && ANY_TAB in changes) void router.setAnyTab(changes[ANY_TAB].newValue === true);
+});
 
-export type PopupRequest = { kind: "get_state" } | { kind: "attach_tab"; tabId: number } | { kind: "detach_tab" } | { kind: "retry" };
+export type PopupRequest =
+  | { kind: "get_state" }
+  | { kind: "attach_tab"; tabId: number }
+  | { kind: "remove_tab"; tabId: number }
+  | { kind: "set_any_tab"; value: boolean }
+  | { kind: "retry" };
 
 async function popupState(): Promise<PopupState> {
-  const { tabId } = router.state;
-  let tab: PopupState["tab"];
-  if (tabId !== undefined) {
-    const t = await chrome.tabs.get(tabId).catch(() => undefined);
-    tab = { id: tabId, title: t?.title ?? "", url: t?.url ?? "" };
-  }
+  const tabs: UsableTab[] = await Promise.all(
+    [...router.state.owners].map(async ([id, owner]) => {
+      const t = await chrome.tabs.get(id).catch(() => undefined);
+      return { id, owner, title: t?.title ?? "", url: t?.url ?? "" };
+    }),
+  );
   return {
     status: conn.status,
     version: chrome.runtime.getManifest().version,
     ...welcome,
-    ...(tab !== undefined && { tab }),
+    ...(conn.reason !== undefined && { reason: conn.reason }),
+    tabs,
+    attached: router.state.attached.length,
+    anyTab: router.state.anyTab,
     ...(lastSeen !== undefined && { lastSeen }),
   };
 }
@@ -88,13 +126,31 @@ async function popupState(): Promise<PopupState> {
 async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
   switch (req.kind) {
     case "attach_tab":
-      await router.attachTab(req.tabId);
+      await router.attachTab(req.tabId, "user");
       break;
-    case "detach_tab":
-      await router.detachTab("popup");
+    case "remove_tab":
+      await router.removeTab(req.tabId);
+      break;
+    case "set_any_tab":
+      // storage.onChanged applies it as well; applying it here too lets this reply show it.
+      await chrome.storage.local.set({ [ANY_TAB]: req.value });
+      await router.setAnyTab(req.value);
       break;
     case "retry":
-      conn.connect();
+      async function restore(): Promise<void> {
+  const [local, session] = await Promise.all([
+    chrome.storage.local.get(ANY_TAB).catch(() => ({}) as Record<string, unknown>),
+    chrome.storage.session.get(OWNERS).catch(() => ({}) as Record<string, unknown>),
+  ]);
+  const owners = session[OWNERS];
+  if (Array.isArray(owners)) {
+    for (const [id, owner] of owners as [number, Owner][]) router.state.owners.set(id, owner);
+  }
+  router.state.anyTab = local[ANY_TAB] === true;
+}
+
+// Restore first, so the first policy after welcome is the stored one.
+void restore().finally(() => conn.connect());
       break;
   }
   return popupState();
@@ -106,4 +162,17 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, sender, sendResponse) =
   return true;
 });
 
-conn.connect();
+async function restore(): Promise<void> {
+  const [local, session] = await Promise.all([
+    chrome.storage.local.get(ANY_TAB).catch(() => ({}) as Record<string, unknown>),
+    chrome.storage.session.get(OWNERS).catch(() => ({}) as Record<string, unknown>),
+  ]);
+  const owners = session[OWNERS];
+  if (Array.isArray(owners)) {
+    for (const [id, owner] of owners as [number, Owner][]) router.state.owners.set(id, owner);
+  }
+  router.state.anyTab = local[ANY_TAB] === true;
+}
+
+// Restore first, so the first policy after welcome is the stored one.
+void restore().finally(() => conn.connect());
