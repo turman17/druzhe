@@ -1,6 +1,7 @@
 // MV3 service worker: wires chrome.* into the Router and keeps the native port to the bridge up.
 // Runs again on every worker start, so it reconnects whenever Chrome wakes it.
 
+import { Approvals, indicator, type IconName } from "./approvals";
 import { Connection, type ConnStatus } from "./connection";
 import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
 import type { PopupState, UsableTab } from "./view";
@@ -39,14 +40,19 @@ const OWNERS = "owners";
 
 const SIZES = [16, 32, 48, 128] as const;
 
-function iconPaths(name: "idle" | "active"): Record<number, string> {
+function iconPaths(name: IconName): Record<number, string> {
   return Object.fromEntries(SIZES.map((s) => [s, `icons/${name}-${s}.png`]));
 }
 
-let iconActive = false;
+const NOTIFICATION = "approval";
+// The warn token of the popup, under the amber attention icon.
+chrome.action.setBadgeBackgroundColor({ color: "#8a5600" }).catch(() => {});
+
+let icon: IconName = "idle";
+let badge = "";
 let savedOwners: RouterState["owners"] | undefined;
 
-/** Tells an open popup to refresh (no listener when it is closed, which is fine), syncs the toolbar icon and saves grants. */
+/** Tells an open popup to refresh (no listener when it is closed, which is fine), syncs the toolbar icon and badge and saves grants. */
 function changed(): void {
   chrome.runtime.sendMessage({ kind: "state_changed" }).catch(() => {});
   const { attached, owners } = router.state;
@@ -54,15 +60,50 @@ function changed(): void {
     savedOwners = owners;
     chrome.storage.session.set({ [OWNERS]: [...owners] }).catch(() => {});
   }
-  const active = attached.length > 0;
-  if (active === iconActive) return;
-  iconActive = active;
-  chrome.action.setIcon({ path: iconPaths(active ? "active" : "idle") }).catch(() => {});
+  const next = indicator(approvals.list.length, attached.length);
+  if (next.badge !== badge) {
+    badge = next.badge;
+    chrome.action.setBadgeText({ text: badge }).catch(() => {});
+    if (badge === "") chrome.notifications.clear(NOTIFICATION).catch(() => {});
+  }
+  if (next.icon === icon) return;
+  icon = next.icon;
+  chrome.action.setIcon({ path: iconPaths(icon) }).catch(() => {});
 }
+
+/** Brings the approval in front of the user: the popup if Chrome lets us open it, else a notification that opens it. */
+async function showApproval(summary: string, origin: string): Promise<void> {
+  const open = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.POPUP] }).catch(() => []);
+  if (open.length > 0) return;
+  try {
+    await chrome.action.openPopup();
+  } catch {
+    // No focused window, or this Chrome refuses openPopup without a gesture.
+    await chrome.notifications
+      .create(NOTIFICATION, {
+        type: "basic",
+        iconUrl: "icons/attention-128.png",
+        title: "Druzhe needs your approval",
+        message: summary,
+        contextMessage: origin,
+        requireInteraction: true,
+      })
+      .catch(() => {});
+  }
+}
+
+chrome.notifications.onClicked.addListener(async (id) => {
+  if (id !== NOTIFICATION) return;
+  chrome.notifications.clear(id).catch(() => {});
+  const win = await chrome.windows.getLastFocused().catch(() => undefined);
+  if (win?.id !== undefined) await chrome.windows.update(win.id, { focused: true }).catch(() => {});
+  await chrome.action.openPopup().catch(() => {});
+});
 
 let welcome: { mode?: string; dashboardUrl?: string } = {};
 let lastSeen: number | undefined;
 
+const approvals = new Approvals((m) => conn.send(m), changed);
 const router = new Router(browser, (m) => conn.send(m), chrome.runtime.getManifest().version, changed);
 const conn = new Connection(
   (host) => chrome.runtime.connectNative(host),
@@ -78,12 +119,24 @@ const conn = new Connection(
         changed();
         return;
       }
+      if (m.type === "confirm_ask") {
+        approvals.ask(m);
+        // The daemon denies at expires_at and sends a cancel; this covers a lost cancel.
+        setTimeout(() => approvals.cancel(m.id), Math.max(0, m.expires_at - Date.now()));
+        void showApproval(m.summary, m.origin);
+        return;
+      }
+      if (m.type === "confirm_cancel") {
+        approvals.cancel(m.id);
+        return;
+      }
       router.handle(m).catch((e) => console.error("relay: handler failed", e));
     },
     onStatus: (s: ConnStatus) => {
       if (s !== "connected") {
         if (welcome.mode !== undefined) lastSeen = Date.now();
         welcome = {};
+        approvals.clear();
       }
       changed();
     },
@@ -102,6 +155,7 @@ export type PopupRequest =
   | { kind: "attach_tab"; tabId: number }
   | { kind: "remove_tab"; tabId: number }
   | { kind: "set_any_tab"; value: boolean }
+  | { kind: "answer"; id: number; approve: boolean }
   | { kind: "retry" };
 
 async function popupState(): Promise<PopupState> {
@@ -120,6 +174,7 @@ async function popupState(): Promise<PopupState> {
     attached: router.state.attached.length,
     anyTab: router.state.anyTab,
     ...(lastSeen !== undefined && { lastSeen }),
+    approvals: [...approvals.list],
   };
 }
 
@@ -136,21 +191,11 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
       await chrome.storage.local.set({ [ANY_TAB]: req.value });
       await router.setAnyTab(req.value);
       break;
+    case "answer":
+      approvals.answer(req.id, req.approve);
+      break;
     case "retry":
-      async function restore(): Promise<void> {
-  const [local, session] = await Promise.all([
-    chrome.storage.local.get(ANY_TAB).catch(() => ({}) as Record<string, unknown>),
-    chrome.storage.session.get(OWNERS).catch(() => ({}) as Record<string, unknown>),
-  ]);
-  const owners = session[OWNERS];
-  if (Array.isArray(owners)) {
-    for (const [id, owner] of owners as [number, Owner][]) router.state.owners.set(id, owner);
-  }
-  router.state.anyTab = local[ANY_TAB] === true;
-}
-
-// Restore first, so the first policy after welcome is the stored one.
-void restore().finally(() => conn.connect());
+      conn.connect();
       break;
   }
   return popupState();
