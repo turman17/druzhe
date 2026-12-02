@@ -101,6 +101,12 @@ function body(b: Body, currentTabId?: number): Node[] {
       ];
     case "approval":
       return approval(b);
+    case "attention":
+      return [
+        el("h1", {}, "Needs you"),
+        el("p", { className: "summary" }, `Solve the check on ${b.site}. Druzhe continues by itself.`),
+        ...(b.tabId !== null ? [act("Go to tab", "primary", { kind: "go_to_tab", tabId: b.tabId })] : []),
+      ];
   }
 }
 

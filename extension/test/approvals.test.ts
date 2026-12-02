@@ -114,7 +114,7 @@ describe("approvalKey", () => {
 });
 
 describe("view with approvals", () => {
-  const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 1, anyTab: false, approvals: [] };
+  const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 1, anyTab: false, approvals: [], attention: [] };
   const pending = (id: number, keys: string[] = []) => ({ id, summary: `click "Publish ${id}"`, origin: "https://x.test", reason: "publishes", keys, expiresAt: 2_000 });
 
   it("shows the first pending approval with Deny as the default", () => {

@@ -57,7 +57,7 @@
   function App({ api, mock, hasToken }) {
     const [route, setRoute] = React.useState(readRoute);
     const [theme, setTheme] = React.useState(readTheme);
-    const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null });
+    const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null, attention: null });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
     const [toastMsg, setToastMsg] = React.useState(null);
 
@@ -83,8 +83,8 @@
 
     const loadLive = React.useCallback(async () => {
       try {
-        const [run, confirmations, connection] = await Promise.all([api.currentRun(), api.confirmations(), api.connection()]);
-        setLive({ run, confirmations, connection });
+        const [run, confirmations, connection, attention] = await Promise.all([api.currentRun(), api.confirmations(), api.connection(), api.attention()]);
+        setLive({ run, confirmations, connection, attention });
       } catch (e) {
         setLink(e.status === 401 || e.status === 403 ? 'stale' : 'offline');
       }

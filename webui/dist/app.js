@@ -245,6 +245,10 @@
       }
       case 'confirmation_resolved':
         return { ...state, confirmations: (state.confirmations || []).filter((c) => c.id !== data.id) };
+      case 'attention':
+        return { ...state, attention: data };
+      case 'attention_resolved':
+        return state.attention && state.attention.id === data.id ? { ...state, attention: null } : state;
       case 'connection':
         return { ...state, connection: data };
       default:
@@ -461,6 +465,7 @@
       saveSettings: (s) => request('PUT', '/api/settings', s),
       learned: () => request('GET', '/api/learned'),
       forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
+      attention: () => request('GET', '/api/attention'),
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
@@ -534,7 +539,7 @@
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
-    let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection };
+    let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null };
     const subs = new Set();
     let script = (s.events || []).slice();
     let playing = false;
@@ -621,6 +626,7 @@
         const r = (s.runs || []).find((x) => x.id === m[1]);
         return r ? json(200, { origin: '', steps: [], snapshot: null, has_screenshot: false, ...r }) : err(404, 'run not found');
       }],
+      ['GET', /^\/api\/attention$/, () => json(200, live.attention)],
       ['GET', /^\/api\/confirmations$/, () => json(200, live.confirmations)],
       ['POST', /^\/api\/confirmations\/([^/]+)$/, (m, q, body) => {
         const c = live.confirmations.find((x) => x.id === m[1]);
@@ -1421,6 +1427,37 @@ window.BA.ui = {
       onClick: () => go('flows')
     }, "Run a saved flow \u2192")));
   }
+
+  // A human check (CAPTCHA) the agent cannot pass: the user solves it in the tab, the run goes on by itself.
+  function AttentionBanner({
+    attention
+  }) {
+    if (!attention) return null;
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-well",
+      role: "status",
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        padding: '10px 14px',
+        marginBottom: 16,
+        borderColor: 'var(--border-accent)'
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "ba-dot",
+      "data-tone": "warn",
+      "data-pulse": ""
+    }), /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: solve the check on ", /*#__PURE__*/React.createElement("strong", null, attention.site), ". It continues by itself."), /*#__PURE__*/React.createElement("a", {
+      className: "ba-btn primary sm",
+      href: `https://${attention.site}`,
+      target: "_blank",
+      rel: "noreferrer",
+      style: {
+        marginLeft: 'auto'
+      }
+    }, "Open ", attention.site));
+  }
   function LiveRun({
     api,
     live,
@@ -1435,6 +1472,8 @@ window.BA.ui = {
       }, /*#__PURE__*/React.createElement(PageHead, {
         title: "Live run",
         sub: "nothing running"
+      }), /*#__PURE__*/React.createElement(AttentionBanner, {
+        attention: live.attention
       }), /*#__PURE__*/React.createElement(RecentRuns, {
         api: api,
         go: go
@@ -1465,7 +1504,9 @@ window.BA.ui = {
       variant: "danger",
       onClick: stop,
       disabled: stopping
-    }, "\u275A\u275A ", stopping ? 'Stopping…' : 'Stop run')), pending > 0 && /*#__PURE__*/React.createElement("div", {
+    }, "\u275A\u275A ", stopping ? 'Stopping…' : 'Stop run')), /*#__PURE__*/React.createElement(AttentionBanner, {
+      attention: live.attention
+    }), pending > 0 && /*#__PURE__*/React.createElement("div", {
       className: "ba-well",
       style: {
         display: 'flex',
@@ -3286,7 +3327,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     const [live, setLive] = React.useState({
       run: null,
       confirmations: [],
-      connection: null
+      connection: null,
+      attention: null
     });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
     const [toastMsg, setToastMsg] = React.useState(null);
@@ -3315,11 +3357,12 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }, []);
     const loadLive = React.useCallback(async () => {
       try {
-        const [run, confirmations, connection] = await Promise.all([api.currentRun(), api.confirmations(), api.connection()]);
+        const [run, confirmations, connection, attention] = await Promise.all([api.currentRun(), api.confirmations(), api.connection(), api.attention()]);
         setLive({
           run,
           confirmations,
-          connection
+          connection,
+          attention
         });
       } catch (e) {
         setLink(e.status === 401 || e.status === 403 ? 'stale' : 'offline');

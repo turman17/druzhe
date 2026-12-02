@@ -61,7 +61,7 @@
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
-    let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection };
+    let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null };
     const subs = new Set();
     let script = (s.events || []).slice();
     let playing = false;
@@ -148,6 +148,7 @@
         const r = (s.runs || []).find((x) => x.id === m[1]);
         return r ? json(200, { origin: '', steps: [], snapshot: null, has_screenshot: false, ...r }) : err(404, 'run not found');
       }],
+      ['GET', /^\/api\/attention$/, () => json(200, live.attention)],
       ['GET', /^\/api\/confirmations$/, () => json(200, live.confirmations)],
       ['POST', /^\/api\/confirmations\/([^/]+)$/, (m, q, body) => {
         const c = live.confirmations.find((x) => x.id === m[1]);

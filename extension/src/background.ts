@@ -2,6 +2,7 @@
 // Runs again on every worker start, so it reconnects whenever Chrome wakes it.
 
 import { Approvals, indicator, type IconName, type Remember } from "./approvals";
+import { Attentions, toastMessage } from "./attention";
 import { Connection, type ConnStatus } from "./connection";
 import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
 import type { PopupState, UsableTab } from "./view";
@@ -45,6 +46,7 @@ function iconPaths(name: IconName): Record<number, string> {
 }
 
 const NOTIFICATION = "approval";
+const ATTENTION = "attention-";
 // The warn token of the popup, under the amber attention icon.
 chrome.action.setBadgeBackgroundColor({ color: "#8a5600" }).catch(() => {});
 
@@ -60,7 +62,7 @@ function changed(): void {
     savedOwners = owners;
     chrome.storage.session.set({ [OWNERS]: [...owners] }).catch(() => {});
   }
-  const next = indicator(approvals.list.length, attached.length);
+  const next = indicator(approvals.list.length, attached.length, attentions.list.length);
   if (next.badge !== badge) {
     badge = next.badge;
     chrome.action.setBadgeText({ text: badge }).catch(() => {});
@@ -92,7 +94,18 @@ async function showApproval(summary: string, origin: string): Promise<void> {
   }
 }
 
+async function focusTab(tabId: number): Promise<void> {
+  const t = await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+  if (t?.windowId !== undefined) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
+}
+
 chrome.notifications.onClicked.addListener(async (id) => {
+  if (id.startsWith(ATTENTION)) {
+    chrome.notifications.clear(id).catch(() => {});
+    const tabId = attentions.list.find((a) => a.id === Number(id.slice(ATTENTION.length)))?.tabId;
+    if (tabId != null) await focusTab(tabId);
+    return;
+  }
   if (id !== NOTIFICATION) return;
   chrome.notifications.clear(id).catch(() => {});
   const win = await chrome.windows.getLastFocused().catch(() => undefined);
@@ -103,6 +116,7 @@ chrome.notifications.onClicked.addListener(async (id) => {
 let welcome: { mode?: string; dashboardUrl?: string } = {};
 let lastSeen: number | undefined;
 
+const attentions = new Attentions(changed);
 const approvals = new Approvals((m) => conn.send(m), changed);
 const router = new Router(browser, (m) => conn.send(m), chrome.runtime.getManifest().version, changed);
 const conn = new Connection(
@@ -126,6 +140,24 @@ const conn = new Connection(
         void showApproval(m.summary, m.origin);
         return;
       }
+      if (m.type === "attention") {
+        attentions.raise(m);
+        chrome.notifications
+          .create(ATTENTION + m.id, {
+            type: "basic",
+            iconUrl: "icons/attention-128.png",
+            title: "Druzhe needs you",
+            message: toastMessage(m.site),
+            requireInteraction: true,
+          })
+          .catch(() => {});
+        return;
+      }
+      if (m.type === "attention_clear") {
+        attentions.clear(m.id);
+        chrome.notifications.clear(ATTENTION + m.id).catch(() => {});
+        return;
+      }
       if (m.type === "confirm_cancel") {
         approvals.cancel(m.id);
         return;
@@ -137,6 +169,8 @@ const conn = new Connection(
         if (welcome.mode !== undefined) lastSeen = Date.now();
         welcome = {};
         approvals.clear();
+        for (const a of attentions.list) chrome.notifications.clear(ATTENTION + a.id).catch(() => {});
+        attentions.clearAll();
       }
       changed();
     },
@@ -156,6 +190,7 @@ export type PopupRequest =
   | { kind: "remove_tab"; tabId: number }
   | { kind: "set_any_tab"; value: boolean }
   | { kind: "answer"; id: number; approve: boolean; remember?: Remember }
+  | { kind: "go_to_tab"; tabId: number }
   | { kind: "retry" };
 
 async function popupState(): Promise<PopupState> {
@@ -175,6 +210,7 @@ async function popupState(): Promise<PopupState> {
     anyTab: router.state.anyTab,
     ...(lastSeen !== undefined && { lastSeen }),
     approvals: [...approvals.list],
+    attention: [...attentions.list],
   };
 }
 
@@ -193,6 +229,9 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
       break;
     case "answer":
       approvals.answer(req.id, req.approve, req.remember);
+      break;
+    case "go_to_tab":
+      await focusTab(req.tabId);
       break;
     case "retry":
       conn.connect();

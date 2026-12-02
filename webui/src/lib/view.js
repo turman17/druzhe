@@ -243,6 +243,10 @@
       }
       case 'confirmation_resolved':
         return { ...state, confirmations: (state.confirmations || []).filter((c) => c.id !== data.id) };
+      case 'attention':
+        return { ...state, attention: data };
+      case 'attention_resolved':
+        return state.attention && state.attention.id === data.id ? { ...state, attention: null } : state;
       case 'connection':
         return { ...state, connection: data };
       default:
