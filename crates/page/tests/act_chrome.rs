@@ -623,6 +623,37 @@ async fn describe_reads_the_live_element() {
 
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn describe_lists_required_fields_a_submit_would_leave_invalid() {
+    let e = open().await;
+    e.go("guard.html").await;
+    let d = |sel: &'static str| {
+        let b = &e.b;
+        async move { b.describe(Some(&css(sel))).await.unwrap().unwrap() }
+    };
+    assert_eq!(
+        d("#send").await.missing,
+        ["Full name", "Visa sponsorship", "Resume"]
+    );
+    // A text field of the form sees the same (Enter in it submits); other forms don't.
+    assert_eq!(d("#name").await.missing.len(), 3);
+    assert!(d("#go").await.missing.is_empty());
+    e.act(Action::Fill {
+        target: css("#name"),
+        value: "Ada".into(),
+    })
+    .await
+    .unwrap();
+    e.act(Action::Check {
+        target: css("#visa-no"),
+        checked: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(d("#send").await.missing, ["Resume"]);
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn describe_follows_focus_into_frames() {
     let e = open().await;
     e.go("frames.html").await;

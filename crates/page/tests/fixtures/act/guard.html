@@ -7,6 +7,14 @@
     <button id="go">Place order</button>
     <button id="later" type="button" aria-label="Next">Pay $20</button>
   </form>
+  <form id="apply" novalidate>
+    <label for="name">Full name *</label> <input id="name" name="name" required>
+    <fieldset><legend>Visa sponsorship *</legend>
+      <label><input type="radio" name="visa" value="yes" required> Yes</label>
+      <label><input type="radio" name="visa" value="no" id="visa-no"> No</label></fieldset>
+    <label for="cv">Resume *</label> <input id="cv" name="cv" type="file" required>
+    <button id="send">Submit application</button>
+  </form>
   <div role="search"><input id="q" aria-label="Search" type="text"></div>
   <div id="pay" onclick="this.dataset.clicked = 1">Pay now</div>
   <button id="rename" type="button">Next</button>

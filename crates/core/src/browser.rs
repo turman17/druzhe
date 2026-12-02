@@ -51,6 +51,10 @@ pub struct Element {
     /// Origin of the document the element is in (an iframe's own), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// For a submit button or a text field: labels of fields in its form that fail
+    /// validation (an empty required field, a bad pattern). Values are never read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 #[async_trait]

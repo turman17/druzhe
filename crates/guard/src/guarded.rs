@@ -370,6 +370,24 @@ impl Guarded {
             decision = AuditDecision::Approved;
         }
 
+        // Submitting a form the page itself rejects only wastes the user's approval: the
+        // missing values have to come from the user.
+        let submitter = match action {
+            Action::Click { .. } => el.as_ref().filter(|e| e.submits),
+            Action::Type { .. } => el.as_ref(),
+            Action::Press { .. } => focus.as_ref(),
+            _ => None,
+        };
+        if let Some(e) = submitter.filter(|e| !e.missing.is_empty())
+            && live_reason(action, el.as_ref(), focus.as_ref()).is_some()
+        {
+            return Err(blocked(Error::Denied(format!(
+                "not submitted: required fields have no valid value: {}. Ask the user for \
+                 these values, fill them, then submit again",
+                wrap_untrusted("form", &e.missing.join(", "))
+            ))));
+        }
+
         let mut gated = None;
         if replay_approved {
             decision = AuditDecision::Approved;
@@ -912,6 +930,45 @@ mod tests {
         assert!(matches!(r, Err(Error::NotFound(_))));
         assert_eq!(asked(&e), 0);
         assert!(lock(&e.page.acts).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_missing_required_fields_is_refused_without_asking() {
+        let mut p = page("https://jobs.test/apply");
+        let mut submit = el("button", "Submit application");
+        submit.submits = true;
+        submit.missing = vec!["Resume/CV".into(), "Visa sponsorship".into()];
+        p.elements.insert("#submit".into(), submit);
+        let mut field = el("textbox", "Email");
+        field.missing = vec!["Resume/CV".into()];
+        p.focus = Some(field);
+        let e = env_with("missing", Decision::Approve, p, |g| g);
+        let err = e.g.act(&click(Locator::css("#submit"))).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Resume/CV") && msg.contains("Visa sponsorship"),
+            "{msg}"
+        );
+        assert!(msg.contains("Ask the user"), "{msg}");
+        // Enter in a field of the same form is a submit too.
+        let enter = Action::Press {
+            key: "Enter".into(),
+        };
+        assert!(e.g.act(&enter).await.is_err());
+        assert_eq!(asked(&e), 0);
+        assert!(lock(&e.page.acts).is_empty());
+        assert!(lines(&e.audit).iter().all(|l| l["decision"] == "blocked"));
+    }
+
+    #[tokio::test]
+    async fn a_complete_form_still_asks_to_submit() {
+        let mut p = page("https://jobs.test/apply");
+        let mut submit = el("button", "Submit application");
+        submit.submits = true;
+        p.elements.insert("#submit".into(), submit);
+        let e = env_with("complete", Decision::Approve, p, |g| g);
+        e.g.act(&click(Locator::css("#submit"))).await.unwrap();
+        assert_eq!(asked(&e), 1);
     }
 
     #[tokio::test]

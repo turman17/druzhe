@@ -25,7 +25,24 @@ const FACTS: &str = r#"function() {
   const label = ['submit', 'button', 'reset', 'image'].includes(type);
   const raw = t === 'input' ? (label ? this.value || '' : '')
     : (t === 'textarea' || t === 'select') ? '' : (this.innerText || this.textContent || '');
-  return {tag: t, submits, in_form: !!form, search, text: String(raw).trim()};
+  // What a submit would leave invalid, judged by `validity` only; radio groups count once.
+  const field = t === 'input' && !label && !['checkbox', 'radio', 'file', 'hidden'].includes(type);
+  const missing = [];
+  if (form && (submits || field)) {
+    const seen = new Set();
+    for (const f of Array.from(form.elements)) {
+      if (!f.willValidate || f.validity.valid) continue;
+      const key = f.type === 'radio' ? 'radio:' + f.name : f;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const legend = f.type === 'radio' && f.closest('fieldset') && f.closest('fieldset').querySelector('legend');
+      const n = (legend && legend.innerText) || (f.labels && f.labels[0] && f.labels[0].innerText)
+        || f.getAttribute('aria-label') || f.name || f.id || f.type;
+      missing.push(String(n).replace(/\s*\*\s*$/, '').trim().slice(0, 80));
+      if (missing.length >= 10) break;
+    }
+  }
+  return {tag: t, submits, in_form: !!form, search, text: String(raw).trim(), missing};
 }"#;
 
 /// Follows focus into same-origin frames and shadow roots; an `<iframe>` it can't enter
@@ -108,6 +125,14 @@ pub async fn describe_node(
         submits: b("submits"),
         in_form: b("in_form"),
         search: b("search"),
+        missing: f["missing"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
         origin: frame_origin(cdp, top, node).await,
     })
 }
