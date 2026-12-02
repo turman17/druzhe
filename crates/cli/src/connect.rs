@@ -7,12 +7,20 @@ use bagent_core::relay::TabInfo;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Tab {
     pub id: String,
     pub url: String,
     pub title: String,
+    /// The browser's focused tab (the extension knows it; direct mode does not).
     pub active: bool,
+    /// `agent` (opened by the agent) or `user` (handed over by the user).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// The agent may switch to it.
+    pub allowed: bool,
+    /// The tab the agent works in.
+    pub current: bool,
 }
 
 impl From<TabInfo> for Tab {
@@ -22,6 +30,9 @@ impl From<TabInfo> for Tab {
             url: t.url,
             title: t.title,
             active: t.active,
+            owner: t.owner,
+            allowed: t.allowed,
+            current: false,
         }
     }
 }
@@ -38,7 +49,7 @@ pub async fn direct_tabs(cdp: &dyn CdpTransport) -> Result<Vec<Tab>> {
             id: t["targetId"].as_str().unwrap_or_default().to_string(),
             url: t["url"].as_str().unwrap_or_default().to_string(),
             title: t["title"].as_str().unwrap_or_default().to_string(),
-            active: false,
+            ..Tab::default()
         })
         .collect())
 }
@@ -161,6 +172,7 @@ mod tests {
             url: url.into(),
             title: String::new(),
             active,
+            ..Tab::default()
         }
     }
 

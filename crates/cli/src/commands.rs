@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::api::{Command, Response, RunArgs};
 use crate::config::{Config, Paths};
 use crate::daemon::{self, Client};
-use crate::setup::{self, BrowserKind};
+use crate::setup::{self, BrowserKind, Host};
 
 #[derive(Debug, Parser)]
 #[command(name = "bagent", version, about = "Browser agent for your own Chrome")]
@@ -21,6 +21,16 @@ pub struct Cli {
     pub json: bool,
     #[command(subcommand)]
     pub cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TabCmd {
+    /// Open a URL in a new agent-owned tab and make it current.
+    Open { url: String },
+    /// Make a tab current (attaching it if allowed) and bring it to the front.
+    Switch { tab_id: String },
+    /// Close a tab the agent opened.
+    Close { tab_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -61,8 +71,13 @@ pub enum Cmd {
         #[arg(long)]
         tab: Option<String>,
     },
-    /// List tabs.
+    /// List tabs: owner (agent or user), whether the agent may use it, and the current one.
     Tabs,
+    /// Open, switch to or close a tab.
+    Tab {
+        #[command(subcommand)]
+        cmd: TabCmd,
+    },
     /// Register bagent with Chrome so the Druzhe extension can reach it (native messaging).
     Setup {
         /// Only this browser; default: every one installed.
@@ -74,6 +89,12 @@ pub enum Cmd {
         /// Remove what setup wrote.
         #[arg(long)]
         uninstall: bool,
+        /// Instead, register bagent as an MCP server in this host app (its own `mcp add`).
+        #[arg(long, value_enum, conflicts_with = "uninstall")]
+        host: Option<Host>,
+        /// With --host: print the command instead of running it.
+        #[arg(long, requires = "host")]
+        print: bool,
     },
     /// Accessibility snapshot with `@eN` refs.
     Snapshot {
@@ -344,6 +365,15 @@ impl Cmd {
                 tab: tab.clone(),
             },
             Cmd::Tabs => Command::Tabs,
+            Cmd::Tab { cmd } => match cmd {
+                TabCmd::Open { url } => Command::TabOpen { url: url.clone() },
+                TabCmd::Switch { tab_id } => Command::TabSwitch {
+                    tab_id: tab_id.clone(),
+                },
+                TabCmd::Close { tab_id } => Command::TabClose {
+                    tab_id: tab_id.clone(),
+                },
+            },
             Cmd::Snapshot {
                 interactive,
                 compact,
@@ -428,9 +458,15 @@ pub async fn run(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
         Cmd::Setup {
+            host: Some(host),
+            print,
+            ..
+        } => return register_host(*host, *print),
+        Cmd::Setup {
             browser,
             user_data_dir,
             uninstall,
+            ..
         } => {
             let opts = setup::Options {
                 browser: *browser,
@@ -467,6 +503,23 @@ pub async fn run(cli: Cli) -> Result<i32> {
         std::fs::write(&seen, format!("{g}\n"))?;
     }
     print_response(&cli.cmd, &resp, cli.json)
+}
+
+/// Runs (or prints) the host's own command that adds `bagent mcp` for the user.
+fn register_host(host: Host, print: bool) -> Result<i32> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let argv = setup::host_add_command(host, &exe);
+    let line = setup::shell_line(&argv);
+    if print {
+        println!("{line}");
+        return Ok(0);
+    }
+    println!("running: {line}");
+    let status = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+        .with_context(|| format!("run {} (is it installed and on PATH?)", argv[0]))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn run_setup(paths: &Paths, opts: &setup::Options, uninstall: bool) -> Result<i32> {
@@ -509,20 +562,28 @@ fn ok_data(resp: &Response) -> Result<Value> {
     }
 }
 
+/// One line per tab: `*` marks the current one, then its owner and whether the agent may
+/// use it.
 fn print_tabs(tabs: &Value, current: Option<&str>) {
     for t in tabs.as_array().into_iter().flatten() {
-        let id = t["id"].as_str().unwrap_or_default();
-        let mark = if Some(id) == current || (current.is_none() && t["active"] == true) {
-            '*'
-        } else {
-            ' '
-        };
-        println!(
-            "{mark} {id}  {}  {}",
-            t["title"].as_str().unwrap_or_default(),
-            t["url"].as_str().unwrap_or_default()
-        );
+        println!("{}", tab_line(t, current));
     }
+}
+
+fn tab_line(t: &Value, current: Option<&str>) -> String {
+    let id = t["id"].as_str().unwrap_or_default();
+    let mark = if Some(id) == current || t["current"] == true {
+        '*'
+    } else {
+        ' '
+    };
+    let owner = t["owner"].as_str().unwrap_or("-");
+    let allowed = if t["allowed"] == true { "allowed" } else { "-" };
+    format!(
+        "{mark} {id}  {owner:<5} {allowed:<7}  {}  {}",
+        t["title"].as_str().unwrap_or_default(),
+        t["url"].as_str().unwrap_or_default()
+    )
 }
 
 fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
@@ -543,6 +604,16 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
             print_tabs(&d["tabs"], d["tab"]["id"].as_str());
         }
         Cmd::Tabs => print_tabs(&d["tabs"], None),
+        Cmd::Tab {
+            cmd: TabCmd::Open { .. } | TabCmd::Switch { .. },
+        } => println!(
+            "current tab {}  {}",
+            d["tab"]["id"].as_str().unwrap_or("?"),
+            d["tab"]["url"].as_str().unwrap_or_default()
+        ),
+        Cmd::Tab {
+            cmd: TabCmd::Close { tab_id },
+        } => println!("closed tab {tab_id}"),
         Cmd::Flow { cmd: FlowCmd::List } => {
             for f in d["flows"].as_array().into_iter().flatten() {
                 println!(
@@ -684,6 +755,46 @@ mod tests {
     }
 
     #[test]
+    fn setup_host_parses() {
+        let Cmd::Setup { host, print, .. } = parse(&["setup", "--host", "codex", "--print"]) else {
+            panic!()
+        };
+        assert_eq!((host, print), (Some(Host::Codex), true));
+        let mut v = vec!["bagent", "setup", "--print"];
+        assert!(Cli::try_parse_from(&v).is_err(), "--print needs --host");
+        v = vec!["bagent", "setup", "--host", "claude", "--uninstall"];
+        assert!(Cli::try_parse_from(&v).is_err());
+    }
+
+    #[test]
+    fn tab_subcommands() {
+        assert_eq!(
+            cmd(&["tab", "open", "https://a.test/"]),
+            Command::TabOpen {
+                url: "https://a.test/".into()
+            }
+        );
+        assert_eq!(
+            cmd(&["tab", "switch", "7"]),
+            Command::TabSwitch { tab_id: "7".into() }
+        );
+        assert_eq!(
+            cmd(&["tab", "close", "7"]),
+            Command::TabClose { tab_id: "7".into() }
+        );
+    }
+
+    #[test]
+    fn tabs_show_owner_and_current() {
+        let t = serde_json::json!({"id": "7", "title": "T", "url": "https://a.test/",
+                                   "owner": "agent", "allowed": true, "current": true});
+        assert_eq!(tab_line(&t, None), "* 7  agent allowed  T  https://a.test/");
+        let t = serde_json::json!({"id": "8", "title": "U", "url": "https://u.test/",
+                                   "allowed": false, "current": false});
+        assert_eq!(tab_line(&t, None), "  8  -     -        U  https://u.test/");
+    }
+
+    #[test]
     fn read_target() {
         assert_eq!(
             cmd(&["read", "@e2"]),
@@ -741,6 +852,7 @@ mod tests {
             browser,
             user_data_dir,
             uninstall,
+            ..
         } = parse(&[
             "setup",
             "--browser",

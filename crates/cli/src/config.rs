@@ -122,6 +122,9 @@ pub struct ChromeConfig {
     pub user_data_dir: Option<PathBuf>,
     /// Activity overlay (cursor, highlight, caption) in the tab while an MCP host acts.
     pub overlay: bool,
+    /// Direct mode: the agent may switch to any tab, not only those it opened or was attached
+    /// to. The extension keeps its own switch, in its popup.
+    pub any_tab: bool,
 }
 
 impl Default for ChromeConfig {
@@ -130,6 +133,7 @@ impl Default for ChromeConfig {
             mode: ChromeMode::default(),
             user_data_dir: None,
             overlay: true,
+            any_tab: false,
         }
     }
 }
@@ -307,6 +311,13 @@ mod tests {
         assert_eq!(c.daemon.idle_timeout_secs, 3600);
         assert_eq!(c.chrome.mode, ChromeMode::Auto);
         assert!(c.chrome.overlay, "overlay is on by default");
+        assert!(!c.chrome.any_tab, "only the agent's own tabs by default");
+        assert!(
+            Config::parse("[chrome]\nany_tab = true")
+                .unwrap()
+                .chrome
+                .any_tab
+        );
     }
 
     #[test]

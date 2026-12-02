@@ -38,6 +38,18 @@ pub enum Command {
         tab: Option<String>,
     },
     Tabs,
+    /// Opens `url` in a new agent-owned tab and makes it current.
+    TabOpen {
+        url: String,
+    },
+    /// Makes a tab current (attaching it if allowed) and brings it to the front.
+    TabSwitch {
+        tab_id: String,
+    },
+    /// Closes a tab the agent opened.
+    TabClose {
+        tab_id: String,
+    },
     Snapshot {
         #[serde(default)]
         opts: SnapshotOpts,
@@ -205,6 +217,20 @@ mod tests {
         let rec: Request =
             serde_json::from_value(json!({"action": "run", "task": "t", "record": true})).unwrap();
         assert!(matches!(rec.cmd, Command::Run(a) if a.record));
+    }
+
+    #[test]
+    fn tab_wire_format() {
+        let r: Request =
+            serde_json::from_value(json!({"action": "tab_switch", "tab_id": "7"})).unwrap();
+        assert_eq!(r.cmd, Command::TabSwitch { tab_id: "7".into() });
+        let r: Request =
+            serde_json::from_value(json!({"action": "tab_open", "url": "https://a.test/"}))
+                .unwrap();
+        assert!(matches!(r.cmd, Command::TabOpen { .. }));
+        let r: Request =
+            serde_json::from_value(json!({"action": "tab_close", "tab_id": "7"})).unwrap();
+        assert!(matches!(r.cmd, Command::TabClose { .. }));
     }
 
     #[test]

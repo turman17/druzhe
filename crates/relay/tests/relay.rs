@@ -210,7 +210,9 @@ async fn attach_waits_for_attached() {
         ext
     });
     r.attach(7).await.unwrap();
-    assert_eq!(r.adopted(), Some(7));
+    assert_eq!(r.attached_tabs(), [8, 7]);
+    // Ours is not a tab the user attached; the unsolicited one is.
+    assert_eq!(r.adopted(), Some(8));
     fake.await.unwrap();
 }
 
@@ -359,4 +361,157 @@ async fn garbage_lines_are_skipped() {
     ext.w.write_all(b"not json\n\n").await.unwrap();
     ext.hello().await;
     assert!(r.is_connected());
+}
+
+#[tokio::test]
+async fn a_tab_view_tags_commands_and_gets_only_its_events() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    let (a, b) = (r.tab(7), r.tab(8));
+    let (mut ra, mut rb) = (a.events(), b.events());
+    let fake = tokio::spawn(async move {
+        let cmd = ext.recv_cmd().await.unwrap();
+        assert_eq!(cmd["tab_id"], 8, "{cmd}");
+        assert_eq!(cmd["method"], "Page.enable");
+        ext.send(json!({"type": "cdp_result", "id": cmd["id"], "result": {"ok": 8}}))
+            .await;
+        ext.send(json!({"type": "cdp_event", "tab_id": 7, "method": "A", "params": {}}))
+            .await;
+        ext.send(json!({"type": "cdp_event", "tab_id": 8, "method": "B", "params": {}}))
+            .await;
+        ext
+    });
+    assert_eq!(
+        b.send(None, "Page.enable", json!({})).await.unwrap(),
+        json!({"ok": 8})
+    );
+    let ea = tokio::time::timeout(Duration::from_secs(2), ra.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let eb = tokio::time::timeout(Duration::from_secs(2), rb.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((ea.method.as_str(), eb.method.as_str()), ("A", "B"));
+    assert!(ra.try_recv().is_err() && rb.try_recv().is_err());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_event_without_a_tab_goes_to_the_tab_attached_last() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    let mut r5 = r.tab(5).events();
+    let mut r6 = r.tab(6).events();
+    ext.send(json!({"type": "attached", "tab_id": 5})).await;
+    ext.send(json!({"type": "attached", "tab_id": 6})).await;
+    ext.send(json!({"type": "cdp_event", "method": "X", "params": {}}))
+        .await;
+    let ev = tokio::time::timeout(Duration::from_secs(2), r6.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.method, "X");
+    assert!(r5.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn open_tab_returns_an_agent_tab() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    let fake = tokio::spawn(async move {
+        let cmd = ext.recv_cmd().await.unwrap();
+        assert_eq!(
+            cmd,
+            json!({"type": "open_tab", "url": "https://x.test/", "active": true})
+        );
+        ext.send(json!({"type": "opened", "tab_id": 11})).await;
+        ext
+    });
+    assert_eq!(r.open_tab("https://x.test/", true).await.unwrap(), 11);
+    assert!(r.agent_tabs().contains(&11));
+    assert!(r.user_tabs().is_empty());
+    assert_eq!(r.attached_tabs(), [11]);
+    // The agent's own tab is not one the user adopted.
+    assert_eq!(r.adopted(), None);
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn close_tab_waits_for_detached_and_forgets_it() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    ext.send(json!({"type": "opened", "tab_id": 11})).await;
+    eventually("not opened", || r.agent_tabs().contains(&11)).await;
+    let fake = tokio::spawn(async move {
+        let cmd = ext.recv_cmd().await.unwrap();
+        assert_eq!(cmd, json!({"type": "close_tab", "tab_id": 11}));
+        ext.send(json!({"type": "detached", "tab_id": 11, "reason": "closed"}))
+            .await;
+        // A user tab is refused.
+        ext.recv_cmd().await.unwrap();
+        ext.send(json!({"type": "error",
+                        "message": "only tabs Druzhe opened can be closed"}))
+            .await;
+        ext
+    });
+    r.close_tab(11).await.unwrap();
+    assert!(r.agent_tabs().is_empty() && r.attached_tabs().is_empty());
+    let err = r.close_tab(3).await.unwrap_err();
+    assert!(err.to_string().contains("only tabs Druzhe opened"), "{err}");
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn activate_and_detach_are_sent_by_tab() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    ext.send(json!({"type": "attached", "tab_id": 4})).await;
+    eventually("not attached", || r.attached_tabs() == [4]).await;
+    r.activate_tab(4).unwrap();
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "activate_tab", "tab_id": 4})
+    );
+    r.detach(4).unwrap();
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "detach", "tab_id": 4})
+    );
+    assert!(r.attached_tabs().is_empty());
+}
+
+#[tokio::test]
+async fn policy_sets_any_tab() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    assert!(!r.any_tab());
+    ext.send(json!({"type": "policy", "any_tab": true})).await;
+    eventually("any_tab not set", || r.any_tab()).await;
+    ext.send(json!({"type": "policy", "any_tab": false})).await;
+    eventually("any_tab not cleared", || !r.any_tab()).await;
+}
+
+#[tokio::test]
+async fn only_unrequested_attaches_are_user_tabs() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    ext.send(json!({"type": "attached", "tab_id": 1})).await;
+    let fake = tokio::spawn(async move {
+        ext.recv_cmd().await.unwrap();
+        ext.send(json!({"type": "attached", "tab_id": 2})).await;
+        ext
+    });
+    r.attach(2).await.unwrap();
+    assert_eq!(r.user_tabs(), [1].into());
+    assert_eq!(r.attached_tabs(), [1, 2]);
+    assert_eq!(r.adopted(), Some(1));
+    let ext = fake.await.unwrap();
+    // The link going away detaches everything.
+    drop(ext);
+    eventually("tabs kept after disconnect", || {
+        r.attached_tabs().is_empty()
+    })
+    .await;
 }
