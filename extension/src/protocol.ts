@@ -6,6 +6,12 @@ export interface TabInfo {
   url: string;
   title: string;
   active: boolean;
+  /** "agent" (opened by open_tab) or "user" (attached from the popup). */
+  owner?: "agent" | "user";
+  /** The agent may attach to it: its own, user-attached, or any tab allowed. */
+  allowed?: boolean;
+  /** In the Druzhe tab group. */
+  group?: boolean;
 }
 
 export interface CdpError {
@@ -23,12 +29,17 @@ export type RelayMsg =
   | { type: "error"; message: string }
   | { type: "ping" }
   | { type: "pong" }
-  | { type: "detach" }
+  | { type: "detach"; tab_id?: number }
+  | { type: "open_tab"; url: string; active: boolean }
+  | { type: "opened"; tab_id: number }
+  | { type: "close_tab"; tab_id: number }
+  | { type: "activate_tab"; tab_id: number }
+  | { type: "policy"; any_tab: boolean }
   | { type: "list_tabs" }
   | { type: "tabs"; tabs: TabInfo[] }
-  | { type: "cdp"; session_id?: string; id: number; method: string; params: unknown }
+  | { type: "cdp"; tab_id?: number; session_id?: string; id: number; method: string; params: unknown }
   | { type: "cdp_result"; id: number; result?: unknown; error?: CdpError }
-  | { type: "cdp_event"; session_id?: string; method: string; params: unknown };
+  | { type: "cdp_event"; tab_id?: number; session_id?: string; method: string; params: unknown };
 
 type Obj = Record<string, unknown>;
 
@@ -44,6 +55,10 @@ function int(o: Obj, k: string): number {
   return Number.isInteger(o[k]) ? (o[k] as number) : fail(`${k} must be an integer`);
 }
 
+function optInt(o: Obj, k: string): number | undefined {
+  return o[k] == null ? undefined : int(o, k);
+}
+
 function optStr(o: Obj, k: string): string | undefined {
   return o[k] == null ? undefined : str(o, k);
 }
@@ -54,7 +69,16 @@ function obj(v: unknown, what: string): Obj {
 
 function tab(v: unknown): TabInfo {
   const o = obj(v, "tab must be an object");
-  return { id: int(o, "id"), url: str(o, "url"), title: str(o, "title"), active: o.active === true };
+  const owner = o.owner == null ? undefined : o.owner === "agent" || o.owner === "user" ? o.owner : fail("owner must be agent or user");
+  return {
+    id: int(o, "id"),
+    url: str(o, "url"),
+    title: str(o, "title"),
+    active: o.active === true,
+    ...(owner !== undefined && { owner }),
+    ...(typeof o.allowed === "boolean" && { allowed: o.allowed }),
+    ...(typeof o.group === "boolean" && { group: o.group }),
+  };
 }
 
 /** Parses one JSON text frame; throws on unknown types or missing fields, like core's serde. */
@@ -76,8 +100,20 @@ export function parseObj(value: unknown): RelayMsg {
       const tab_id = o.tab_id == null ? undefined : int(o, "tab_id");
       return { type: "detached", ...(tab_id !== undefined && { tab_id }), reason: str(o, "reason") };
     }
-    case "detach":
-      return { type: "detach" };
+    case "detach": {
+      const tab_id = optInt(o, "tab_id");
+      return { type: "detach", ...(tab_id !== undefined && { tab_id }) };
+    }
+    case "open_tab":
+      return { type: "open_tab", url: str(o, "url"), active: o.active === true };
+    case "opened":
+      return { type: "opened", tab_id: int(o, "tab_id") };
+    case "close_tab":
+      return { type: "close_tab", tab_id: int(o, "tab_id") };
+    case "activate_tab":
+      return { type: "activate_tab", tab_id: int(o, "tab_id") };
+    case "policy":
+      return { type: "policy", any_tab: typeof o.any_tab === "boolean" ? o.any_tab : fail("any_tab must be a boolean") };
     case "welcome": {
       const dashboard_url = optStr(o, "dashboard_url");
       return { type: "welcome", mode: str(o, "mode"), ...(dashboard_url !== undefined && { dashboard_url }) };
@@ -95,9 +131,11 @@ export function parseObj(value: unknown): RelayMsg {
     case "tabs":
       return { type: "tabs", tabs: Array.isArray(o.tabs) ? o.tabs.map(tab) : fail("tabs must be an array") };
     case "cdp": {
+      const tab_id = optInt(o, "tab_id");
       const session_id = optStr(o, "session_id");
       return {
         type: "cdp",
+        ...(tab_id !== undefined && { tab_id }),
         ...(session_id !== undefined && { session_id }),
         id: int(o, "id"),
         method: str(o, "method"),
@@ -114,9 +152,11 @@ export function parseObj(value: unknown): RelayMsg {
       return m;
     }
     case "cdp_event": {
+      const tab_id = optInt(o, "tab_id");
       const session_id = optStr(o, "session_id");
       return {
         type: "cdp_event",
+        ...(tab_id !== undefined && { tab_id }),
         ...(session_id !== undefined && { session_id }),
         method: str(o, "method"),
         params: o.params ?? null,

@@ -11,10 +11,16 @@
   {"type": "ping"},
   {"type": "pong"},
   {"type": "detach"},
+  {"type": "detach", "tab_id": 7},
+  {"type": "open_tab", "url": "https://x.test/", "active": true},
+  {"type": "opened", "tab_id": 8},
+  {"type": "close_tab", "tab_id": 8},
+  {"type": "activate_tab", "tab_id": 8},
+  {"type": "policy", "any_tab": false},
   {"type": "list_tabs"},
-  {"type": "tabs", "tabs": [{"id": 7, "url": "https://x.test/", "title": "X", "active": true}]},
+  {"type": "tabs", "tabs": [{"id": 7, "url": "https://x.test/", "title": "X", "active": true, "owner": "agent", "allowed": true, "group": true}]},
   {"type": "cdp", "id": 1, "method": "Runtime.evaluate", "params": {"expression": "1+1"}},
   {"type": "cdp_result", "id": 1, "result": {"result": {"value": 2}}},
   {"type": "cdp_result", "id": 2, "error": {"code": -32000, "message": "nope"}},
-  {"type": "cdp_event", "session_id": "S", "method": "Page.loadEventFired", "params": {"timestamp": 1.5}}
+  {"type": "cdp_event", "tab_id": 7, "session_id": "S", "method": "Page.loadEventFired", "params": {"timestamp": 1.5}}
 ]

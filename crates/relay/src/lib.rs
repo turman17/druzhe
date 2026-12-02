@@ -254,6 +254,7 @@ impl CdpTransport for ExtRelay {
                 return Err(Error::Transport("extension not connected".into()));
             };
             let msg = RelayMsg::Cdp {
+                tab_id: None,
                 session_id: session_id.map(String::from),
                 id,
                 method: method.to_string(),
@@ -359,6 +360,7 @@ impl Inner {
                 session_id,
                 method,
                 params,
+                ..
             } => {
                 let _ = self.events.send(Event {
                     session_id,

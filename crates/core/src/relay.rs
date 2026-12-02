@@ -18,7 +18,35 @@ pub enum RelayMsg {
     Attach {
         tab_id: i64,
     },
-    Detach,
+    /// Daemon -> extension: detach `chrome.debugger` from `tab_id` (no id: every tab).
+    Detach {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<i64>,
+    },
+    /// Daemon -> extension: open `url` in a new tab in the Druzhe tab group (agent-owned) and
+    /// attach to it; answered by `Opened` or `Error`.
+    OpenTab {
+        url: String,
+        #[serde(default)]
+        active: bool,
+    },
+    /// Extension -> daemon: the tab `OpenTab` created, attached and owned by the agent.
+    Opened {
+        tab_id: i64,
+    },
+    /// Daemon -> extension: close an agent-owned tab; a user tab is refused with `Error`.
+    CloseTab {
+        tab_id: i64,
+    },
+    /// Daemon -> extension: bring a tab to the front (screencasts only paint visible tabs).
+    ActivateTab {
+        tab_id: i64,
+    },
+    /// Extension -> daemon, after `Welcome` and on every change: whether the user lets the
+    /// agent use any tab, not only its own and the ones attached from the popup.
+    Policy {
+        any_tab: bool,
+    },
     /// Extension -> daemon: a tab is now attached, from a daemon `Attach` or the popup.
     Attached {
         tab_id: i64,
@@ -56,8 +84,11 @@ pub enum RelayMsg {
     Tabs {
         tabs: Vec<TabInfo>,
     },
-    /// Daemon -> extension: a CDP command to forward.
+    /// Daemon -> extension: a CDP command to forward to `tab_id` (no id: the tab attached
+    /// last, as before multi-tab).
     Cdp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         id: u64,
@@ -73,8 +104,10 @@ pub enum RelayMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<CdpError>,
     },
-    /// Extension -> daemon: a CDP event.
+    /// Extension -> daemon: a CDP event from `tab_id`.
     CdpEvent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         method: String,
@@ -90,6 +123,15 @@ pub struct TabInfo {
     pub title: String,
     #[serde(default)]
     pub active: bool,
+    /// `agent` (opened by `OpenTab`), `user` (attached from the popup), or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// The extension lets the agent attach to it (own, user-attached, or any tab allowed).
+    #[serde(default)]
+    pub allowed: bool,
+    /// It is in the Druzhe tab group.
+    #[serde(default)]
+    pub group: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +162,34 @@ mod tests {
             RelayMsg::Attach { tab_id: 7 },
             json!({"type": "attach", "tab_id": 7}),
         );
-        rt(RelayMsg::Detach, json!({"type": "detach"}));
+        rt(RelayMsg::Detach { tab_id: None }, json!({"type": "detach"}));
+        rt(
+            RelayMsg::Detach { tab_id: Some(7) },
+            json!({"type": "detach", "tab_id": 7}),
+        );
+        rt(
+            RelayMsg::OpenTab {
+                url: "https://x.test/".into(),
+                active: true,
+            },
+            json!({"type": "open_tab", "url": "https://x.test/", "active": true}),
+        );
+        rt(
+            RelayMsg::Opened { tab_id: 8 },
+            json!({"type": "opened", "tab_id": 8}),
+        );
+        rt(
+            RelayMsg::CloseTab { tab_id: 8 },
+            json!({"type": "close_tab", "tab_id": 8}),
+        );
+        rt(
+            RelayMsg::ActivateTab { tab_id: 8 },
+            json!({"type": "activate_tab", "tab_id": 8}),
+        );
+        rt(
+            RelayMsg::Policy { any_tab: false },
+            json!({"type": "policy", "any_tab": false}),
+        );
         rt(
             RelayMsg::Attached { tab_id: 7 },
             json!({"type": "attached", "tab_id": 7}),
@@ -167,14 +236,19 @@ mod tests {
                     url: "https://x.test/".into(),
                     title: "X".into(),
                     active: true,
+                    owner: Some("agent".into()),
+                    allowed: true,
+                    group: true,
                 }],
             },
             json!({"type": "tabs", "tabs": [
-                {"id": 7, "url": "https://x.test/", "title": "X", "active": true}
+                {"id": 7, "url": "https://x.test/", "title": "X", "active": true,
+                 "owner": "agent", "allowed": true, "group": true}
             ]}),
         );
         rt(
             RelayMsg::Cdp {
+                tab_id: None,
                 session_id: None,
                 id: 1,
                 method: "Runtime.evaluate".into(),
@@ -205,11 +279,12 @@ mod tests {
         );
         rt(
             RelayMsg::CdpEvent {
+                tab_id: Some(7),
                 session_id: Some("S".into()),
                 method: "Page.loadEventFired".into(),
                 params: json!({"timestamp": 1.5}),
             },
-            json!({"type": "cdp_event", "session_id": "S",
+            json!({"type": "cdp_event", "tab_id": 7, "session_id": "S",
                    "method": "Page.loadEventFired", "params": {"timestamp": 1.5}}),
         );
     }
