@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bagent_cdp::{CdpTransport, Event};
-use bagent_core::{Decision, Error, Hold, Result};
+use bagent_core::{Decision, Error, Hold, Result, Sending};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -159,8 +159,8 @@ impl Holding {
                 }
                 e = events.recv() => match e {
                     Ok(e) => {
-                        if let Some((method, url)) = self.paused(&e).await {
-                            asking = Some(Box::pin(async move { hold.approve(&method, &url).await }));
+                        if let Some(s) = self.paused(&e).await {
+                            asking = Some(Box::pin(async move { hold.approve(&s).await }));
                         }
                     }
                     // A missed pause stays paused until `finish`, which fails it.
@@ -171,9 +171,9 @@ impl Holding {
         }
     }
 
-    /// Continues a safe request, or holds one that may change data; `Some((method, url))`
-    /// when it is the first, which the user is asked about.
-    async fn paused(&self, e: &Event) -> Option<(String, String)> {
+    /// Continues a safe request, or holds one that may change data; what it sends when it is
+    /// the first, which the user is asked about.
+    async fn paused(&self, e: &Event) -> Option<Sending> {
         if e.method != "Fetch.requestPaused" || !self.sessions.contains(&e.session_id) {
             return None;
         }
@@ -205,7 +205,9 @@ impl Holding {
                 a.open = true;
                 a.count += 1;
             });
-            return Some((method, url));
+            return Some(
+                super::sending::read(self.cdp.as_ref(), e.session_id.as_deref(), &e.params).await,
+            );
         }
         flush(self.cdp.as_ref(), &self.state, false).await;
         None
@@ -312,8 +314,11 @@ mod tests {
 
     #[async_trait]
     impl Hold for Answer {
-        async fn approve(&self, method: &str, url: &str) -> Result<Decision> {
-            self.2.lock().unwrap().push(format!("{method} {url}"));
+        async fn approve(&self, s: &Sending) -> Result<Decision> {
+            self.2
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", s.method, s.url));
             sleep(self.1).await;
             Ok(self.0)
         }

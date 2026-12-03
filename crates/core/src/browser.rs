@@ -167,8 +167,8 @@ pub trait Hold: Send + Sync {
     fn starting(&self) -> Result<()> {
         Ok(())
     }
-    /// The action is about to send `method` to `url`; the request waits for the answer.
-    async fn approve(&self, method: &str, url: &str) -> Result<Decision>;
+    /// The action is about to send `sending`; the request waits for the answer.
+    async fn approve(&self, sending: &Sending) -> Result<Decision>;
 }
 
 /// Out-of-band confirmation (elicitation, dialog, tty). Implementations must never let a

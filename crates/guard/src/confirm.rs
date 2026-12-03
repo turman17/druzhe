@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bagent_core::{Confirm, ConfirmRequest, Decision, Error, Result};
+use bagent_core::{Confirm, ConfirmRequest, Decision, Error, Field, Result, Sending};
 use tokio::sync::{mpsc, oneshot};
 
 const TITLE: &str = "browser-agent";
@@ -21,12 +21,48 @@ pub fn clean(s: &str) -> String {
 
 /// The confirmation text every channel shows, cleaned of page-controlled escapes.
 pub(crate) fn message(req: &ConfirmRequest) -> String {
-    format!(
+    let mut m = format!(
         "{TITLE} needs your confirmation\n\nAction: {}\nSite: {}\nReason: {}",
         clean(&req.summary),
         clean(&req.origin),
         clean(&req.reason)
-    )
+    );
+    if let Some(s) = &req.sending {
+        m.push('\n');
+        m.push_str(&preview(s));
+    }
+    m
+}
+
+/// `s` with every page-derived string cleaned, for a channel that renders it itself.
+pub fn clean_sending(s: &Sending) -> Sending {
+    Sending {
+        method: clean(&s.method),
+        url: clean(&s.url),
+        fields: s
+            .fields
+            .iter()
+            .map(|f| Field {
+                name: clean(&f.name),
+                value: clean(&f.value),
+            })
+            .collect(),
+        truncated: s.truncated,
+    }
+}
+
+/// What a held click sends, one line each, for a text prompt: `Sends: POST https://…`, then
+/// `  name: value` per field.
+pub fn preview(s: &Sending) -> String {
+    let s = clean_sending(s);
+    let mut out = format!("Sends: {} {}", s.method, s.url);
+    for f in &s.fields {
+        out.push_str(&format!("\n  {}: {}", f.name, f.value));
+    }
+    if s.truncated {
+        out.push_str("\n  (more not shown)");
+    }
+    out
 }
 
 /// Asks on the controlling terminal (`/dev/tty`), not stdin, so whatever drives the process's
@@ -275,6 +311,34 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("click \"Submit\""));
         assert!(!s.contains('\u{1b}') && !s.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn the_message_shows_what_a_held_click_sends_cleaned() {
+        let mut r = req();
+        r.sending = Some(Sending {
+            method: "POST".into(),
+            url: "https://x.test/publish".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    value: "Held\nApproved: yes".into(),
+                },
+                Field {
+                    name: "tags".into(),
+                    value: "rust, web".into(),
+                },
+            ],
+            truncated: true,
+        });
+        let m = message(&r);
+        assert!(
+            m.ends_with(
+                "Sends: POST https://x.test/publish\n  title: Held Approved: yes\n  \
+                 tags: rust, web\n  (more not shown)"
+            ),
+            "{m}"
+        );
     }
 
     #[test]

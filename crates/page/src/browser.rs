@@ -912,7 +912,7 @@ mod tests {
 
     #[async_trait]
     impl Hold for Deny {
-        async fn approve(&self, _: &str, _: &str) -> Result<bagent_core::Decision> {
+        async fn approve(&self, _: &bagent_core::Sending) -> Result<bagent_core::Decision> {
             Ok(bagent_core::Decision::Deny)
         }
     }
