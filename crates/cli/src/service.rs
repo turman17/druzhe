@@ -63,6 +63,19 @@ impl Owner {
     }
 }
 
+/// A host act registered with Stop; unregisters itself when dropped.
+struct StoppableAct {
+    runs: activity::Runs,
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for StoppableAct {
+    fn drop(&mut self) {
+        lock(&self.runs).remove(&self.id);
+    }
+}
+
 /// The key of the embedded browser (`set_browser`), which has no Chrome tab id.
 const EMBEDDED: &str = "embedded";
 
@@ -707,9 +720,17 @@ impl Service {
                         );
                     }
                 }
-                let g = self.guarded(task_id(id, "act"), &allow).await?;
-                let out = g.act(&step).await?;
-                Ok(serde_json::to_value(out)?)
+                // Stop cancels the act like a run, which withdraws its open question.
+                let stop = self.stoppable_act();
+                let g = self
+                    .guard(&allow)?
+                    .cancel_on(stop.cancel.clone())
+                    .wrap(self.browser().await?, task_id(id, "act"));
+                match g.act(&step).await {
+                    Ok(out) => Ok(serde_json::to_value(out)?),
+                    Err(_) if stop.cancel.load(Ordering::SeqCst) => bail!(activity::STOPPED),
+                    Err(e) => Err(e.into()),
+                }
             }
             Command::Read { target } => self.read(target.as_ref()).await,
             Command::FlowList => self.flow_list().await,
@@ -1642,6 +1663,18 @@ impl Service {
         lock(&self.runs).remove(run_id);
     }
 
+    /// A host act's cancel flag, in `runs` (for Stop) until the act ends or is dropped.
+    fn stoppable_act(&self) -> StoppableAct {
+        let id = format!("act-{}", self.next_run.fetch_add(1, Ordering::SeqCst));
+        let cancel = Arc::new(AtomicBool::new(false));
+        lock(&self.runs).insert(id.clone(), cancel.clone());
+        StoppableAct {
+            runs: self.runs.clone(),
+            id,
+            cancel,
+        }
+    }
+
     /// Replays with zero LLM calls. A failed step is healed with a model when tiers are
     /// configured (`bagent flow run`, the dashboard), else returned to the caller to heal.
     /// The MCP host (request ids from [`HOST_ID_PREFIX`]) always heals itself: it is the
@@ -1935,6 +1968,13 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     async fn svc(name: &str, decision: Decision) -> (Service, Arc<FakeBrowser>, Paths) {
+        svc_asking(name, Arc::new(Fixed(decision, AtomicUsize::new(0)))).await
+    }
+
+    async fn svc_asking(
+        name: &str,
+        confirm: Arc<dyn bagent_core::Confirm>,
+    ) -> (Service, Arc<FakeBrowser>, Paths) {
         let dir = temp_dir(name);
         let paths = Paths {
             config_dir: dir.join("c"),
@@ -1947,7 +1987,7 @@ mod tests {
             store: FlowStore::in_memory().await.unwrap(),
             audit: AuditLog::open(&paths.audit_log()).unwrap(),
             vault: Vault::from_toml("email = \"me@x.test\"").unwrap(),
-            confirm: Arc::new(Fixed(decision, AtomicUsize::new(0))),
+            confirm,
         });
         let fake = Arc::new(FakeBrowser::new("https://shop.test/form"));
         s.set_browser(fake.clone()).await;
@@ -2210,6 +2250,49 @@ mod tests {
         s.start_run("dash-1");
         ok(&s, act).await;
         assert_eq!(fake.acts.lock().unwrap().len(), 2);
+    }
+
+    /// Opens a question and never answers it.
+    struct Unanswered(Notify);
+
+    #[async_trait::async_trait]
+    impl bagent_core::Confirm for Unanswered {
+        async fn confirm(&self, _: &bagent_core::ConfirmRequest) -> bagent_core::Result<Decision> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_withdraws_a_host_acts_open_confirmation() {
+        let asked = Arc::new(Unanswered(Notify::new()));
+        let (s, fake, _) = svc_asking("stop-ask", asked.clone()).await;
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let act = tokio::spawn(async move {
+            call(
+                &s2,
+                json!({"id": "mcp-1", "action": "act",
+                       "step": {"action": "click", "target": {"ref": "e2"}}}),
+            )
+            .await
+        });
+        asked.0.notified().await;
+        assert_eq!(lock(&s.runs).len(), 1, "the act is stoppable while it asks");
+        s.activity.stop();
+        let r = tokio::time::timeout(Duration::from_secs(5), act)
+            .await
+            .expect("Stop withdrew the question")
+            .unwrap();
+        assert!(
+            r.error
+                .as_deref()
+                .unwrap()
+                .contains("stopped: the user pressed Stop"),
+            "{r:?}"
+        );
+        assert!(fake.acts.lock().unwrap().is_empty());
+        assert!(lock(&s.runs).is_empty());
     }
 
     #[tokio::test]

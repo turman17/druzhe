@@ -61,6 +61,8 @@ pub struct Guard {
     handover: Option<Arc<dyn Handover>>,
     /// Daemon run id and cancel flag every wrapped `Guarded` starts with.
     run: Option<(String, Arc<AtomicBool>)>,
+    /// A cancel flag with no run (a host's act), when `run` is unset.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Guard {
@@ -76,6 +78,7 @@ impl Guard {
             stop_on_captcha: false,
             handover: None,
             run: None,
+            cancel: None,
         }
     }
 
@@ -83,6 +86,13 @@ impl Guard {
     /// between steps.
     pub fn run(mut self, run_id: impl Into<String>, cancel: Arc<AtomicBool>) -> Self {
         self.run = Some((run_id.into(), cancel));
+        self
+    }
+
+    /// Ties every `Guarded` this wraps to `cancel` without a run id (a host's act), so Stop
+    /// withdraws a confirmation it has open.
+    pub fn cancel_on(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -160,7 +170,10 @@ impl Guard {
             guard: self.clone(),
             task_id: task_id.into(),
             run_id: self.run.as_ref().map(|r| r.0.clone()),
-            cancel: self.run.as_ref().map(|r| r.1.clone()).unwrap_or_default(),
+            cancel: (self.run.as_ref().map(|r| &r.1))
+                .or(self.cancel.as_ref())
+                .cloned()
+                .unwrap_or_default(),
             approved: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             captcha: Mutex::new(None),
