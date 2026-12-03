@@ -515,6 +515,7 @@ impl Service {
         };
         let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
         let hub = ConfirmHub::new(timeout, fallbacks(timeout));
+        hub.log_answers(paths.answers_log());
         let mut svc = Self::from_parts(Parts {
             paths,
             config,

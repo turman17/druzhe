@@ -215,6 +215,7 @@ dependencies = [
  "http-body-util",
  "image",
  "libc",
+ "memchr",
  "reqwest",
  "rmcp",
  "rust-embed",

@@ -16,6 +16,9 @@ pub struct Settings {
     pub providers: Vec<Provider>,
     pub tiers: TierSettings,
     pub allowlist: Allowlist,
+    /// Read token usage from the agents' session logs; absent keeps the current choice.
+    #[serde(default)]
+    pub read_agent_logs: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +87,7 @@ pub fn view(c: &Config) -> Value {
         },
         // The guard blocks every origin outside a non-empty allowlist; it never asks.
         "allowlist": {"default_origins": c.guard.allowlist, "ask_on_new_origin": false},
+        "read_agent_logs": c.usage.read_agent_logs,
     })
 }
 
@@ -135,6 +139,9 @@ pub fn apply(c: &mut Config, s: Settings) -> Result<()> {
     c.providers = providers;
     c.tiers = tiers;
     c.guard.allowlist = s.allowlist.default_origins;
+    if let Some(on) = s.read_agent_logs {
+        c.usage.read_agent_logs = on;
+    }
     Ok(())
 }
 

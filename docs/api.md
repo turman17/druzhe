@@ -37,6 +37,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | POST | `/api/flows/{id}/run` | `{ "vars": { name: value } }` | `{ "run_id" }` |
 | GET | `/api/audit?q=&kind=&outcome=&run_id=&since=&limit=200` | | `{ "entries": AuditEntry[], "total" }` |
 | GET | `/api/usage?days=30` | | `Usage` |
+| GET | `/api/overview?period=today\|7d\|30d\|all` | | `Overview` (below; default 30d, 400 for another period) |
 | GET | `/api/settings` | | `Settings` |
 | PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref) |
 | GET | `/api/connection` | | `Connection` |
@@ -68,7 +69,9 @@ AuditEntry    { id, at, run_id, kind: "action"|"navigate"|"confirm"|"blocked"|"f
 Usage         { days, by_task: UsageRow[], by_day: UsageRow[] }
 UsageRow      { key, label, runs, llm_calls, input_tokens, output_tokens, cost_usd, replay_steps, llm_steps }
                 // by_task: key = run_id, label = task; by_day: key = label = "YYYY-MM-DD"
-Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist: Allowlist }
+Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist: Allowlist,
+                read_agent_logs }  // read token usage from the agents' session logs (default true);
+                                   // omitted on PUT keeps the current value
 Provider      { id, kind: "anthropic"|"openai"|"openrouter"|"ollama"|"gemini", base_url: string|null,
                 api_key: "env:NAME"|null, key_present }   // key_present: the env var is set (read-only)
                 // tiers.*: "auto" or "<provider id>/<model>"
@@ -90,6 +93,63 @@ AgentOutcome  { id, label, mcp: "added"|"kept"|"removed"|"absent"|"failed"|null,
                 // MCP changes run the host's own `mcp add`/`mcp remove`; each step is written to
                 // the audit log as a timing line of the task "connect agents"
 ```
+
+## Overview (`GET /api/overview?period=`)
+The dashboard's first page. Fixed contract between the API and the UI:
+```json
+{
+  "period": "30d",
+  "from_ms": 0, "to_ms": 0,
+  "usage_source": "logs",            // "logs" (agents' session logs read) | "estimate" (toggle off / no logs)
+  "tiles": {
+    "tasks":     { "total": 0, "done": 0, "failed": 0, "stopped": 0, "success_rate": 0.0 },
+    "tokens":    { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost_usd": 0.0,
+                   "estimated": false,
+                   "by_agent": [ { "agent": "Claude Code", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost_usd": 0.0 } ] },
+    "approvals": { "asked": 0, "approved": 0, "denied": 0, "auto_allowed": 0, "median_answer_ms": null },
+    "saved":     { "flow_replays": 0, "model_calls_saved": 0, "cost_saved_usd": 0.0, "browser_minutes": 0.0 }
+  },
+  "by_day": [ { "day": "2026-12-03", "tasks": 0, "cost_usd": 0.0,
+                "by_agent": [ { "agent": "Claude Code", "tasks": 0, "cost_usd": 0.0 } ] } ],
+  "tasks": [ {
+      "id": "string", "started_ms": 0, "ended_ms": 0,
+      "agent": "Claude Code",          // Claude Code | Codex | Gemini CLI | Antigravity | Cursor | Standalone | Unknown
+      "title": "first 80 chars of the user's request, or null",
+      "sites": ["larchwick.test"],
+      "steps": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "estimated": false,
+      "duration_ms": 0,
+      "approvals": { "approved": 0, "denied": 0 },
+      "outcome": "done",               // done | failed | stopped | running
+      "recap_id": null, "flow": null
+  } ],                                 // newest first, at most 50
+  "sites": [ { "site": "larchwick.test", "tasks": 0, "approvals": 0, "denied": 0 } ],   // top 10
+  "agents": [ { "agent": "Claude Code", "connected": true, "last_used_ms": null } ]
+}
+```
+Rules: numbers are 0 (not null) when nothing happened, except `median_answer_ms`, `last_used_ms`,
+`title`, `recap_id`, `flow`. `estimated: true` marks a figure from Druzhe's own output size (chars/4)
+instead of the agent's logs. No assistant text and no tool output ever appear in this response.
+
+How it is built:
+- Periods start at a UTC midnight (`today`, `7d` = 7 days, `30d` = 30 days); `by_day` has one row per
+  UTC day of the period.
+- A host task is the MCP calls of one MCP server process (`calls.jsonl`: tool, time, client, output
+  size; never arguments or output) with no gap over 10 minutes; older data without call lines is
+  grouped from audit lines the same way. Agent: the MCP `clientInfo.name`. Outcome: `stopped` if the
+  user pressed Stop, `running` if its last call ended under 45 s ago, else `failed`/`done` by its last
+  call. `druzhe run` tasks are `Standalone`, with their exact usage from agent-runs.jsonl.
+- Tokens: Claude Code (`~/.claude/projects/*/*.jsonl` and subagents) and Codex
+  (`~/.codex/sessions/**/rollout-*.jsonl`): each model call that called a `druzhe`/`bagent` tool,
+  plus the call after it (which reads the result), matched to a task by agent and time. Only model,
+  usage, tool names and timestamps are read; parsed results are cached without text in
+  `usage-cache.json` by file and modified time. Priced at list prices (`crates/llm/src/pricing.rs`);
+  an unknown model costs 0. Other hosts, and all with `read_agent_logs` off: estimated, unpriced.
+- `tokens_in` = input + cache read + cache write. `title` is read from the log on each request and
+  never stored.
+- Approvals: audit decisions in the period (`asked` = approved + denied, `auto_allowed` = allowed by a
+  learned button). `median_answer_ms`: from `answers.jsonl`, human answers only (not timeouts).
+- Saved: flow replays from the flow store; each replayed (not healed) step is a model call saved, at
+  the average logged cost per step. `browser_minutes`: the time Druzhe's tools ran.
 
 ## Events (`GET /api/events`)
 Standard SSE (`event:` + one JSON `data:` line). Sent with the Bearer header, so the UI reads it with

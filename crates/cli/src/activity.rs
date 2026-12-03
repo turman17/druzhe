@@ -233,7 +233,7 @@ fn group(task_id: &str) -> String {
     }
 }
 
-fn host(origin: &str) -> Option<String> {
+pub(crate) fn host(origin: &str) -> Option<String> {
     let h = origin.split_once("://")?.1.split(['/', ':']).next()?;
     (!h.is_empty()).then(|| h.to_string())
 }

@@ -7,9 +7,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bagent_core::relay::{RelayMsg, Remember};
@@ -32,6 +33,8 @@ struct Inner {
     open: Mutex<HashMap<u64, Open>>,
     subscribers: Mutex<Vec<mpsc::UnboundedSender<Ticket>>>,
     popup: Mutex<Option<Arc<ExtRelay>>>,
+    /// Where each human answer's delay is appended, for the dashboard's median.
+    answers: Mutex<Option<PathBuf>>,
 }
 
 struct Open {
@@ -87,6 +90,7 @@ impl ConfirmHub {
                 open: Mutex::default(),
                 subscribers: Mutex::default(),
                 popup: Mutex::default(),
+                answers: Mutex::default(),
             }),
         })
     }
@@ -96,6 +100,11 @@ impl ConfirmHub {
         let (tx, rx) = mpsc::unbounded_channel();
         lock(&self.inner.subscribers).push(tx);
         rx
+    }
+
+    /// Appends `{ts_ms, answer_ms, approved}` to `path` for each question a human answered.
+    pub fn log_answers(&self, path: PathBuf) {
+        *lock(&self.inner.answers) = Some(path);
     }
 
     /// Asks in the extension popup too, and takes its answers.
@@ -131,6 +140,20 @@ impl Inner {
                 tracing::debug!("confirm: answer to unknown or finished question {id}");
                 false
             }
+        }
+    }
+
+    fn log_answer(&self, took: Duration, d: Decision) {
+        let Some(path) = lock(&self.answers).clone() else {
+            return;
+        };
+        let line = crate::overview::AnswerLine {
+            ts_ms: now_ms(),
+            answer_ms: took.as_millis() as u64,
+            approved: d == Decision::Approve,
+        };
+        if let Err(e) = crate::overview::append(&path, &line) {
+            tracing::warn!("answer time not written: {e:#}");
         }
     }
 
@@ -189,11 +212,12 @@ impl Confirm for ConfirmHub {
             p.confirm_ask(ask_msg(id, req, expires_at));
         }
 
+        let asked = Instant::now();
         let fallbacks = async {
             match ask_fallbacks(&hub.fallbacks, req).await {
-                Some(d) => d,
+                Some(d) => Some(d),
                 // Nobody else to ask either: deny now, never act without a human.
-                None if !listeners => Decision::Deny,
+                None if !listeners => None,
                 None => std::future::pending().await,
             }
         };
@@ -204,12 +228,17 @@ impl Confirm for ConfirmHub {
                     if let Some(r) = remember {
                         bagent_guard::remember_answer(r);
                     }
-                    d
+                    Some(d)
                 }
                 d = fallbacks => d,
             }
         })
-        .await;
+        .await
+        .ok()
+        .flatten();
+        if let Some(d) = decision {
+            hub.log_answer(asked.elapsed(), d);
+        }
         Ok(decision.unwrap_or(Decision::Deny))
     }
 }
@@ -416,6 +445,27 @@ mod tests {
         assert_eq!(asked.await.unwrap(), Decision::Deny);
         assert!(t.is_withdrawn());
         assert!(!t.respond(Decision::Approve));
+    }
+
+    #[tokio::test]
+    async fn human_answers_are_timed_and_timeouts_are_not() {
+        let path = crate::testkit::temp_dir("confirm-answers").join("answers.jsonl");
+        let h = ConfirmHub::new(Duration::from_millis(200), vec![]);
+        h.log_answers(path.clone());
+        let mut dash = h.subscribe();
+        let asked = ask(&h);
+        dash.recv().await.unwrap().respond(Decision::Deny);
+        assert_eq!(asked.await.unwrap(), Decision::Deny);
+        let asked = ask(&h);
+        let _unanswered = dash.recv().await.unwrap();
+        assert_eq!(asked.await.unwrap(), Decision::Deny);
+        let lines: Vec<crate::overview::AnswerLine> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].approved && lines[0].answer_ms < 200);
     }
 
     #[tokio::test]
