@@ -29,6 +29,12 @@ crate name and adds a second binary name so nothing else moves.
 - [ ] A4 (S) Rename: `druzhe` binary (bagent alias via second [[bin]]), `druzhe connect`
   (native host + MCP registration per host with a y/N each, `--print`, agy support).
   owns: crates/cli/Cargo.toml, crates/cli/src/{main,setup,commands}.rs
+- [ ] A5 (M) Hold key presses like clicks (bench 2026-12-03: Enter in the editor's topic box
+  asked first and was denied, so no host could add topics). Press Enter/Space and Type with a
+  newline run with requests held when the focused element's form doesn't open a new tab; ask
+  only when they send data. Update ADR 0014, guard tests, the live hold test (Enter in
+  #tag-input adds a chip unasked; Enter that submits a POST form is held).
+  owns: crates/guard/src/guarded.rs, crates/page/src/{browser.rs,act/hold.rs}, tests, ADR 0014
 - [ ] B1 (M) Side panel (sidePanel API): live steps, approve/deny with the Sending preview, Stop,
   Take over / Hand back, recap card, flows list (run/schedule). Popup slimmed to status + "Open
   panel". Teal icons (regenerate PNGs). owns: extension/src/{sidepanel,popup,view,approvals,
