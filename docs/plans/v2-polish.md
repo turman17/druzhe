@@ -8,7 +8,7 @@ docs. Overlay JS lives in crates/page, so A owns the new look in the page. The r
 crate name and adds a second binary name so nothing else moves.
 
 ## Tasks
-- [ ] F (S) lead. Tokens: `design/tokens.json` (teal #0F766E family, amber #D97706 for "needs
+- [x] F (S) lead. Tokens: `design/tokens.json` (teal #0F766E family, amber #D97706 for "needs
   you", neutrals) + generated CSS for extension and webui. Contract: core `Sending{method, url,
   fields: Vec<Field{name, value}>, truncated}` on `ConfirmRequest`; relay `RunStep`, `RunRecap`,
   `Takeover{tab_id, on}`, `Stop`; mirrored in extension/src/protocol.ts + fixture.
