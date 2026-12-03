@@ -80,9 +80,19 @@ pub struct ToolTiming {
 
 /// Append-only JSONL log. Each entry is written with one `write_all` and fsynced before
 /// `record` returns.
-#[derive(Debug)]
+/// Called with each entry once it is written, in order, before `record` returns.
+type Observer = Box<dyn Fn(&AuditEntry) + Send + Sync>;
+
 pub struct AuditLog {
     file: Mutex<File>,
+    /// Live views of the steps (the side panel, the dashboard).
+    observers: Mutex<Vec<Observer>>,
+}
+
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog").finish_non_exhaustive()
+    }
 }
 
 impl AuditLog {
@@ -101,6 +111,7 @@ impl AuditLog {
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         Ok(Self {
             file: Mutex::new(file),
+            observers: Mutex::default(),
         })
     }
 
@@ -110,7 +121,16 @@ impl AuditLog {
         let mut f = crate::lock(&self.file);
         f.write_all(&line)?;
         f.sync_data()?;
+        drop(f);
+        for o in crate::lock(&self.observers).iter() {
+            o(entry);
+        }
         Ok(())
+    }
+
+    /// Calls `f` with every entry recorded from now on, synchronously: it must not block.
+    pub fn observe(&self, f: impl Fn(&AuditEntry) + Send + Sync + 'static) {
+        crate::lock(&self.observers).push(Box::new(f));
     }
 
     /// Appends a timing line, unsynced: it records no decision.

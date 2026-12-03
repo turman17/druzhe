@@ -180,6 +180,9 @@ impl Ui {
             .route("/api/flows/{id}/vars", put(flow_vars))
             .route("/api/flows/{id}/export", get(flow_export))
             .route("/api/flows/{id}/run", post(flow_run))
+            .route("/api/flows/{id}/schedule", put(flow_schedule))
+            .route("/api/recaps", get(recaps))
+            .route("/api/stop", post(stop))
             .route("/api/audit", get(audit))
             .route("/api/learned", get(learned))
             .route("/api/learned/{key}", axum::routing::delete(learned_forget))
@@ -215,6 +218,21 @@ impl Ui {
                 }
             });
         }
+        // Steps and recaps as the side panel gets them.
+        let mut activity = self.svc.activity().subscribe();
+        let ui = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                match activity.recv().await {
+                    Ok((name, data)) => match ui.upgrade() {
+                        Some(ui) => ui.emit(name, data),
+                        None => return,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
         let mut raised = self.svc.attention().subscribe();
         let ui = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -565,6 +583,7 @@ impl Ui {
             "url_patterns": f.url_patterns,
             "vars": f.vars,
             "step_count": f.steps.len(),
+            "schedule": self.schedule(&f.name),
             "runs": runs.len(),
             "last_run_at": runs.iter().map(|r| r.started_at).max(),
             "updated_at": f.updated_at,
@@ -591,7 +610,16 @@ impl Ui {
             "versions": versions,
             "runs": summary["runs"],
             "last_run_at": summary["last_run_at"],
+            "schedule": summary["schedule"],
         }))
+    }
+
+    /// Flow `name`'s schedule as written, e.g. `daily 09:00`.
+    fn schedule(&self, name: &str) -> Option<String> {
+        bagent_flow::schedule::load(&self.svc.schedules_file())
+            .ok()?
+            .get(name)
+            .map(ToString::to_string)
     }
 }
 
@@ -900,6 +928,40 @@ async fn flow_vars(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Byte
     all.insert(f.id.clone(), b.defaults);
     ui.save_var_defaults(&all)?;
     Ok(Json(ui.flow_detail(&f).await?))
+}
+
+#[derive(Deserialize)]
+struct ScheduleBody {
+    /// `hourly`, `daily HH:MM`, or null to clear.
+    schedule: Option<String>,
+}
+
+/// Sets or clears a flow's schedule in `flows.toml`; the daemon runs it with zero model calls.
+async fn flow_schedule(
+    State(ui): State<Arc<Ui>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult {
+    let b: ScheduleBody = parse(&body)?;
+    let schedule = match b.schedule.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(s) => Some(s.parse::<bagent_flow::Schedule>().map_err(ApiError::bad)?),
+    };
+    let f = ui.flow(&id).await?;
+    bagent_flow::schedule::save(&ui.svc.schedules_file(), &f.name, schedule)
+        .map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
+    Ok(Json(ui.flow_detail(&f).await?))
+}
+
+/// Recaps of the last finished tasks, newest first.
+async fn recaps(State(ui): State<Arc<Ui>>) -> Json<Value> {
+    Json(json!({"recaps": ui.svc.activity().recaps()}))
+}
+
+/// Stops the current task, whoever drives it: like the side panel's or the dock's Stop.
+async fn stop(State(ui): State<Arc<Ui>>) -> Json<Value> {
+    ui.svc.activity().stop();
+    Json(json!({"stopped": true}))
 }
 
 async fn flow_delete(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult {

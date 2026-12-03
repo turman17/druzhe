@@ -282,6 +282,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]

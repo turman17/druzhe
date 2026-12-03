@@ -25,6 +25,7 @@ use bagent_relay::{ExtRelay, RelayConfig};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+use crate::activity::{self, Activity};
 use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::ConfirmHub;
@@ -97,9 +98,22 @@ impl Conn {
 
 /// The attached tab, counting ref generations: every snapshot renumbers refs and a navigation
 /// voids them, so an act on a ref from an older generation can be refused.
+/// Also refuses actions while the user drives the tab or has pressed Stop.
 struct Counted {
     inner: Arc<dyn Browser>,
     generation: Arc<AtomicU64>,
+    /// The tab's id in `Conn::tabs`.
+    tab: String,
+    activity: Arc<Activity>,
+}
+
+impl Counted {
+    fn check(&self) -> bagent_core::Result<()> {
+        match self.activity.refusal(&self.tab) {
+            Some(why) => Err(bagent_core::Error::Refused(why.into())),
+            None => Ok(()),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -111,6 +125,7 @@ impl Browser for Counted {
     }
 
     async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
+        self.check()?;
         let out = self.inner.act(action).await?;
         if out.navigated {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -123,6 +138,7 @@ impl Browser for Counted {
         action: &Action,
         hold: &dyn Hold,
     ) -> bagent_core::Result<Option<ActOutcome>> {
+        self.check()?;
         let out = self.inner.act_holding(action, hold).await?;
         if out.as_ref().is_some_and(|o| o.navigated) {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -395,8 +411,10 @@ pub struct Service {
     shutdown: Notify,
     /// The one screencast of this process, shared by the dashboard and recordings.
     live: Arc<Live>,
-    /// Cancel flags of the replays in flight, by run id.
-    runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Cancel flags of the replays in flight, by run id (shared with `activity` for Stop).
+    runs: activity::Runs,
+    /// Steps, recaps and the user's Stop and Take over.
+    activity: Arc<Activity>,
     next_run: AtomicU64,
     /// Overlay on the attached tab outside `bagent run`: set while an MCP host drives.
     host_overlay: AtomicBool,
@@ -430,6 +448,15 @@ impl Service {
         );
         let relay = Arc::new(ExtRelay::new(RelayConfig::default()));
         let audit = Arc::new(p.audit);
+        let runs = Arc::default();
+        let activity = Arc::new(Activity::new(
+            relay.clone(),
+            Arc::clone(&runs),
+            activity::HOST_QUIET,
+        ));
+        // Steps are shown as they are audited, so a flow's recap always follows its steps.
+        let (a, c) = (activity.clone(), conn.clone());
+        audit.observe(move |e| a.step(e, ext_tab(&c)));
         Self {
             paths: p.paths,
             live_config: std::sync::RwLock::new(p.config.clone()),
@@ -448,7 +475,8 @@ impl Service {
             active: Mutex::new(Instant::now()),
             shutdown: Notify::new(),
             live,
-            runs: Mutex::default(),
+            runs,
+            activity,
             next_run: AtomicU64::new(1),
             host_overlay: AtomicBool::new(false),
             mode: Mutex::new("daemon"),
@@ -505,7 +533,7 @@ impl Service {
             owner: Some(Owner::User),
             cdp: None,
             session: None,
-            browser: self.counted(browser),
+            browser: self.counted(browser, EMBEDDED),
             page: None,
         };
         *self.conn.lock().await = Some(Conn {
@@ -528,7 +556,7 @@ impl Service {
             owner: Some(if agent { Owner::Agent } else { Owner::User }),
             cdp: None,
             session: None,
-            browser: self.counted(browser),
+            browser: self.counted(browser, id),
             page: None,
         };
         let mut conn = self.conn.lock().await;
@@ -577,11 +605,13 @@ impl Service {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn counted(&self, inner: Arc<dyn Browser>) -> Arc<dyn Browser> {
+    fn counted(&self, inner: Arc<dyn Browser>, tab: &str) -> Arc<dyn Browser> {
         self.bump();
         Arc::new(Counted {
             inner,
             generation: self.generation.clone(),
+            tab: tab.to_string(),
+            activity: self.activity.clone(),
         })
     }
 
@@ -961,12 +991,31 @@ impl Service {
         {
             tracing::warn!("overlay: {e}");
         }
+        // The dock's Stop on this page, for as long as the page is attached.
+        let (mut stops, weak) = (page.dock_stops(), Arc::downgrade(&page));
+        let activity = self.activity.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    pressed = stops.next() => {
+                        if !pressed {
+                            return;
+                        }
+                        activity.stop();
+                    }
+                    () = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                if weak.strong_count() == 0 {
+                    return;
+                }
+            }
+        });
         Ok(TabConn {
+            browser: self.counted(page.clone(), &tab.id),
             tab: Some(tab),
             owner,
             cdp: Some(tab_cdp),
             session,
-            browser: self.counted(page.clone()),
             page: Some(page),
         })
     }
@@ -1445,6 +1494,117 @@ impl Service {
         Ok(json!({"flows": rows}))
     }
 
+    pub fn activity(&self) -> Arc<Activity> {
+        self.activity.clone()
+    }
+
+    /// The user takes extension tab `tab_id` over (`on`) or hands it back: its actions are
+    /// refused meanwhile, and its dock says so.
+    pub async fn takeover(&self, tab_id: i64, on: bool) {
+        let tab = tab_id.to_string();
+        self.activity.takeover(&tab, on);
+        let page = {
+            let conn = self.conn.lock().await;
+            conn.as_ref()
+                .and_then(|c| c.tabs.get(&tab))
+                .and_then(|t| t.page.clone())
+        };
+        if let Some(p) = page {
+            p.overlay_waiting(on.then_some("You're driving; Druzhe is paused"))
+                .await;
+        }
+    }
+
+    /// `flows.toml`: flow schedules, next to the flow database.
+    pub fn schedules_file(&self) -> PathBuf {
+        self.paths.flows_db().with_file_name("flows.toml")
+    }
+
+    /// Starts the daemon's background work: host task recaps, the user's Stop and Take over
+    /// from the extension, and flow schedules.
+    pub fn start_workers(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut controls = self.relay.controls();
+        let svc = Arc::downgrade(self);
+        let user = tokio::spawn(async move {
+            loop {
+                let m = match controls.recv().await {
+                    Ok(m) => m,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                let Some(svc) = svc.upgrade() else { return };
+                match m {
+                    bagent_core::relay::RelayMsg::Takeover { tab_id, on } => {
+                        svc.takeover(tab_id, on).await;
+                    }
+                    bagent_core::relay::RelayMsg::Stop => svc.activity.stop(),
+                    _ => {}
+                }
+            }
+        });
+        let activity = self.activity.clone();
+        let quiet = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                activity.tick();
+            }
+        });
+        let svc = Arc::downgrade(self);
+        let schedules = tokio::spawn(async move {
+            let mut due = bagent_flow::Due::default();
+            let mut tick = tokio::time::interval(SCHEDULE_TICK);
+            loop {
+                tick.tick().await;
+                let Some(svc) = svc.upgrade() else { return };
+                for name in svc.due_flows(&mut due) {
+                    let svc = svc.clone();
+                    tokio::spawn(async move { svc.run_scheduled(&name).await });
+                }
+            }
+        });
+        vec![user, quiet, schedules]
+    }
+
+    /// Flows due now by `flows.toml`; a bad file is logged and runs nothing.
+    fn due_flows(&self, due: &mut bagent_flow::Due) -> Vec<String> {
+        match bagent_flow::schedule::load(&self.schedules_file()) {
+            Ok(all) => due.check(&all, local_now()),
+            Err(e) => {
+                tracing::warn!("flow schedules: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// True when a flow is scheduled, so the daemon stays up for it.
+    pub fn has_schedules(&self) -> bool {
+        bagent_flow::schedule::load(&self.schedules_file()).is_ok_and(|s| !s.is_empty())
+    }
+
+    /// Replays scheduled flow `name` with its saved variable defaults, like the dashboard's
+    /// Run. A step that needs approval waits for it as always; nothing is auto-approved.
+    async fn run_scheduled(&self, name: &str) {
+        let vars = match self.flow(name).await {
+            Ok(f) => std::fs::read(self.paths.flow_vars())
+                .ok()
+                .and_then(|b| {
+                    serde_json::from_slice::<HashMap<String, HashMap<String, String>>>(&b).ok()
+                })
+                .and_then(|mut all| all.remove(&f.id))
+                .unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!("scheduled flow {name:?}: {e:#}");
+                return;
+            }
+        };
+        tracing::info!("scheduled flow {name:?} starts");
+        match self.flow_run(SCHEDULED, name, vars, &[]).await {
+            Ok(v) => tracing::info!("scheduled flow {name:?}: {}", v["outcome"]),
+            Err(e) => tracing::warn!("scheduled flow {name:?}: {e:#}"),
+        }
+    }
+
     /// Stops run `run_id` (a replay or `bagent run`) before its next step; false if no such
     /// run is in flight.
     pub fn cancel_run(&self, run_id: &str) -> bool {
@@ -1471,6 +1631,10 @@ impl Service {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         runs.insert(id.clone(), cancel.clone());
+        // A run the user started (not the host after a Stop) runs.
+        if !request_id.starts_with(HOST_ID_PREFIX) {
+            self.activity.resume();
+        }
         (id, cancel)
     }
 
@@ -1492,7 +1656,10 @@ impl Service {
         // Replayer classifies each step against the live snapshot, so imported or hand-edited
         // flows that lack the irreversible flag still confirm before a submit.
         let flow = self.flow(name).await?;
-        let heal: Arc<dyn HealHook> = if request_id.starts_with(HOST_ID_PREFIX) {
+        // A schedule runs unattended: it never spends the user's API keys either.
+        let heal: Arc<dyn HealHook> = if request_id.starts_with(HOST_ID_PREFIX)
+            || request_id == SCHEDULED
+        {
             Arc::new(NoHeal)
         } else {
             match crate::run::heal_router(&self.live_config()) {
@@ -1542,6 +1709,8 @@ impl Service {
         }
         .await;
         self.end_run(&run_id);
+        self.activity
+            .finish(&format!("flow:{}", flow.name), Some(&flow.name));
         let (g, res) = res?;
         let report = match res {
             Err(_) if g.cancelled() => {
@@ -1582,6 +1751,40 @@ impl Service {
         }
         Ok(v)
     }
+}
+
+/// The extension tab id of the current tab, if it is one and the connection is not busy (a
+/// step is shown without its tab rather than wait).
+fn ext_tab(conn: &tokio::sync::Mutex<Option<Conn>>) -> Option<i64> {
+    let conn = conn.try_lock().ok()?;
+    let c = conn.as_ref()?;
+    (c.source == Some(Source::Extension))
+        .then(|| c.current.as_ref()?.parse().ok())
+        .flatten()
+}
+
+/// The request id of scheduled flow runs.
+const SCHEDULED: &str = "schedule";
+
+/// How often flow schedules are checked.
+const SCHEDULE_TICK: Duration = Duration::from_secs(20);
+
+/// Unix seconds now, shifted to local time (schedules are local).
+fn local_now() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let t = now as libc::time_t;
+    // SAFETY: localtime_r only writes the `tm` it is given.
+    let offset = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff as i64
+        }
+    };
+    now + offset
 }
 
 /// Confirmation fallbacks after the dashboard or MCP: the OS dialog, then the terminal, but
@@ -1972,6 +2175,78 @@ mod tests {
         let acts = fake.acts.lock().unwrap();
         assert_eq!(acts.len(), 2);
         assert!(matches!(&acts[0], Action::Fill { value, .. } if value == "hi"));
+    }
+
+    #[tokio::test]
+    async fn take_over_pauses_the_tab_and_stop_refuses_until_a_new_task() {
+        let (s, fake, _) = svc("takeover", Decision::Approve).await;
+        let act = json!({"id": "mcp-1", "action": "act",
+                         "step": {"action": "click", "target": {"ref": "e1"}}});
+        s.activity.takeover(EMBEDDED, true);
+        let r = call(&s, act.clone()).await;
+        assert!(
+            r.error
+                .as_deref()
+                .unwrap()
+                .contains("paused: the user is driving"),
+            "{r:?}"
+        );
+        assert!(fake.acts.lock().unwrap().is_empty());
+        s.activity.takeover(EMBEDDED, false);
+        ok(&s, act.clone()).await;
+
+        s.activity.stop();
+        let r = call(&s, act.clone()).await;
+        assert!(
+            r.error
+                .as_deref()
+                .unwrap()
+                .contains("stopped: the user pressed Stop"),
+            "{r:?}"
+        );
+        // The host starting a flow does not undo Stop; the user starting one does.
+        s.start_run("mcp-2");
+        assert!(!call(&s, act.clone()).await.success);
+        s.start_run("dash-1");
+        ok(&s, act).await;
+        assert_eq!(fake.acts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn steps_and_a_flow_recap_reach_the_dashboard() {
+        let (s, _, _) = svc("activity", Decision::Approve).await;
+        let s = Arc::new(s);
+        let mut events = s.activity().subscribe();
+        let workers = s.start_workers();
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let d = ok(
+            &s,
+            json!({"action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+        )
+        .await;
+        assert_eq!(d["outcome"], "done", "{d}");
+        let mut seen = Vec::new();
+        while seen
+            .last()
+            .is_none_or(|(n, _): &(&str, Value)| *n != "run_recap")
+        {
+            let e = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("a recap")
+                .unwrap();
+            seen.push(e);
+        }
+        let steps: Vec<_> = seen.iter().filter(|(n, _)| *n == "run_step").collect();
+        assert_eq!(steps.len(), 2, "{seen:?}");
+        assert_eq!(steps[0].1["task_id"], "flow:apply");
+        let recap = &seen.last().unwrap().1;
+        assert_eq!(recap["flow"], "apply", "{recap}");
+        assert_eq!(recap["steps"], 2, "{recap}");
+        workers.iter().for_each(tokio::task::JoinHandle::abort);
     }
 
     /// Tabs by browser id for `TabsBrowser`; opened ones are numbered from 100.
@@ -2577,7 +2852,7 @@ mod tests {
                 owner: Some(Owner::Agent),
                 cdp: None,
                 session: None,
-                browser: s.counted(b.clone()),
+                browser: s.counted(b.clone(), "B"),
                 page: None,
             };
             c.tabs.insert("B".into(), t);
