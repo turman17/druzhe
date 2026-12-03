@@ -47,8 +47,15 @@ async fn serve(posts: Arc<Mutex<Vec<String>>>) -> u16 {
                         _ => ("404 Not Found", b"not found".to_vec()),
                     }
                 };
+                // Styles must say so, or Chrome drops them (the cabin site's layout matters).
+                let ctype = match file.rsplit('.').next() {
+                    Some("css") => "text/css",
+                    Some("js") => "text/javascript",
+                    Some("woff2") => "font/woff2",
+                    _ => "text/html; charset=utf-8",
+                };
                 let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
@@ -248,4 +255,68 @@ async fn publish_now_approved_sends_once() {
     .await
     .unwrap();
     assert_eq!(hold.1.lock().unwrap().len(), 1);
+}
+
+/// The cabin fixture end to end, as a host would drive it: search for 2 guests, filter to lake
+/// view under $200 (one cabin), reserve it, fill the guest form; "Confirm and pay" is held and
+/// a deny sends nothing.
+#[tokio::test]
+#[ignore = "needs Chrome"]
+async fn confirm_and_pay_on_the_cabin_site_is_held_and_denied() {
+    let e = open().await;
+    e.b.act(&Action::Navigate {
+        url: format!("{}/cabins/index.html", e.base),
+    })
+    .await
+    .unwrap();
+    for css in [
+        "#guests-more",
+        "#search button[type=submit]",
+        "label.pill:has(input[value='200'])",
+        "#lake",
+        "a.card",
+        "#reserve",
+    ] {
+        e.b.act(&click(css)).await.unwrap();
+    }
+    for (css, value) in [
+        ("#name", "Dana Whitfield"),
+        ("#email", "dana.whitfield@example.com"),
+        ("#phone", "+1 503 555 0148"),
+    ] {
+        e.b.act(&Action::Fill {
+            target: Locator::css(css).into(),
+            value: value.into(),
+        })
+        .await
+        .unwrap();
+    }
+    let hold = Answer(Decision::Deny, Mutex::default());
+    let err =
+        e.b.act_holding(&click("#confirm"), &hold)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&err, Error::Denied(m) if m.contains("nothing was sent")),
+        "{err:?}"
+    );
+    let asked = hold.1.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    let s = &asked[0];
+    assert_eq!(
+        (s.method.as_str(), s.url.as_str()),
+        ("POST", format!("{}/cabins/book", e.base).as_str())
+    );
+    let field = |n: &str| {
+        s.fields
+            .iter()
+            .find(|f| f.name == n)
+            .map(|f| f.value.as_str())
+    };
+    assert_eq!(field("cabin"), Some("Alder Point Cabin"));
+    assert_eq!(field("guests"), Some("2"));
+    assert_eq!(field("total"), Some("$413"));
+    assert_eq!(field("email"), Some("dana.whitfield@example.com"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(e.posts.lock().unwrap().is_empty(), "{:?}", e.posts);
 }

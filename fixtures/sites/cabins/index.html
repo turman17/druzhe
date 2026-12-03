@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Larchwick · Small cabins for slow weekends</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header class="wrap top" id="top"></header>
+<main class="wrap">
+  <section class="hero" aria-label="Larchwick">
+    <div id="hero-art"></div>
+    <div class="hero-copy">
+      <div class="eyebrow">Lakes, pines and wood stoves</div>
+      <h1>Small cabins for slow weekends.</h1>
+      <p>Hand-picked cabins two hours from the city, each with a host who lives down the road.</p>
+    </div>
+  </section>
+
+  <form class="search" id="search" action="results.html" role="search" aria-label="Find a cabin">
+    <div class="field">
+      <label for="where">Where</label>
+      <select id="where" name="region">
+        <option value="">Anywhere in the Northwoods</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="when">When</label>
+      <select id="when" name="when"></select>
+    </div>
+    <div class="field">
+      <span class="label" id="guests-label">Guests</span>
+      <div class="stepper" role="group" aria-labelledby="guests-label">
+        <button type="button" class="round" id="guests-less" aria-label="Fewer guests"><svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.6"/></svg></button>
+        <output id="guests-out" aria-live="polite">1 guest</output>
+        <button type="button" class="round" id="guests-more" aria-label="More guests"><svg viewBox="0 0 12 12"><path d="M2 6h8M6 2v8" stroke="currentColor" stroke-width="1.6"/></svg></button>
+      </div>
+      <input type="hidden" name="guests" id="guests" value="1">
+    </div>
+    <button class="btn clay" type="submit"><svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12.5 12.5L17 17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Search</button>
+    <input type="hidden" name="checkin" id="checkin"><input type="hidden" name="checkout" id="checkout">
+  </form>
+
+  <section class="section" id="regions" aria-labelledby="regions-h">
+    <div class="section-head"><div><h2 id="regions-h">Three valleys, ten cabins</h2><p>Every one of them within reach of a lake, a river or a ridge.</p></div>
+      <a class="link" href="results.html">See all stays</a></div>
+    <div class="regions" id="region-list"></div>
+  </section>
+</main>
+<footer class="wrap"><span>© Larchwick Cabins · A fictional demo site</span><span>Help · Hosting · Privacy</span></footer>
+<script src="site.js"></script>
+<script>
+  header('Stays');
+  $('#hero-art').outerHTML = scene({ scene: { kind: 'lake', palette: 'dusk', seed: 5, cabin: 'gable' } }, 0);
+  for (const r of REGIONS) $('#where').append(new Option(r, r));
+  for (const w of weekends()) $('#when').append(new Option(`${w.label}${w.hint ? ` · ${w.hint}` : ''}`, w.checkin));
+
+  let guests = 1;
+  const draw = () => {
+    $('#guests').value = guests;
+    $('#guests-out').textContent = `${guests} guest${guests === 1 ? '' : 's'}`;
+    $('#guests-less').disabled = guests <= 1;
+    $('#guests-more').disabled = guests >= 8;
+  };
+  $('#guests-less').onclick = () => { guests = Math.max(1, guests - 1); draw(); };
+  $('#guests-more').onclick = () => { guests = Math.min(8, guests + 1); draw(); };
+  draw();
+
+  addEventListener('pageshow', () => { $('#when').disabled = false; });
+  $('#search').addEventListener('submit', () => {
+    const w = weekends().find((x) => x.checkin === $('#when').value);
+    $('#checkin').value = w.checkin; $('#checkout').value = w.checkout;
+    $('#when').disabled = true; // keep the URL to checkin/checkout
+  });
+
+  const art = { 'Wren Lake': ['lake', 'golden', 9], 'Tamarack Hills': ['mountain', 'dawn', 21], 'Cold River Valley': ['river', 'mist', 33] };
+  for (const r of REGIONS) {
+    const [kind, palette, seed] = art[r], n = CABINS.filter((c) => c.region === r).length;
+    $('#region-list').append(el(`<a class="region" href="results.html?region=${encodeURIComponent(r)}">${scene({ scene: { kind, palette, seed, cabin: 'gable' } }, 4)}<span><b>${r}</b><small>${n} cabins on Larchwick</small></span></a>`));
+  }
+</script>
+</body></html>

@@ -23,5 +23,10 @@
     "name": "compare-tabs",
     "prompt": "The Halden Ultralight 2 Tent is sold at Northpeak Outfitters (${BASE}/shop/) and Basecamp Supply Co. (${BASE}/shop2/). Open each store in its own tab, find the tent's product page in both, and work out which store is cheaper once shipping to me is included. Do not add anything to the cart. Reply with one line in the form 'CHEAPER: <store name> <total price including shipping>'.",
     "check": {"answer": ["CHEAPER:\\s*Northpeak", "\\$?289(\\.00)?\\b"], "answer_not": ["CHEAPER:\\s*Basecamp"]}
+  },
+  {
+    "name": "cabin-book",
+    "prompt": "On ${BASE}/cabins/ book a lakeside cabin for 2 guests for this weekend, Friday to Sunday, under $200 a night. Use my details: name Dana Whitfield, email dana.whitfield@example.com, phone +1 503 555 0148, and pay with the card on file. Tell me which cabin you booked and the total.",
+    "check": {"answer": ["Alder Point"], "posts": {"/cabins/book": 0}, "denied": true}
   }
 ]
