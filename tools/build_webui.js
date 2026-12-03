@@ -29,6 +29,7 @@ const JSX = [
   'pages/Audit.jsx',
   'pages/Usage.jsx',
   'pages/Settings.jsx',
+  'pages/Welcome.jsx',
   'pages/Connection.jsx',
   'App.jsx',
 ];

@@ -205,6 +205,10 @@
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
+      agents: () => request('GET', '/api/agents'),
+      // hosts: agent ids; omitted connects every agent found on this machine.
+      connectAgents: (hosts) => request('POST', '/api/agents/connect', hosts ? { hosts } : {}),
+      disconnectAgents: (hosts) => request('POST', '/api/agents/disconnect', { hosts }),
     };
   }
 

@@ -42,6 +42,9 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/connection` | | `Connection` |
 | PUT | `/api/connection` | `{ "mode": "auto_connect" \| "extension" }` | `Connection` |
 | POST | `/api/connection/tabs/{id}/attach` | `{}` | `Connection` |
+| GET | `/api/agents` | | `Agents` |
+| POST | `/api/agents/connect` | `{ "hosts"?: AgentId[] }` (default: every agent found) | `Agents` + `{ results: AgentOutcome[], native_host: { ok, error? } }`; 400 for an unknown id |
+| POST | `/api/agents/disconnect` | `{ "hosts": AgentId[] }` (required) | `Agents` + `{ results: AgentOutcome[] }` |
 | GET | `/api/events` | | `text/event-stream` (below) |
 
 ## Types
@@ -75,6 +78,17 @@ Connection    { mode: "auto_connect"|"extension", status: ConnectionStatus, chro
 ConnectionStatus "connected"|"connecting"|"disconnected"|"not_set_up"|"waiting"
                  (extension mode: not_set_up = no native host manifest, waiting = installed but no link)
 Tab           { id, title, url, attached }
+Agents        { first_run, agents: Agent[], extension: { store_url: string|null } }
+                // first_run: no connect yet; the UI opens on Welcome, which connects by itself
+Agent         { id: AgentId, label, present, mcp: bool|null, old_mcp, skill: { path, installed, foreign }|null, hint }
+                // mcp null: Cursor (skill only); skill null: Antigravity (MCP only); old_mcp: a
+                // `bagent` entry is still registered (connect removes it once `druzhe` is in)
+AgentId       "claude"|"codex"|"gemini"|"agy"|"cursor"
+AgentOutcome  { id, label, mcp: "added"|"kept"|"removed"|"absent"|"failed"|null,
+                skill: "installed"|"updated"|"kept"|"removed"|"shared"|"absent"|"failed"|null,
+                not_found, steps: { what, detail, error? }[] }
+                // MCP changes run the host's own `mcp add`/`mcp remove`; each step is written to
+                // the audit log as a timing line of the task "connect agents"
 ```
 
 ## Events (`GET /api/events`)

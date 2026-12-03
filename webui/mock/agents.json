@@ -1,0 +1,11 @@
+{
+  "first_run": true,
+  "agents": [
+    {"id": "claude", "label": "Claude Code", "present": true, "mcp": false, "old_mcp": false, "skill": {"path": "/Users/you/.claude/skills/druzhe", "installed": false, "foreign": false}, "hint": "install Claude Code so `claude` is on your PATH, then connect again"},
+    {"id": "codex", "label": "Codex", "present": true, "mcp": false, "old_mcp": false, "skill": {"path": "/Users/you/.agents/skills/druzhe", "installed": false, "foreign": false}, "hint": "install Codex so `codex` is on your PATH, then connect again"},
+    {"id": "gemini", "label": "Gemini CLI", "present": true, "mcp": false, "old_mcp": true, "skill": {"path": "/Users/you/.agents/skills/druzhe", "installed": false, "foreign": false}, "hint": "install Gemini CLI so `gemini` is on your PATH, then connect again"},
+    {"id": "agy", "label": "Antigravity (agy)", "present": false, "mcp": false, "old_mcp": false, "skill": null, "hint": "install Antigravity (agy) so `agy` is on your PATH, then connect again"},
+    {"id": "cursor", "label": "Cursor", "present": false, "mcp": null, "old_mcp": false, "skill": {"path": "/Users/you/.cursor/skills/druzhe", "installed": false, "foreign": false}, "hint": "open Cursor once, then connect again"}
+  ],
+  "extension": {"store_url": null}
+}

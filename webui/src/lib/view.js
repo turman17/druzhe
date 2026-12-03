@@ -279,10 +279,45 @@
     }
   }
 
+  // An agent row on the Welcome and Connection pages (GET /api/agents): 'not_found' (not on
+  // this machine), 'connected' (MCP server and skill in place), else 'not_connected'.
+  function agentState(a) {
+    if (!a.present) return 'not_found';
+    if (a.mcp !== false && (!a.skill || a.skill.installed)) return 'connected';
+    return 'not_connected';
+  }
+
+  // What Druzhe gives the agent: "MCP · skill", "MCP" (Antigravity) or "skill" (Cursor).
+  function agentParts(a) {
+    return [a.mcp !== null && 'MCP', a.skill && 'skill'].filter(Boolean).join(' · ');
+  }
+
+  // The Welcome page headline state from the agents list: 'connecting' while a connect runs,
+  // 'none_found', 'connected' (every agent found is connected), 'partial' or 'not_connected'.
+  function welcomeState(agents, busy) {
+    if (busy) return 'connecting';
+    const found = (agents || []).filter((a) => a.present);
+    if (!found.length) return 'none_found';
+    const n = found.filter((a) => agentState(a) === 'connected').length;
+    if (n === found.length) return 'connected';
+    return n ? 'partial' : 'not_connected';
+  }
+
+  // The first error per agent id in a connect/disconnect response's `results`.
+  function agentErrors(results) {
+    const out = {};
+    for (const r of results || []) {
+      const s = (r.steps || []).find((x) => x.error);
+      if (s) out[r.id] = s.error;
+    }
+    return out;
+  }
+
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
     sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
+    agentState, agentParts, welcomeState, agentErrors,
   };
 });

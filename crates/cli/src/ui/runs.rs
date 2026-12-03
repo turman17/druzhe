@@ -357,6 +357,25 @@ impl Runs {
         id
     }
 
+    /// Ends every open run of task `key` (e.g. setup steps, which have no run of their own).
+    pub fn finish_task(
+        &mut self,
+        key: &str,
+        status: RunStatus,
+        error: Option<String>,
+        now_ms: u64,
+    ) {
+        for r in self.runs.iter_mut().filter(|r| r.key == key) {
+            if r.is_open(now_ms) {
+                r.end = Some(End {
+                    at_ms: now_ms,
+                    status,
+                    error: error.clone(),
+                });
+            }
+        }
+    }
+
     /// Ends a run; false if it is unknown or already ended.
     pub fn finish(
         &mut self,

@@ -281,11 +281,46 @@
     }
   }
 
+  // An agent row on the Welcome and Connection pages (GET /api/agents): 'not_found' (not on
+  // this machine), 'connected' (MCP server and skill in place), else 'not_connected'.
+  function agentState(a) {
+    if (!a.present) return 'not_found';
+    if (a.mcp !== false && (!a.skill || a.skill.installed)) return 'connected';
+    return 'not_connected';
+  }
+
+  // What Druzhe gives the agent: "MCP · skill", "MCP" (Antigravity) or "skill" (Cursor).
+  function agentParts(a) {
+    return [a.mcp !== null && 'MCP', a.skill && 'skill'].filter(Boolean).join(' · ');
+  }
+
+  // The Welcome page headline state from the agents list: 'connecting' while a connect runs,
+  // 'none_found', 'connected' (every agent found is connected), 'partial' or 'not_connected'.
+  function welcomeState(agents, busy) {
+    if (busy) return 'connecting';
+    const found = (agents || []).filter((a) => a.present);
+    if (!found.length) return 'none_found';
+    const n = found.filter((a) => agentState(a) === 'connected').length;
+    if (n === found.length) return 'connected';
+    return n ? 'partial' : 'not_connected';
+  }
+
+  // The first error per agent id in a connect/disconnect response's `results`.
+  function agentErrors(results) {
+    const out = {};
+    for (const r of results || []) {
+      const s = (r.steps || []).find((x) => x.error);
+      if (s) out[r.id] = s.error;
+    }
+    return out;
+  }
+
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
     sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
+    agentState, agentParts, welcomeState, agentErrors,
   };
 });
 
@@ -497,6 +532,10 @@
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
+      agents: () => request('GET', '/api/agents'),
+      // hosts: agent ids; omitted connects every agent found on this machine.
+      connectAgents: (hosts) => request('POST', '/api/agents/connect', hosts ? { hosts } : {}),
+      disconnectAgents: (hosts) => request('POST', '/api/agents/disconnect', { hosts }),
     };
   }
 
@@ -772,6 +811,24 @@
         const next = { ...c, tabs: c.tabs.map((t) => ({ ...t, attached: String(t.id) === m[1] })) };
         emit('connection', next);
         return json(200, next);
+      }],
+      ['GET', /^\/api\/agents$/, () => json(200, s.agents)],
+      // Connects what it's asked (default: every agent found), like the server with stub hosts.
+      ['POST', /^\/api\/agents\/(connect|disconnect)$/, (m, q, body) => {
+        const on = m[1] === 'connect';
+        const ids = (body && body.hosts) || (on ? s.agents.agents.filter((a) => a.present).map((a) => a.id) : null);
+        if (!ids || !ids.length) return err(400, 'name the agents to disconnect in `hosts`');
+        const bad = ids.find((id) => !s.agents.agents.some((a) => a.id === id));
+        if (bad) return err(400, `unknown agent "${bad}"`);
+        const results = [];
+        s.agents.agents = s.agents.agents.map((a) => {
+          if (!ids.includes(a.id)) return a;
+          results.push({ id: a.id, label: a.label, not_found: !a.present, steps: [] });
+          if (!a.present) return a;
+          return { ...a, mcp: a.mcp === null ? null : on, old_mcp: false, skill: a.skill && { ...a.skill, installed: on } };
+        });
+        if (on) s.agents.first_run = false;
+        return json(200, { ...s.agents, results });
       }],
     ];
 
@@ -3285,9 +3342,358 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 })();
 })();
 
+/* ---- pages/Welcome.jsx ---- */
+(function () {
+/* Welcome: the first run. Connects every coding agent found (MCP server + Druzhe skill) by itself,
+   then shows "Connected to your agents" and the extension. AgentsCard is reused by Connection. */
+(function () {
+  const {
+    Button,
+    Badge,
+    Card,
+    Empty,
+    ErrorLine
+  } = window.BA.ui;
+  const {
+    agentState,
+    agentParts,
+    welcomeState,
+    agentErrors
+  } = window.BA.view;
+
+  // Agents state from /api/agents; with autoConnect, connects them once on the first run.
+  function useAgents(api, toast, autoConnect) {
+    const [view, setView] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
+    const [errors, setErrors] = React.useState({});
+    const [error, setError] = React.useState(null);
+    const change = React.useCallback(async call => {
+      setBusy(true);
+      try {
+        const r = await call();
+        setView(r);
+        setErrors(agentErrors(r.results));
+      } catch (e) {
+        toast(e.message, 'danger');
+      }
+      setBusy(false);
+    }, [toast]);
+    const load = React.useCallback(async () => {
+      setError(null);
+      try {
+        const v = await api.agents();
+        setView(v);
+        if (autoConnect && v.first_run) await change(() => api.connectAgents());
+      } catch (e) {
+        setError(e);
+      }
+    }, [api, autoConnect, change]);
+    React.useEffect(() => {
+      load();
+    }, [load]);
+    return {
+      view,
+      busy,
+      errors,
+      error,
+      reload: load,
+      connect: ids => change(() => api.connectAgents(ids)),
+      disconnect: ids => change(() => api.disconnectAgents(ids))
+    };
+  }
+  function Mark({
+    state
+  }) {
+    if (state === 'connected') {
+      return /*#__PURE__*/React.createElement("svg", {
+        className: "ba-agent-mark",
+        "data-state": state,
+        width: "22",
+        height: "22",
+        viewBox: "0 0 22 22",
+        "aria-label": "connected"
+      }, /*#__PURE__*/React.createElement("circle", {
+        cx: "11",
+        cy: "11",
+        r: "10",
+        fill: "var(--teal-dim)",
+        stroke: "var(--accent)",
+        strokeWidth: "1.5"
+      }), /*#__PURE__*/React.createElement("path", {
+        d: "M6.5 11.5l3 3 6-6.5",
+        fill: "none",
+        stroke: "var(--accent)",
+        strokeWidth: "2",
+        strokeLinecap: "round",
+        strokeLinejoin: "round"
+      }));
+    }
+    return /*#__PURE__*/React.createElement("svg", {
+      className: "ba-agent-mark",
+      "data-state": state,
+      width: "22",
+      height: "22",
+      viewBox: "0 0 22 22",
+      "aria-label": state.replace('_', ' ')
+    }, /*#__PURE__*/React.createElement("circle", {
+      cx: "11",
+      cy: "11",
+      r: "10",
+      fill: "none",
+      stroke: state === 'not_found' ? 'var(--border-hairline)' : 'var(--warn)',
+      strokeWidth: "1.5",
+      strokeDasharray: state === 'not_found' ? '3 3' : undefined
+    }));
+  }
+  function AgentRow({
+    a,
+    i,
+    busy,
+    error,
+    onConnect,
+    onDisconnect
+  }) {
+    const state = agentState(a);
+    const dim = state === 'not_found';
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-agent-row",
+      style: {
+        display: 'flex',
+        gap: 12,
+        alignItems: 'center',
+        padding: '11px 16px',
+        borderTop: i ? '1px solid var(--border-faint)' : 0
+      }
+    }, /*#__PURE__*/React.createElement(Mark, {
+      state: state
+    }), /*#__PURE__*/React.createElement("div", {
+      style: {
+        minWidth: 0,
+        flex: 1
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 'var(--fs-sm)',
+        fontWeight: 600,
+        color: dim ? 'var(--text-lo)' : 'var(--text-hi)'
+      }
+    }, a.label), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--text-lo)'
+      }
+    }, state === 'connected' && /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        color: 'var(--accent)'
+      }
+    }, agentParts(a)), state === 'not_connected' && /*#__PURE__*/React.createElement("span", null, "not connected \xB7 gets ", agentParts(a)), state === 'not_found' && /*#__PURE__*/React.createElement("span", null, "not found \u2014 ", a.hint)), a.skill && a.skill.foreign && /*#__PURE__*/React.createElement("div", {
+      className: "ba-hint",
+      style: {
+        color: 'var(--warn)'
+      }
+    }, "a ", /*#__PURE__*/React.createElement("code", null, "druzhe"), " skill Druzhe didn't write is in ", /*#__PURE__*/React.createElement("code", null, a.skill.path), "; left alone"), a.old_mcp && /*#__PURE__*/React.createElement("div", {
+      className: "ba-hint",
+      style: {
+        color: 'var(--warn)'
+      }
+    }, "still lists the old ", /*#__PURE__*/React.createElement("code", null, "bagent"), " server; Connect removes it"), error && /*#__PURE__*/React.createElement("div", {
+      className: "ba-hint",
+      style: {
+        color: 'var(--danger)',
+        overflowWrap: 'anywhere'
+      }
+    }, error)), state === 'connected' && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      disabled: busy,
+      onClick: () => onDisconnect([a.id])
+    }, "Disconnect"), state === 'not_connected' && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "primary",
+      disabled: busy,
+      onClick: () => onConnect([a.id])
+    }, "Connect"));
+  }
+  function AgentsCard({
+    agents
+  }) {
+    const {
+      view,
+      busy,
+      errors,
+      error,
+      reload,
+      connect,
+      disconnect
+    } = agents;
+    const list = view ? view.agents : [];
+    const waiting = list.filter(a => agentState(a) === 'not_connected');
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Agents",
+      meta: view ? `${list.filter(a => agentState(a) === 'connected').length} connected` : '',
+      pad: false,
+      actions: waiting.length > 1 && /*#__PURE__*/React.createElement(Button, {
+        size: "sm",
+        disabled: busy,
+        onClick: () => connect(waiting.map(a => a.id))
+      }, "Connect all")
+    }, error ? /*#__PURE__*/React.createElement("div", {
+      className: "ba-card-body"
+    }, /*#__PURE__*/React.createElement(ErrorLine, {
+      error: error,
+      onRetry: reload
+    })) : !view ? /*#__PURE__*/React.createElement(Empty, null, "looking for agents\u2026") : list.map((a, i) => /*#__PURE__*/React.createElement(AgentRow, {
+      key: a.id,
+      a: a,
+      i: i,
+      busy: busy,
+      error: errors[a.id],
+      onConnect: connect,
+      onDisconnect: disconnect
+    })));
+  }
+  function ExtensionCard({
+    connection,
+    storeUrl
+  }) {
+    const ext = connection && connection.extension || {};
+    const linked = !!ext.connected;
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Chrome extension",
+      actions: /*#__PURE__*/React.createElement(Badge, {
+        tone: linked ? 'ok' : 'warn'
+      }, linked ? 'Linked' : 'Not linked')
+    }, linked ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 'var(--fs-sm)',
+        color: 'var(--text-mid)'
+      }
+    }, "Druzhe works in your own Chrome, with your logins", ext.version ? /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        color: 'var(--text-lo)'
+      }
+    }, " \xB7 v", ext.version) : null, ".") : /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid",
+      style: {
+        gap: 10
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 'var(--fs-sm)',
+        color: 'var(--text-mid)'
+      }
+    }, "Add the extension so your agents can work in your own Chrome, with your logins."), storeUrl ? /*#__PURE__*/React.createElement("a", {
+      className: "ba-btn primary",
+      href: storeUrl,
+      target: "_blank",
+      rel: "noreferrer",
+      style: {
+        justifySelf: 'start'
+      }
+    }, "Add to Chrome") : /*#__PURE__*/React.createElement("ol", {
+      style: {
+        margin: 0,
+        paddingLeft: 20,
+        fontSize: 'var(--fs-sm)',
+        color: 'var(--text-mid)',
+        display: 'grid',
+        gap: 4
+      }
+    }, /*#__PURE__*/React.createElement("li", null, "Open ", /*#__PURE__*/React.createElement("code", null, "chrome://extensions"), " and turn on Developer mode."), /*#__PURE__*/React.createElement("li", null, "Click Load unpacked and pick the Druzhe extension folder (", /*#__PURE__*/React.createElement("code", null, "extension/dist"), ")."), /*#__PURE__*/React.createElement("li", null, "Click the Druzhe icon in Chrome; this card turns Linked.")), ext.host_installed === false && /*#__PURE__*/React.createElement("div", {
+      className: "ba-hint",
+      style: {
+        color: 'var(--warn)'
+      }
+    }, "the native host isn't installed yet: run ", /*#__PURE__*/React.createElement("code", null, "druzhe connect"))));
+  }
+  const HEAD = {
+    connecting: ['Connecting your agents…', 'adding the Druzhe MCP server and skill to each agent on this machine'],
+    connected: ['Connected to your agents', 'each one has the Druzhe MCP server and skill; ask it to do a task in a website'],
+    partial: ['Connected to some of your agents', 'the rest need a look below'],
+    not_connected: ["Your agents aren't connected yet", 'connect them below'],
+    none_found: ['No coding agents found', 'install Claude Code, Codex, Gemini CLI or Antigravity, then connect it here']
+  };
+  function Welcome({
+    api,
+    live,
+    go,
+    toast
+  }) {
+    const agents = useAgents(api, toast, true);
+    const state = agents.view ? welcomeState(agents.view.agents, agents.busy) : 'connecting';
+    const [title, sub] = HEAD[state];
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-page"
+    }, /*#__PURE__*/React.createElement("header", {
+      className: "ba-welcome",
+      "data-state": state,
+      style: {
+        display: 'grid',
+        gap: 6,
+        padding: '8px 0 20px'
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "mono",
+      style: {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--accent)',
+        letterSpacing: '0.08em',
+        textTransform: 'uppercase'
+      }
+    }, "Welcome to Druzhe"), /*#__PURE__*/React.createElement("h1", {
+      style: {
+        margin: 0,
+        fontFamily: 'var(--font-display)',
+        fontSize: 30,
+        fontWeight: 600,
+        letterSpacing: '-0.02em',
+        color: 'var(--text-hi)'
+      }
+    }, title), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 'var(--fs-sm)',
+        color: 'var(--text-mid)'
+      }
+    }, sub)), /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid",
+      style: {
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))',
+        alignItems: 'start'
+      }
+    }, /*#__PURE__*/React.createElement(AgentsCard, {
+      agents: agents
+    }), /*#__PURE__*/React.createElement(ExtensionCard, {
+      connection: live.connection,
+      storeUrl: agents.view && agents.view.extension.store_url
+    })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        marginTop: 20
+      }
+    }, /*#__PURE__*/React.createElement(Button, {
+      variant: "primary",
+      disabled: state === 'connecting',
+      onClick: () => go('live')
+    }, "Open the dashboard")));
+  }
+  window.BA.ui = Object.assign(window.BA.ui, {
+    useAgents,
+    AgentsCard,
+    ExtensionCard
+  });
+  window.BA.pages = Object.assign(window.BA.pages || {}, {
+    Welcome
+  });
+})();
+})();
+
 /* ---- pages/Connection.jsx ---- */
 (function () {
-/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup. */
+/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup,
+   and the coding agents Druzhe is connected to (the Welcome page's card). */
 (function () {
   const {
     Button,
@@ -3298,7 +3704,9 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     Input,
     Seg,
     Empty,
-    PageHead
+    PageHead,
+    useAgents,
+    AgentsCard
   } = window.BA.ui;
   const {
     fmtAgo
@@ -3394,11 +3802,14 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
   }) {
     const c = live.connection;
     const [busy, setBusy] = React.useState(false);
+    const agents = useAgents(api, toast, false);
     if (!c) return /*#__PURE__*/React.createElement("div", {
       className: "ba-page"
     }, /*#__PURE__*/React.createElement(PageHead, {
       title: "Connection"
-    }), /*#__PURE__*/React.createElement(Empty, null, "no connection info yet"));
+    }), /*#__PURE__*/React.createElement(Empty, null, "no connection info yet"), /*#__PURE__*/React.createElement(AgentsCard, {
+      agents: agents
+    }));
     const setMode = async mode => {
       if (mode === c.mode) return;
       setBusy(true);
@@ -3429,7 +3840,9 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
         gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))',
         alignItems: 'start'
       }
-    }, /*#__PURE__*/React.createElement(Card, {
+    }, /*#__PURE__*/React.createElement(AgentsCard, {
+      agents: agents
+    }), /*#__PURE__*/React.createElement(Card, {
       title: "Chrome mode",
       actions: /*#__PURE__*/React.createElement(Seg, {
         value: c.mode,
@@ -3585,6 +3998,14 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     label: 'Connection',
     glyph: '⇄',
     C: P.Connection
+  },
+  // Not in the nav: the first run opens it (GET /api/agents `first_run`).
+  {
+    id: 'welcome',
+    label: 'Welcome',
+    glyph: '✦',
+    C: P.Welcome,
+    hidden: true
   }];
   function store(kind) {
     try {
@@ -3708,6 +4129,14 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       return () => sub.close();
     }, [api, loadLive]);
 
+    // The first run opens on Welcome, which connects the agents; an explicit ?page= wins.
+    React.useEffect(() => {
+      if (link === 'notoken' || new URLSearchParams(location.search).get('page')) return;
+      api.agents().then(v => {
+        if (v.first_run) go('welcome');
+      }, () => {});
+    }, [api]);
+
     // A run_status for a run we don't hold means a new run started: fetch it.
     React.useEffect(() => {
       if (!live.stale) return;
@@ -3778,7 +4207,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
         fontSize: 16,
         letterSpacing: '-0.02em'
       }
-    }, "Druzhe")), PAGES.map(p => /*#__PURE__*/React.createElement("button", {
+    }, "Druzhe")), PAGES.filter(p => !p.hidden).map(p => /*#__PURE__*/React.createElement("button", {
       key: p.id,
       type: "button",
       className: "ba-nav-item",

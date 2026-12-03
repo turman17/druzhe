@@ -1363,3 +1363,99 @@ async fn host_steps_show_how_long_they_took() {
     assert_eq!(steps[0]["duration_ms"], 120);
     assert_eq!(steps[1]["duration_ms"], 450);
 }
+
+#[tokio::test]
+async fn agents_connect_and_disconnect_against_a_fake_home() {
+    use crate::setup::Host;
+    let e = env("ui-agents").await;
+    // No env yet: the routes refuse rather than read this machine's configs.
+    let (s, _) = call(&e.app, "GET", "/api/agents", None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    let fake = crate::agents::tests::fake_home(
+        "ui-agents-home",
+        &[Host::Claude, Host::Codex, Host::Gemini],
+    );
+    *lock(&e.ui.agent_env) = Some(fake.clone());
+
+    let v = get_ok(&e.app, "/api/agents").await;
+    assert_eq!(v["first_run"], true);
+    let ids: Vec<_> = v["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            json!("claude"),
+            json!("codex"),
+            json!("gemini"),
+            json!("agy"),
+            json!("cursor")
+        ]
+    );
+    assert_eq!(v["agents"][0]["present"], true);
+    assert_eq!(v["agents"][0]["mcp"], false);
+    assert_eq!(v["agents"][3]["present"], false);
+    same_shape(&v, &mock("agents"), "Agents");
+
+    let (s, v) = call(&e.app, "POST", "/api/agents/connect", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["first_run"], false);
+    let results = v["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "only the present agents: {v}");
+    assert!(results.iter().all(|r| r["mcp"] == "added"), "{v}");
+    // No browser profile in the fake home: reported, not fatal.
+    assert_eq!(v["native_host"]["ok"], false);
+    for a in &v["agents"].as_array().unwrap()[..3] {
+        assert_eq!(a["mcp"], true, "{a}");
+        assert_eq!(a["skill"]["installed"], true, "{a}");
+    }
+    assert!(fake.home.join(".claude/skills/druzhe/SKILL.md").is_file());
+    assert!(fake.home.join(".agents/skills/druzhe/SKILL.md").is_file());
+    let audit = std::fs::read_to_string(e.paths.audit_log()).unwrap();
+    assert_eq!(
+        audit.matches("\"task_id\":\"connect agents\"").count(),
+        5,
+        "{audit}"
+    );
+    let runs = get_ok(&e.app, "/api/runs").await;
+    let setup = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["task"] == "connect agents");
+    assert_eq!(setup.unwrap()["status"], "done", "{runs}");
+
+    let (s, _) = call(&e.app, "POST", "/api/agents/disconnect", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "disconnect names its agents");
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        "/api/agents/connect",
+        Some(json!({"hosts": ["nope"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/api/agents/disconnect",
+        Some(json!({"hosts": ["claude", "codex", "gemini"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["mcp"] == "removed"),
+        "{v}"
+    );
+    assert!(!fake.home.join(".claude/skills/druzhe").exists());
+    assert!(!fake.home.join(".agents/skills/druzhe").exists());
+    // Onboarding happened once: no Welcome again.
+    assert_eq!(get_ok(&e.app, "/api/agents").await["first_run"], false);
+}

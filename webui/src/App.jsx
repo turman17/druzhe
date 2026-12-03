@@ -13,6 +13,8 @@
     { id: 'usage', label: 'Usage', glyph: '$', C: P.Usage },
     { id: 'settings', label: 'Settings', glyph: '⚙', C: P.Settings },
     { id: 'connection', label: 'Connection', glyph: '⇄', C: P.Connection },
+    // Not in the nav: the first run opens it (GET /api/agents `first_run`).
+    { id: 'welcome', label: 'Welcome', glyph: '✦', C: P.Welcome, hidden: true },
   ];
 
   function store(kind) {
@@ -104,6 +106,12 @@
       return () => sub.close();
     }, [api, loadLive]);
 
+    // The first run opens on Welcome, which connects the agents; an explicit ?page= wins.
+    React.useEffect(() => {
+      if (link === 'notoken' || new URLSearchParams(location.search).get('page')) return;
+      api.agents().then((v) => { if (v.first_run) go('welcome'); }, () => {});
+    }, [api]);
+
     // A run_status for a run we don't hold means a new run started: fetch it.
     React.useEffect(() => {
       if (!live.stale) return;
@@ -133,7 +141,7 @@
             </svg>
             <span style={{ fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 16, letterSpacing: '-0.02em' }}>Druzhe</span>
           </div>
-          {PAGES.map((p) => (
+          {PAGES.filter((p) => !p.hidden).map((p) => (
             <button key={p.id} type="button" className="ba-nav-item" aria-current={p.id === route.page ? 'page' : undefined} onClick={() => go(p.id)}>
               <span className="glyph" aria-hidden="true">{p.glyph}</span>{p.label}
               {p.id === 'confirm' && pending > 0 && <span className="count" style={{ color: 'var(--warn)' }}>{pending}</span>}

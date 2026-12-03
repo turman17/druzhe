@@ -267,6 +267,24 @@
         emit('connection', next);
         return json(200, next);
       }],
+      ['GET', /^\/api\/agents$/, () => json(200, s.agents)],
+      // Connects what it's asked (default: every agent found), like the server with stub hosts.
+      ['POST', /^\/api\/agents\/(connect|disconnect)$/, (m, q, body) => {
+        const on = m[1] === 'connect';
+        const ids = (body && body.hosts) || (on ? s.agents.agents.filter((a) => a.present).map((a) => a.id) : null);
+        if (!ids || !ids.length) return err(400, 'name the agents to disconnect in `hosts`');
+        const bad = ids.find((id) => !s.agents.agents.some((a) => a.id === id));
+        if (bad) return err(400, `unknown agent "${bad}"`);
+        const results = [];
+        s.agents.agents = s.agents.agents.map((a) => {
+          if (!ids.includes(a.id)) return a;
+          results.push({ id: a.id, label: a.label, not_found: !a.present, steps: [] });
+          if (!a.present) return a;
+          return { ...a, mcp: a.mcp === null ? null : on, old_mcp: false, skill: a.skill && { ...a.skill, installed: on } };
+        });
+        if (on) s.agents.first_run = false;
+        return json(200, { ...s.agents, results });
+      }],
     ];
 
     return async function mockFetch(url, init) {
