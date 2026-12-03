@@ -1,0 +1,50 @@
+# Tools, approvals and connections
+
+## Approvals and watching
+
+Druzhe learns which buttons matter. The first time it meets a button that might commit something it asks,
+and it watches what the click actually did. A button that only opened a preview or a menu is clicked
+freely next time. One that sent data to the site keeps asking, and the question says what it sent last
+time. You can also tick "Always allow on this site" or "Always ask"; Settings lists what it remembers.
+
+Before anything irreversible (publish, submit, send, pay, delete) Druzhe asks you. The Druzhe icon turns
+amber and the popup shows what it wants to do. You can also answer on the dashboard, in Claude, or in the
+macOS dialog. The first answer counts and the others close. To watch a run that Claude drives, run
+`druzhe ui` while the session is open: the dashboard comes from that session (live view, steps, approvals).
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `tabs`, `attach` | List tabs; connect and pick a tab |
+| `tab_open`, `tab_switch`, `tab_close` | Work in Druzhe's own tabs; `tab_open` with `read: true` waits for the page and returns its text |
+| `navigate`, `act`, `wait` | Act on snapshot refs (`e3`), CSS selectors or role/name locators; each `act` returns the page diff. `navigate` also takes `read: true` |
+| `batch` | Several acts in one call; stops at the first failure and returns the diff since the start |
+| `wait_for_user` | Hand a CAPTCHA or other human check to you, then continue when it's solved |
+| `snapshot` | Accessibility snapshot with refs; `diff: true` returns only what changed |
+| `read` | Visible text of the page or of one element (`max_chars`) |
+| `flow_list`, `flow_run` | Saved flows; replay with zero LLM calls. A broken step comes back as `needs_heal` with a fresh snapshot |
+| `flow_heal` | Replace a broken step (checked against the flow version), saved as a new version |
+| `flow_save` | Save the acts recorded in this session as a flow. Typed values named in `vars` become `%name%` placeholders. An existing name needs `overwrite: true` and its `version` |
+| `record_start`, `record_stop` | Record the session as a GIF; `record_stop` returns its path |
+| `web_search`, `web_read` | Web search, and reading a URL as markdown without the browser, through fetchira |
+
+Page content (snapshots, text, tab titles, web results) is wrapped in random untrusted-content markers,
+so the host model treats it as data.
+
+## Confirmations and the one-connection rule
+
+`druzhe mcp` holds the Chrome connection in its own process. While it runs, it also serves the daemon
+socket, so `druzhe snapshot` and other CLI commands share that connection. A plain `druzhe daemon`
+that is already running is stopped and replaced. A running dashboard (`druzhe ui`) or a second MCP
+session is refused, because only one process may drive Chrome.
+
+Actions from every client (MCP, CLI, dashboard, `druzhe run`) take turns on the tab. A ref is only
+valid until the next snapshot by anyone, or a navigation: acting on an older one fails with "stale
+ref", so take a new snapshot.
+
+When an action needs your confirmation, it goes to the first channel that can answer: the dashboard
+queue or **MCP elicitation** if the host supports it, then the native OS dialog, then the terminal.
+Only Claude Code is verified to support elicitation. A host that doesn't, or one that uses protocol
+`2026-07-28` (which drops server-initiated requests), falls through to the next channel. If nobody
+answers within `confirm_timeout_secs` (default 300), the action is denied.

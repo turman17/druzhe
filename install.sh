@@ -122,7 +122,7 @@ build_from_source() {
   STAGED_DIR="$IN_REPO/target/release"
 }
 
-install_one() {
+stage_one() {
   name="$1"
   [ -f "$STAGED_DIR/$name" ] || return 0
   tmpbin="$BIN_DST/.$name.new.$$"
@@ -135,19 +135,28 @@ install_one() {
   fi
   if ! "$tmpbin" --version >/dev/null 2>&1; then
     echo "    new $name failed to start on this system; keeping existing installation" >&2
-    rm -f "$tmpbin"
+    rm -f "$BIN_DST/.druzhe.new.$$" "$BIN_DST/.bagent.new.$$"
     exit 1
   fi
-  # Atomic replace via rename within the same dir: a running daemon keeps the old inode,
-  # new spawns get the new binary.
+}
+
+# Atomic replace via rename within the same dir: a running daemon keeps the old inode,
+# new spawns get the new binary.
+commit_one() {
+  name="$1"
+  tmpbin="$BIN_DST/.$name.new.$$"
+  [ -f "$tmpbin" ] || return 0
   mv -f "$tmpbin" "$BIN_DST/$name"
   echo "==> installed binary: $BIN_DST/$name"
 }
 
 install_binaries() {
   mkdir -p "$BIN_DST"
-  install_one druzhe
-  install_one bagent
+  # Check both before replacing either, so a failed check never leaves a mixed install.
+  stage_one druzhe
+  stage_one bagent
+  commit_one druzhe
+  commit_one bagent
 }
 
 triple="$(target_triple)"
@@ -167,6 +176,15 @@ case ":$PATH:" in
   *":$BIN_DST:"*) ;;
   *) echo "    not on PATH yet:     export PATH=\"$BIN_DST:\$PATH\"" ;;
 esac
+# Like a first run of `druzhe` by hand: in a real terminal, open the dashboard, which connects the
+# agents it finds (Claude Code, Codex, Gemini CLI, Antigravity) and shows the result. When this
+# script is piped into sh its stdin is the script itself, so the dashboard gets the terminal.
 echo
-echo "Next, connect Druzhe to your host apps and Chrome:"
-echo "    $BIN_DST/druzhe connect"
+if [ -t 1 ] && [ -r /dev/tty ] && [ "${DRUZHE_NO_UI:-}" != "1" ]; then
+  echo "==> opening the Druzhe dashboard to connect your agents…"
+  "$BIN_DST/druzhe" </dev/tty
+else
+  echo "Next, connect Druzhe to your agents and Chrome:"
+  echo "    $BIN_DST/druzhe                  # opens the dashboard and connects them"
+  echo "    $BIN_DST/druzhe connect --yes    # the same, headless"
+fi

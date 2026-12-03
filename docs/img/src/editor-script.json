@@ -1,9 +1,0 @@
-[{"tool": "plan", "args": {"steps": ["Title the story", "Write the story", "Open the publish preview", "Add the topic rust", "Add the topic browsers", "Add the topic agents", "Publish it"]}},
- {"tool": "fill", "args": {"ref": "@Title", "value": "Notes from a browser agent"}},
- {"tool": "type", "args": {"ref": "@Story body", "text": "Druzhe works in your own Chrome and asks before anything it cannot undo."}},
- {"tool": "click", "args": {"ref": "@Publish"}},
- {"tool": "type", "args": {"ref": "@Add a topic", "text": "rust,"}},
- {"tool": "type", "args": {"ref": "@Add a topic", "text": "browsers,"}},
- {"tool": "type", "args": {"ref": "@Add a topic", "text": "agents,"}},
- {"tool": "click", "args": {"ref": "@Publish now"}}
-]

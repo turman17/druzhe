@@ -1,0 +1,32 @@
+# CLI
+
+```sh
+druzhe [--json] daemon                     # run the daemon in the foreground
+druzhe mcp                                 # MCP server on stdio (see above)
+druzhe ui [--port N] [--no-open]           # daemon plus the local dashboard; prints its URL
+druzhe status | stop                       # daemon and connection status; stop the daemon
+druzhe attach [--ws URL | --port N | --user-data-dir DIR | --extension] [--tab ID]
+druzhe tabs
+druzhe setup                               # install the native messaging host for the extension
+druzhe snapshot [-i] [-c] [-s SELECTOR] [-d DEPTH]
+druzhe act click @e3                       # one guarded action: click, fill, type, select, check, upload, press, scroll, navigate, wait
+druzhe read [TARGET]                       # page text, or one ref or CSS selector
+druzhe flow list | show NAME | export NAME [-o FILE] | import FILE | delete NAME
+druzhe flow run NAME [--var k=v] [--allow ORIGIN,...]
+druzhe run TASK [--flow NAME] [--var k=v] [--allow ORIGIN,...] [--tier-top M] [--tier-cheap M] [--no-overlay] [--record]
+druzhe bench TASKS.toml [--out DIR]        # run each task N times and write a cost report (default DIR: docs/bench)
+druzhe config path | show
+```
+
+`--json` prints raw JSON responses. Most commands start the daemon on demand, so they need no setup.
+
+Uploads read only from the directories in `config.toml`, and origins are allowed by `[guard] allowlist`:
+
+```toml
+[guard]
+allowlist = ["example.com", "*.example.org"]   # empty: any http(s) origin
+upload_dirs = ["~/Documents/cv"]               # empty: refuse every upload
+```
+
+Config lives in `~/.config/browser-agent/` and data in `~/.local/share/browser-agent/`, or the
+`BAGENT_CONFIG_DIR` and `BAGENT_DATA_DIR` overrides.

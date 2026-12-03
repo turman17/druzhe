@@ -13,3 +13,11 @@ changelog_update = true
 dependencies_update = false   # heavy deps — don't `cargo update` on every release
 semver_check = false          # not a library, no API-breaking check
 pr_labels = ["release"]
+
+# Only the CLI package is released. Its tag is the plain `vX.Y.Z` that dist, install.sh
+# and the npm shim download from; the other crates are internal and never tagged.
+[[package]]
+name = "bagent"
+publish = false
+git_tag_name = "v{{ version }}"
+git_tag_enable = true

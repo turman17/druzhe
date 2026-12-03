@@ -7,17 +7,34 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 The first release, with the v2 polish: Druzhe's own name, look and installer. Not released yet.
 
 ### Added
-- Install in a minute: `brew install turman17/druzhe/druzhe`, then `druzhe connect` registers the MCP
-  server with Claude, Codex and Gemini (one confirmation each) and installs the Chrome native host.
-  `bagent` stays as an alias. Tagged releases ship macOS (arm64, x86_64) and Linux (x86_64, arm64)
-  tarballs and the rendered Homebrew formula; a Claude Code plugin manifest registers the MCP server.
+- Install in a minute: `brew install turman17/tap/druzhe`, the `install.sh` script, or
+  `npx -y druzhe`; then `druzhe connect` registers the MCP server with Claude, Codex, Gemini and
+  Antigravity (one confirmation each) and installs the Chrome native host. `bagent` stays as an
+  alias. Releases are built by cargo-dist (macOS and Linux, arm64 and x86_64) and cut by
+  release-plz; plugin manifests for Claude Code, Codex, Gemini CLI and Antigravity, and an MCP
+  Registry entry, are generated from `distribution/druzhe.json`. Nothing is published yet.
 - Approval previews: a held request shows what it would send (method, site, readable fields; profile
   values masked, passwords and tokens hidden) on the popup, side panel, dashboard and in the host.
 - Recaps: each finished task shows what was done, steps, time, tokens and cost when known, the GIF if
   recorded, and the flow it was saved as, in the side panel and on the dashboard's Recaps page.
 - Flow schedules: run a flow hourly or daily at a set time from the dashboard or the side panel; the
   daemon replays it with zero model calls and irreversible steps still wait for approval.
-- README: one-minute install, bench matrix results and the publish-safety result.
+- First run like Fetchira: `druzhe` in a terminal (and the installer at its end) opens the dashboard,
+  which connects every agent it finds (Claude Code, Codex, Gemini CLI, Antigravity) with the MCP
+  server and the Druzhe skill, installs the extension's native host, and shows "Connected to your
+  agents" with a Disconnect per agent. `druzhe connect --yes` does the same headless; piped stdin
+  still serves MCP. API: `GET /api/agents`, `POST /api/agents/connect|disconnect`.
+- The Druzhe skill (`skills/druzhe/`): when to use Druzhe over built-in browser tools and how,
+  installed into each agent's skills folder and generated into every plugin bundle.
+- README badges for releases, downloads, npm installs and stars.
+- Demo video at the top of the README (`docs/druzhe.webp`, 1080p MP4 for presentations): a real Claude
+  run on Larchwick, a new offline cabin-booking demo site (`fixtures/sites/cabins/`), cut in a
+  Remotion project (`video/`) from footage that `scripts/demo/capture.sh` records.
+- The MCP instructions name the profile keys (never their values), so a host can fill "my details"
+  without the user spelling out placeholders.
+- README rewritten short: hero, bench card, install, screenshots, a guide table and a page for
+  agents (`llms-install.md`). The long sections moved to `docs/setup.md`, `docs/tools.md`,
+  `docs/standalone.md`, `docs/cli.md` and `docs/safety.md`; added `CONTRIBUTING.md` and `SECURITY.md`.
 - Druzhe asks when a click sends data, not before it: the click runs, and the first request that
   would change something (POST, PUT, PATCH, DELETE) is held until you approve; denied, nothing is
   sent. Buttons that only change the page (a "Publish" that opens a preview, "Apply filters")
@@ -50,6 +67,10 @@ The first release, with the v2 polish: Druzhe's own name, look and installer. No
   lists the tabs Druzhe can use. `bagent setup --host claude|codex|gemini` registers the MCP server.
 
 ### Fixed
+- The on-page cursor stays on when the overlay's first install races a new tab, so it glides to every
+  filled field and to a held click.
+- A click whose hit-test lands on a `::before` or `::after` element acts on its owner instead of
+  failing with a TypeError.
 - An approved click on a covered element was reported as "may have run"; it is now "refused" (nothing ran).
 - After `bagent mcp` took over from the dashboard, the first call failed before the extension relinked.
 - In direct mode the MCP `attach{tab}` tool could pick a user tab without `[chrome] any_tab`.
@@ -118,3 +139,5 @@ Review wave 3 (X5, X6):
 - The audit log is created with mode 0600.
 - Config is reloaded live, and usage is logged on every exit.
 - The relay surfaces bind errors, and an unconfirmed pairing token is dropped.
+
+### Fixed
