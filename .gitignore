@@ -5,3 +5,4 @@ docs/plans/*.status/
 .env.*
 !.env.example
 /target
+scripts/__pycache__/
