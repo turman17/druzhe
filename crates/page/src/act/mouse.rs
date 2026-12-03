@@ -11,12 +11,15 @@ use crate::resolve::ResolvedNode;
 /// Returns null when `hit` is the element, inside it (shadow roots and same-process frames
 /// included) or inside one of its labels; otherwise a short description of `hit`.
 const COVER_JS: &str = r#"function(hit) {
+    // A hit on ::before/::after resolves to a CSSPseudoElement, not a Node; use its owner.
+    // Duck-typed: a hit inside a same-process iframe is a Node from another realm.
+    if (hit.nodeType === undefined) hit = hit.element || null;
     for (let n = hit; n; ) {
         if (n === this) return null;
         n = n.parentNode || n.host || (n.defaultView && n.defaultView.frameElement);
     }
     if (this.labels) for (const l of this.labels) if (l.contains(hit)) return null;
-    const el = hit.nodeType === 1 ? hit : hit.parentElement;
+    const el = hit && (hit.nodeType === 1 ? hit : hit.parentElement);
     if (!el) return 'another node';
     const id = el.id ? '#' + el.id : '';
     const cls = typeof el.className === 'string' && el.className.trim()

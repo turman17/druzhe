@@ -448,6 +448,34 @@ async fn click_keys_scroll_and_wait() {
 
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn click_hit_test_on_pseudo_elements() {
+    let e = open().await;
+    e.go("switch.html").await;
+
+    // The hit-test lands on the label's ::after knob, which belongs to the switch: click it.
+    e.act(Action::Click {
+        target: Locator::role("checkbox", "Alerts").into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        e.eval("document.getElementById('alerts').checked").await,
+        true
+    );
+
+    // A ::after of an unrelated element still covers, and names its owner.
+    let err = e
+        .act(Action::Click {
+            target: css("#masked"),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("covered by <span.wrap>"), "{err}");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn rich_text_editor_takes_typed_text() {
     let e = open().await;
     e.go("editor.html").await;
