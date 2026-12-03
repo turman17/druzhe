@@ -128,7 +128,11 @@ struct Inner {
     answers: broadcast::Sender<(u64, bool, Option<Remember>)>,
     /// The user's controls from the side panel: `Takeover` and `Stop`.
     controls: broadcast::Sender<RelayMsg>,
+    /// Answers the extension's `StatusAsk`; unanswered while unset.
+    status: Mutex<Option<StatusFn>>,
 }
+
+type StatusFn = Arc<dyn Fn() -> RelayMsg + Send + Sync>;
 
 /// What the last extension reported, for status displays.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +171,7 @@ impl ExtRelay {
                 attention: Mutex::default(),
                 answers: broadcast::channel(EVENT_CAPACITY).0,
                 controls: broadcast::channel(EVENT_CAPACITY).0,
+                status: Mutex::default(),
             }),
         }
     }
@@ -181,6 +186,11 @@ impl ExtRelay {
     }
 
     /// True while a link is up and its extension has said hello.
+    /// What answers the extension's `StatusAsk`: a `RelayMsg::Status`.
+    pub fn on_status_ask(&self, f: impl Fn() -> RelayMsg + Send + Sync + 'static) {
+        *lock(&self.inner.status) = Some(Arc::new(f));
+    }
+
     pub fn is_connected(&self) -> bool {
         lock(&self.inner.conn).active.is_some()
     }
@@ -681,6 +691,15 @@ impl Inner {
                 }
             }
             RelayMsg::Pong => {}
+            RelayMsg::StatusAsk => {
+                let status = lock(&self.status).clone();
+                match status {
+                    Some(f) => {
+                        let _ = self.post(f());
+                    }
+                    None => tracing::debug!("relay: no status to answer status_ask with"),
+                }
+            }
             m @ (RelayMsg::Takeover { .. } | RelayMsg::Stop) => {
                 let _ = self.controls.send(m);
             }

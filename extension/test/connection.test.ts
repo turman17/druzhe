@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RelayMsg } from "../src/protocol";
-import { Connection, HOST_NAME, backoffMs, needsSetup, type ConnStatus, type PortLike } from "../src/connection";
+import { Connection, HOST_NAME, backoffMs, needsSetup, setupKind, type ConnStatus, type PortLike } from "../src/connection";
 
 const NOT_FOUND = "Specified native messaging host not found.";
 
@@ -74,6 +74,35 @@ describe("needsSetup", () => {
     expect(needsSetup("Access to the specified native messaging host is forbidden.")).toBe(true);
     expect(needsSetup("Native host has exited.")).toBe(false);
     expect(needsSetup(undefined)).toBe(false);
+  });
+});
+
+describe("setupKind", () => {
+  it("tells a missing host from one that does not allow this extension", () => {
+    expect(setupKind(NOT_FOUND)).toBe("missing");
+    expect(setupKind("Access to the specified native messaging host is forbidden.")).toBe("forbidden");
+    expect(setupKind(undefined)).toBe("missing");
+  });
+});
+
+describe("Connection.nudge", () => {
+  it("retries a failed connect now instead of after the backoff", () => {
+    conn.connect();
+    ports[0].drop(NOT_FOUND);
+    expect(ports).toHaveLength(1);
+    conn.nudge();
+    expect(ports).toHaveLength(2);
+    // No flash of "connecting" on the retry.
+    expect(statuses).toEqual(["setup"]);
+    expect(conn.status).toBe("setup");
+  });
+
+  it("leaves an open port alone", () => {
+    conn.connect();
+    ports[0].emit({ type: "host_status", daemon: false });
+    conn.nudge();
+    expect(ports).toHaveLength(1);
+    expect(ports[0].disconnected).toBe(false);
   });
 });
 

@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
+use bagent_core::relay::{AgentStatus, RelayMsg};
 use bagent_guard::ToolTiming;
 use serde::Serialize;
 use serde_json::Value;
@@ -217,6 +218,34 @@ impl Env {
 
     pub fn agents(&self) -> Vec<Agent> {
         KINDS.iter().map(|&k| self.agent(k)).collect()
+    }
+
+    /// The agents as the extension's welcome page shows them (`RelayMsg::Status`).
+    pub fn status(&self) -> Vec<AgentStatus> {
+        self.agents()
+            .into_iter()
+            .map(|a| AgentStatus {
+                name: a.label.into(),
+                present: a.present,
+                mcp: a.mcp,
+                skill: a.skill.map(|s| s.installed),
+            })
+            .collect()
+    }
+}
+
+/// `RelayMsg::Status` for this process: its version and the agents `Env::from_process` finds.
+pub fn relay_status() -> RelayMsg {
+    let agents = match Env::from_process() {
+        Ok(env) => env.status(),
+        Err(e) => {
+            tracing::warn!("agent status unavailable: {e:#}");
+            Vec::new()
+        }
+    };
+    RelayMsg::Status {
+        version: env!("CARGO_PKG_VERSION").into(),
+        agents,
     }
 }
 
@@ -524,6 +553,34 @@ mkdir -p "$(dirname "$file")"
 
     fn mcp_of(env: &Env) -> Vec<(&'static str, Option<bool>)> {
         env.agents().iter().map(|a| (a.id, a.mcp)).collect()
+    }
+
+    #[test]
+    fn status_reports_each_agent_by_name() {
+        let env = fake_home("agents-status", &[Host::Claude]);
+        connect(&env, &[Kind::Host(Host::Claude)], &mut |a: &[String]| {
+            env.run(a)
+        });
+        let status = env.status();
+        assert_eq!(
+            status[0],
+            AgentStatus {
+                name: "Claude Code".into(),
+                present: true,
+                mcp: Some(true),
+                skill: Some(true),
+            }
+        );
+        let codex = &status[1];
+        assert!(!codex.present);
+        assert_eq!(codex.mcp, Some(false));
+        let agy = status
+            .iter()
+            .find(|a| a.name == Kind::Host(Host::Agy).label())
+            .unwrap();
+        assert_eq!(agy.skill, None, "Antigravity gets no skill");
+        let cursor = status.last().unwrap();
+        assert_eq!((cursor.name.as_str(), cursor.mcp), ("Cursor", None));
     }
 
     #[test]
