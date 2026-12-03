@@ -103,14 +103,14 @@ export function view(s: PopupState): ViewModel {
         ...base,
         pill: { tone: "warn", label: "Set up" },
         announce: "Set up needed",
-        body: { kind: "setup", command: "bagent setup", ...(s.reason !== undefined && { reason: s.reason }) },
+        body: { kind: "setup", command: "druzhe connect", ...(s.reason !== undefined && { reason: s.reason }) },
       };
     case "offline":
       return {
         ...base,
         pill: { tone: "danger", label: "Offline" },
         announce: "Daemon offline",
-        body: { kind: "offline", command: "bagent ui", ...(s.lastSeen !== undefined && { lastSeen: clock(s.lastSeen) }) },
+        body: { kind: "offline", command: "druzhe ui", ...(s.lastSeen !== undefined && { lastSeen: clock(s.lastSeen) }) },
       };
     case "connected": {
       const [first] = s.approvals;

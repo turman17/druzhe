@@ -1,5 +1,5 @@
-// Native messaging port to the bagent bridge, with reconnect backoff. Chrome starts the host from the
-// manifest `bagent setup` writes; the bridge reports whether the daemon behind it is up.
+// Native messaging port to the Druzhe bridge, with reconnect backoff. Chrome starts the host from the
+// manifest `druzhe connect` writes; the bridge reports whether the daemon behind it is up.
 
 import { parseObj, type RelayMsg } from "./protocol";
 
@@ -15,7 +15,7 @@ export interface PortLike {
 
 /**
  * - `connecting`: the port is open, the bridge has not reported yet.
- * - `setup`: Chrome has no (usable) host manifest; `bagent setup` fixes it.
+ * - `setup`: Chrome has no (usable) host manifest; `druzhe connect` fixes it.
  * - `offline`: no daemon behind the bridge, or the host exited and we are waiting to reconnect.
  * - `connected`: the bridge is linked to the daemon.
  */

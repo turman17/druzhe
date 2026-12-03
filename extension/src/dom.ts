@@ -84,7 +84,7 @@ export class Requests {
   alert(b: Exclude<Body, { kind: "connected" }>): Node[] {
     switch (b.kind) {
       case "connecting":
-        return [el("p", { className: "lead" }, "Connecting to the bagent bridge…")];
+        return [el("p", { className: "lead" }, "Connecting to the Druzhe bridge…")];
       case "setup":
         return [
           el("h1", {}, "Set up the bridge"),

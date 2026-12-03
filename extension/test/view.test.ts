@@ -18,7 +18,7 @@ describe("view", () => {
     const m = view({ ...base, status: "setup" });
     expect(m.pill).toEqual({ tone: "warn", label: "Set up" });
     expect(m.announce).toBe("Set up needed");
-    expect(m.body).toEqual({ kind: "setup", command: "bagent setup" });
+    expect(m.body).toEqual({ kind: "setup", command: "druzhe connect" });
   });
 
   // The bug: Chrome refused the host (wrong extension id in allowed_origins) and the popup sat on Connecting.
@@ -37,17 +37,17 @@ describe("view", () => {
     drop();
     const m = view({ ...base, status: conn.status, ...(conn.reason !== undefined && { reason: conn.reason }) });
     expect(m.pill).toEqual({ tone: "warn", label: "Set up" });
-    expect(m.body).toEqual({ kind: "setup", command: "bagent setup", reason: message });
+    expect(m.body).toEqual({ kind: "setup", command: "druzhe connect", reason: message });
   });
 
-  it("shows bagent ui and the last-seen time when the daemon is offline", () => {
+  it("shows druzhe ui and the last-seen time when the daemon is offline", () => {
     const m = view({ ...base, status: "offline", lastSeen: new Date(2026, 11, 2, 12, 1, 12).getTime() });
     expect(m.pill).toEqual({ tone: "danger", label: "Offline" });
-    expect(m.body).toEqual({ kind: "offline", command: "bagent ui", lastSeen: "12:01:12" });
+    expect(m.body).toEqual({ kind: "offline", command: "druzhe ui", lastSeen: "12:01:12" });
   });
 
   it("leaves out last seen when the daemon was never reached", () => {
-    expect(view({ ...base, status: "offline" }).body).toEqual({ kind: "offline", command: "bagent ui" });
+    expect(view({ ...base, status: "offline" }).body).toEqual({ kind: "offline", command: "druzhe ui" });
   });
 
   it("shows the connected state with the daemon mode and the tab count", () => {
@@ -94,7 +94,7 @@ describe("panelView", () => {
 
   it("shows only the status card while not connected", () => {
     const m = panelView({ ...base, status: "offline", tabs }, 7);
-    expect(m.alert).toEqual({ kind: "offline", command: "bagent ui" });
+    expect(m.alert).toEqual({ kind: "offline", command: "druzhe ui" });
     expect(m.tabs).toBeUndefined();
     expect(m.takeover).toEqual([]);
   });
