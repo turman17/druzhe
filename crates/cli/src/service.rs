@@ -584,6 +584,11 @@ impl Service {
         self.store.clone()
     }
 
+    /// The `{{profile.<key>}}` names `profile.toml` defines. Names only, never values.
+    pub fn profile_keys(&self) -> Vec<String> {
+        self.vault.keys()
+    }
+
     /// Reported by `status`, so `bagent mcp` knows whether it may replace this process, and
     /// told to the extension.
     pub fn set_mode(&self, mode: &'static str) {

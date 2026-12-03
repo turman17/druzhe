@@ -3,7 +3,7 @@
 //   - headless `claude -p --model sonnet` whose only tools are druzhe's (isolated config, data
 //     and runtime dirs, its own strict MCP config), Druzhe's overlay on;
 //   - a CDP screencast of every page tab (the dock, cursor and ring included), plus each
-//     pointer and focus event the page sees, for the camera;
+//     pointer and focus event the page sees, for where the camera zooms;
 //   - the host's stream-json, for the MCP tool-call log;
 //   - a fake extension on the daemon's relay socket: it receives the real `confirm_ask` and
 //     `run_step`s and approves after APPROVE_MS, so the confirmation is filmed; the native
@@ -18,7 +18,8 @@ import { createInterface } from "node:readline";
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
 } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { createConnection } from "node:net";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,17 +30,16 @@ const H = 1080;
 const HOST = "larchwick.test";
 const SITE = `http://${HOST}`;
 const APPROVE_MS = 3000;
-// Screencast frames kept per second at most; the video plays 30 fps, mostly sped up.
-const MAX_FPS = 20;
+// Screencast frames kept per second at most: the video plays the run at 1×, 30 fps.
+const MAX_FPS = 30;
+// Idle waits (the host thinking, the page still) are cut down to this many seconds.
+const IDLE = 0.4;
 const PANEL_W = 400;
-// The Hold scene shows the panel at 1.7× in a 952 px tall stage.
+// The Hold scene shows the panel at 1.6× in a 952 px tall stage.
 const PANEL_H_MAX = 560;
-// No tool lists the profile, so the request names its placeholders; druzhe fills the values.
-const PROMPT = `Book a lakeside cabin on ${SITE}/cabins/ for 2 guests this weekend, Friday to `
-  + "Sunday, under $200 a night. Guest: {{profile.full_name}}, {{profile.email}}, {{profile.phone}}.";
-const SUFFIX = "\n\nThe {{profile.*}} values are placeholders druzhe fills from my profile: type them "
-  + "exactly as written. Use only the druzhe tools. When you are done, reply with the final answer only; "
-  + "if you had to stop (a missing detail, a denied action), say why.";
+// Exactly what the terminal scene shows: druzhe's MCP instructions name the profile keys.
+const PROMPT = `Book a lakeside cabin on ${HOST} for 2 guests this weekend, Fri to Sun, under $200 a `
+  + "night. Use my details and the card on file.";
 const PROFILE = { full_name: "Dana Whitfield", email: "dana.whitfield@example.com", phone: "+1 503 555 0148" };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -108,6 +108,27 @@ async function launchChrome(profile, args = []) {
   return { ws, send, close: () => { ws.close(); proc.kill(); } };
 }
 
+/** The site as the host would type it: `/` is the cabins home, over http and https (self-signed;
+ *  Chrome ignores the certificate), everything proxied to the fixture server on `port`. */
+async function front(port) {
+  spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+    "-days", "1", "-subj", `/CN=${HOST}`, "-keyout", join(h, "key.pem"), "-out", join(h, "cert.pem")], { stdio: "ignore" });
+  const handle = (req, res) => {
+    if (req.url === "/") return res.writeHead(302, { location: "/cabins/" }).end();
+    const up = request({ port, path: req.url, method: req.method, headers: req.headers }, (r) => {
+      res.writeHead(r.statusCode, r.headers);
+      r.pipe(res);
+    });
+    up.on("error", () => res.writeHead(502).end());
+    req.pipe(up);
+  };
+  const servers = [createServer(handle),
+    createHttpsServer({ key: readFileSync(join(h, "key.pem")), cert: readFileSync(join(h, "cert.pem")) }, handle)];
+  await Promise.all(servers.map((s) => new Promise((r) => s.listen(0, "127.0.0.1", r))));
+  return { http: servers[0].address().port, https: servers[1].address().port,
+    close: () => servers.forEach((s) => s.close()) };
+}
+
 // ---- capture: the host run, filmed; raw logs into `out` ------------------------------------
 async function capture(out) {
   mkdirSync(join(out, "frames"), { recursive: true });
@@ -118,13 +139,14 @@ async function capture(out) {
   });
   children.push(fixtures);
   const fixtureUrl = await new Promise((ok) => createInterface({ input: fixtures.stdout }).once("line", ok));
+  const site = await front(new URL(fixtureUrl).port);
 
   // Isolated druzhe: config, profile, dialog stub, MCP config.
   const profileDir = join(h, "p");
   writeFileSync(join(h, "c/config.toml"),
     `[chrome]\nmode = "direct"\nuser_data_dir = "${profileDir}"\noverlay = true\n[guard]\nconfirm_timeout_secs = 90\n`);
   writeFileSync(join(h, "c/profile.toml"), Object.entries(PROFILE)
-    .map(([k, v]) => `${k} = { value = ${JSON.stringify(v)}, origins = ["${SITE}"] }\n`).join(""));
+    .map(([k, v]) => `${k} = { value = ${JSON.stringify(v)}, origins = ["${HOST}"] }\n`).join(""));
   // The native dialog never answers: the approval comes from the relay below.
   for (const d of ["osascript", "zenity"]) {
     writeFileSync(join(h, "bin", d), "#!/bin/sh\nsleep 600\necho 'button returned:Deny'\nexit 1\n");
@@ -137,7 +159,8 @@ async function capture(out) {
   };
   writeFileSync(join(h, "mcp.json"), JSON.stringify({ mcpServers: { druzhe: { command: druzhe, args: ["mcp"], env: druzheEnv } } }));
 
-  const chrome = await launchChrome(profileDir, [`--host-resolver-rules=MAP ${HOST}:80 127.0.0.1:${new URL(fixtureUrl).port}`]);
+  const chrome = await launchChrome(profileDir, [`--host-resolver-rules=MAP ${HOST}:80 127.0.0.1:${site.http}, MAP ${HOST}:443 127.0.0.1:${site.https}`,
+    "--ignore-certificate-errors"]);
   const { send } = chrome;
 
   // Recorder: every page tab, from the moment it exists. In the page's main world, pointer and
@@ -146,9 +169,12 @@ async function capture(out) {
     if (window.__demoWatch) return; window.__demoWatch = 1;
     const report = (k, el, x, y) => { try {
       const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const f = el && el.closest && el.closest('form');
+      const b = f && f.getBoundingClientRect();
       const label = ((el && (el.getAttribute('aria-label') || el.innerText || el.value || el.id)) || '').trim().slice(0, 60);
       window.__demoCap(JSON.stringify({ k, label, tag: el && el.tagName,
-        x: x ?? (r ? r.x + r.width / 2 : 0), y: y ?? (r ? r.y + r.height / 2 : 0) }));
+        x: x ?? (r ? r.x + r.width / 2 : 0), y: y ?? (r ? r.y + r.height / 2 : 0),
+        form: b && { x0: b.left, y0: b.top, x1: b.right, y1: b.bottom } }));
     } catch {} };
     addEventListener('pointerdown', (e) => report('down', e.target, e.clientX, e.clientY), true);
     addEventListener('click', (e) => { if (!e.clientX && !e.clientY) report('click', e.target); }, true);
@@ -247,7 +273,7 @@ async function capture(out) {
   t0 = performance.now();
   log(`host: claude -p --model sonnet · ${PROMPT}`);
   const claude = spawn("claude", [
-    "-p", PROMPT + SUFFIX, "--model", "sonnet", "--output-format", "stream-json", "--verbose",
+    "-p", PROMPT, "--model", "sonnet", "--output-format", "stream-json", "--verbose",
     "--mcp-config", join(h, "mcp.json"), "--strict-mcp-config", "--setting-sources", "project",
     "--tools", "", "--allowedTools", "mcp__druzhe__*", "--no-session-persistence",
   ], { cwd: join(h, "work"), stdio: ["ignore", "pipe", "inherit"] });
@@ -274,6 +300,7 @@ async function capture(out) {
   (await relayConn)?.destroy();
   spawnSync(druzhe, ["stop"], { env: { ...process.env, ...druzheEnv }, stdio: "ignore" });
   chrome.close();
+  site.close();
   fixtures.kill();
 
   writeFileSync(join(out, "host.jsonl"), stream.map((s) => JSON.stringify(s)).join("\n"));
@@ -299,6 +326,7 @@ function toolLog(jsonl) {
         tools.push(entry);
       }
       if (ev.type === "user" && b.type === "tool_result" && calls.has(b.tool_use_id)) {
+        calls.get(b.tool_use_id).done = t;
         const text = typeof b.content === "string" ? b.content
           : (b.content ?? []).filter((x) => x.type === "text").map((x) => x.text).join("\n");
         const [head, page = ""] = text.split(/<<<UNTRUSTED-\w+ /);
@@ -333,7 +361,8 @@ async function build(out) {
   const at = (part) => urls.find((u) => u.url.includes(part))?.t;
   const mine = run.frames.filter((f) => f.target === main);
   const siteFrom = at(`${HOST}/cabins`);
-  const formFrom = at("book.html");
+  // The cut to the form: its first frame painted after the address changed, not the last of the cabin page.
+  const formFrom = mine.find((f) => f.t > at("book.html") + 0.1)?.t ?? at("book.html");
   const confirmedAt = at("confirmed.html") ?? relay.approveT + 1;
   const holdT = relay.askT;
 
@@ -342,18 +371,45 @@ async function build(out) {
   if (!press) throw new Error("no press on Confirm and pay was seen");
   // The fills and the press can be one batch: the hold starts just before the press.
   const holdFrom = +(press.t - 0.3).toFixed(3);
-  // Camera targets: each press or focus, once per element and moment.
-  const focus = [];
-  for (const e of events.filter((e) => e.target === main && e.t >= siteFrom && e.t <= holdT)) {
-    const prev = focus.at(-1);
-    if (prev && (e.t - prev.t < 0.3 || (prev.label === e.label && e.t - prev.t < 1.5))) continue;
-    focus.push({ t: e.t, x: Math.round(e.x), y: Math.round(e.y), label: e.label, ...(e.tag === "INPUT" && { zoom: 1.7 }) });
-  }
-  // A new page: the camera pulls back to all of it, then follows the next press.
-  for (const u of urls.filter((u) => u.t > siteFrom && u.t < holdT)) {
-    focus.push({ t: +(u.t + 0.3).toFixed(3), x: W / 2, y: H / 2, zoom: 1 });
-  }
-  focus.sort((a, b) => a.t - b.t);
+  // What plays of [from, to]: each tool call that acts (the page moves only while one runs,
+  // plus a second to settle; reads and snapshots leave it still) and the first IDLE s of
+  // each wait between them, so every cut falls where the page and cursor are still.
+  const r3 = (x) => +x.toFixed(3);
+  const keep = (from, to) => {
+    const busy = tools.filter((c) => !/^(read|snapshot|tabs|flow_|web_)/.test(c.name)).map((c) => [c.t - 0.2, (c.done ?? c.t) + 1]).filter(([a, b]) => b > from && a < to)
+      .map(([a, b]) => [Math.max(a, from), Math.min(b, to)]).sort((x, y) => x[0] - y[0]);
+    const out = [];
+    const push = (a, b) => (out.length && a - out.at(-1).to < 0.05 ? (out.at(-1).to = Math.max(out.at(-1).to, b))
+      : out.push({ from: a, to: b }));
+    let c = from;
+    for (const [a, b] of busy) {
+      if (a > c) push(c, Math.min(a, c + IDLE));
+      if (b > c) push(Math.max(a, c), b);
+      c = Math.max(c, b);
+    }
+    if (to > c) push(c, Math.min(to, c + IDLE));
+    return out.map((r) => ({ from: r3(r.from), to: r3(r.to) }));
+  };
+  // One zoom per scene, framing the forms (else the presses) on one page: the search box on the
+  // home page (easing out over the results), then the booking form with its Confirm and pay
+  // (held on into the hold scene). The search is a quick batch, so its zoom leads in early.
+  const zoomOn = (from, to, until, lead) => {
+    const pts = events.filter((e) => e.target === main && e.t >= from && e.t <= to && e.x > 0);
+    if (!pts.length) return null;
+    const forms = pts.filter((e) => e.form).map((e) => e.form);
+    const boxes = forms.length ? forms.map((b) => ({ ...b, pad: 80 })) : pts.map((e) => ({ x0: e.x, x1: e.x, y0: e.y, y1: e.y, pad: 300 }));
+    const x0 = Math.min(...boxes.map((b) => b.x0 - b.pad));
+    const x1 = Math.max(...boxes.map((b) => b.x1 + b.pad));
+    const y0 = Math.min(...boxes.map((b) => b.y0 - b.pad));
+    const y1 = Math.max(...boxes.map((b) => b.y1 + b.pad));
+    const zoom = Math.min(1.8, Math.max(1.2, Math.min(W / (x1 - x0), H / (y1 - y0))));
+    const start = Math.max(from, pts[0].t - lead);
+    return { from: r3(start), to: r3(Math.min(until, Math.max(pts.at(-1).t + 0.7, start + 2.6))),
+      x: Math.round((x0 + x1) / 2), y: Math.round((y0 + y1) / 2), zoom: +zoom.toFixed(2) };
+  };
+  const leftHome = urls.find((u) => u.t > siteFrom)?.t ?? formFrom;
+  const zooms = [zoomOn(siteFrom, leftHome, leftHome + 0.8, 2.5), zoomOn(formFrom, press.t, relay.approveT, 1.5)]
+    .filter(Boolean);
 
   // The side panel at the hold: the real sidepanel page, fed the run's ConfirmAsk and steps.
   const extDir = join(repo, "extension/dist");
@@ -408,17 +464,18 @@ async function build(out) {
     const manifest = {
       source: `scripts/demo/capture.sh ${basename(out)}: claude -p --model sonnet + druzhe on fixtures/sites/cabins (${HOST})`,
       ...size,
-      frames: mine.map(({ file, t }) => ({ file, t })),
+      // The address each frame showed: the tab's last URL change by then.
+      frames: mine.map(({ file, t }) => ({ file, t, url: urls.filter((u) => u.t <= t).at(-1)?.url ?? urls[0].url })),
       host: "claude",
       prompt: run.prompt,
       tools,
       segments: {
-        agent: { from: siteFrom, to: formFrom },
-        form: { from: formFrom, to: holdFrom },
+        agent: { from: siteFrom, to: formFrom, keep: keep(siteFrom, formFrom) },
+        form: { from: formFrom, to: holdFrom, keep: keep(formFrom, holdFrom) },
         hold: { from: holdFrom, to: relay.approveT },
         confirmed: { from: relay.approveT, to: Math.min(run.end, +(confirmedAt + 3).toFixed(3)) },
       },
-      focus: focus.map(({ label, ...f }) => f),
+      zooms,
       hold: {
         t: holdT, x: Math.round(press.x), y: Math.round(press.y),
         panel: { file: "panel.png", width: PANEL_W, height: PANEL_H_MAX, preview,

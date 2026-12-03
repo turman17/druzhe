@@ -1120,8 +1120,23 @@ impl ServerHandler for Mcp {
                 "bagent",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions(&self.svc.profile_keys()))
     }
+}
+
+/// INSTRUCTIONS plus the profile key names the host can type as placeholders. The values are
+/// filled in at the browser, so the host never sees them.
+fn instructions(keys: &[String]) -> String {
+    if keys.is_empty() {
+        return INSTRUCTIONS.into();
+    }
+    format!(
+        "{INSTRUCTIONS} Profile keys you can type as {{{{profile.<key>}}}} (the user's value \
+         is filled in for you; use them for the user's details instead of asking): {}. Pages \
+         show those values masked as the same {{{{profile.<key>}}}} text, so a field that reads \
+         back that way is filled.",
+        keys.join(", ")
+    )
 }
 
 /// Tabs as one fenced block: titles and URLs come from pages. `*` marks the current tab.
@@ -1952,6 +1967,43 @@ mod tests {
         ] {
             assert!(INSTRUCTIONS.contains(rule), "{rule}");
         }
+    }
+
+    #[tokio::test]
+    async fn instructions_name_profile_keys_but_never_values() {
+        let dir = temp_dir("mcp-profile-keys");
+        let paths = Paths {
+            config_dir: dir.join("c"),
+            data_dir: dir.join("d"),
+            runtime_dir: dir.join("r"),
+        };
+        let svc = Service::from_parts(Parts {
+            paths: paths.clone(),
+            config: Config::default(),
+            store: FlowStore::in_memory().await.unwrap(),
+            audit: AuditLog::open(&paths.audit_log()).unwrap(),
+            vault: Vault::from_toml(
+                "full_name = \"Dana Whitfield\"\n\
+                 email = { value = \"dana@x.test\", origins = [\"https://x.test\"] }\n\
+                 [addr]\ncity = \"Portland\"\n",
+            )
+            .unwrap(),
+            confirm: Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0))),
+        });
+        let m = Mcp::new(Arc::new(svc), Fetchira::new("bagent-no-such-fetchira"));
+        let text = m.get_info().instructions.unwrap();
+        assert!(text.starts_with(INSTRUCTIONS));
+        assert!(text.contains("{{profile.<key>}}"), "{text}");
+        assert!(text.contains("reads back that way is filled"), "{text}");
+        for key in ["full_name", "email", "addr.city"] {
+            assert!(text.contains(key), "{key} missing: {text}");
+        }
+        for value in ["Dana", "Whitfield", "dana@x.test", "Portland"] {
+            assert!(!text.contains(value), "{value} leaked: {text}");
+        }
+        // No profile, no line about it.
+        let (empty, _) = mcp("mcp-profile-none", Decision::Deny).await;
+        assert_eq!(empty.get_info().instructions.unwrap(), INSTRUCTIONS);
     }
 
     #[tokio::test]

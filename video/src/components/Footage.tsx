@@ -1,47 +1,75 @@
 import React from "react";
 import { Easing, Img, interpolate, staticFile } from "remotion";
-import { C, MONO } from "../theme";
-import { FOOTAGE_DIR, Footage, Point } from "../footage";
+import { C, FPS, MONO } from "../theme";
+import { FOOTAGE_DIR, Footage, Point, Segment } from "../footage";
 
 const src = (file: string) => staticFile(`${FOOTAGE_DIR}/${file}`);
 
-/** The page at source time `t`: the last frame painted by then, or the video at that time. */
-export const PageAt: React.FC<{ footage: Footage; t: number }> = ({ footage, t }) => {
-  const { frames, width, height } = footage;
+/** The frame on screen at source time `t`: the last one painted by then. */
+export function frameAt(footage: Footage, t: number) {
   // The render script turns a `video` into frames, so there are always frames here.
+  const frames = footage.frames!;
   let lo = 0;
-  let hi = frames!.length - 1;
+  let hi = frames.length - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (frames![mid].t <= t) lo = mid;
+    if (frames[mid].t <= t) lo = mid;
     else hi = mid - 1;
   }
-  return <Img src={src(frames![lo].file)} style={{ width, height, display: "block" }} />;
-};
+  return frames[lo];
+}
+
+/** The page at source time `t`: the last frame painted by then, or the video at that time. */
+export const PageAt: React.FC<{ footage: Footage; t: number }> = ({ footage, t }) => (
+  <Img src={src(frameAt(footage, t).file)} style={{ width: footage.width, height: footage.height, display: "block" }} />
+);
 
 export type Cam = Point & { zoom: number };
 
 const ease = Easing.bezier(0.45, 0, 0.2, 1);
+const clamp = { extrapolateLeft: "clamp", extrapolateRight: "clamp" } as const;
 
-/** Camera at source time `t`: eases from one focus point to the next, arriving just as the
- *  cursor does. `wide` starts the shot on the whole page. */
-export function camera(footage: Footage, from: number, t: number, wide: boolean): Cam {
-  const whole: Cam = { x: footage.width / 2, y: footage.height / 2, zoom: 1 };
-  const keys = footage.focus.map((f) => ({ ...f, zoom: f.zoom ?? 1.5 }));
-  const before = keys.filter((k) => k.t <= from).pop();
-  let cam: Cam = wide || !before ? whole : before;
-  for (const k of keys.filter((k) => k.t > from)) {
-    const p = interpolate(t, [k.t - 0.8, k.t + 0.25], [0, 1], {
-      extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: ease,
-    });
-    if (p === 0) break;
-    cam = {
-      x: cam.x + (k.x - cam.x) * p,
-      y: cam.y + (k.y - cam.y) * p,
-      zoom: cam.zoom + (k.zoom - cam.zoom) * p,
-    };
+/** Seconds `seg` plays for at 1×: its kept parts, else all of it. */
+export const playLength = (seg: Segment) =>
+  seg.keep ? seg.keep.reduce((a, r) => a + r.to - r.from, 0) : seg.to - seg.from;
+
+/** Source time at scene frame `frame` when `seg` is played over `frames`. */
+export function sourceAt(seg: Segment, frame: number, frames: number) {
+  if (!seg.keep) return interpolate(frame, [0, frames], [seg.from, seg.to], { extrapolateRight: "clamp" });
+  let left = (Math.min(frame, frames) / frames) * playLength(seg);
+  for (const r of seg.keep) {
+    if (left <= r.to - r.from) return r.from + left;
+    left -= r.to - r.from;
   }
-  return cam;
+  return seg.keep.at(-1)!.to;
+}
+
+/** Scene frame at which source time `t` plays; a time that was cut maps to the cut. */
+export function frameOf(seg: Segment, t: number, frames: number) {
+  if (!seg.keep) return ((t - seg.from) / (seg.to - seg.from)) * frames;
+  let at = 0;
+  for (const r of seg.keep) {
+    if (t < r.from) break;
+    at += Math.min(t, r.to) - r.from;
+  }
+  return (at / playLength(seg)) * frames;
+}
+
+/** Frames a zoom takes to ease in or out (0.7 s). */
+const EASE = Math.round(0.7 * FPS);
+
+/** Camera at scene frame `frame`: the whole page, or the scene's one zoom, eased in, held
+ *  still and eased out. A zoom already on when the scene starts, or still on when it ends,
+ *  carries across the cut. */
+export function camera(footage: Footage, seg: Segment, frame: number, frames: number): Cam {
+  const whole: Cam = { x: footage.width / 2, y: footage.height / 2, zoom: 1 };
+  const z = footage.zooms.find((z) => z.from < seg.to && z.to > seg.from);
+  if (!z) return whole;
+  const a = z.from < seg.from ? -EASE : frameOf(seg, z.from, frames);
+  const b = frameOf(seg, z.to, frames);
+  const p = interpolate(frame, [a, a + EASE], [0, 1], { ...clamp, easing: ease })
+    * (z.to >= seg.to ? 1 : 1 - interpolate(frame, [b - EASE, b], [0, 1], { ...clamp, easing: ease }));
+  return lerpCam(whole, z, p);
 }
 
 export function lerpCam(a: Cam, b: Cam, p: number): Cam {

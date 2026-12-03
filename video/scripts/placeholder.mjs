@@ -105,10 +105,8 @@ const tools = [];
 const log = (name, args, result) => tools.push({ t: now(), name, args, result });
 const box = (sel) => js(`(() => { const b = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();
   return { x: b.x, y: b.y, w: b.width, h: b.height }; })()`);
-const focus = [];
 async function point(sel, caption, zoom) {
   const r = await box(sel);
-  focus.push({ t: now(), x: r.x + r.w / 2, y: r.y + r.h / 2, zoom });
   const ms = await js(`__bagentOverlay.point(${JSON.stringify(r)}, ${JSON.stringify(caption)})`);
   await sleep(ms + 250);
   return r;
@@ -203,7 +201,7 @@ const manifest = {
     hold: { from: holdFrom, to: confirmedFrom },
     confirmed: { from: confirmedFrom, to: end },
   },
-  focus,
+  zooms: [],
   hold: {
     t: holdT,
     x: pub.x + pub.w / 2,
