@@ -18,8 +18,8 @@
     "args": ["-y", "druzhe@{version}", "mcp"]
   },
   "env": {},
-  "skill": "distribution/skills/druzhe-mcp/SKILL.md",
+  "skill": "skills/druzhe/SKILL.md",
   "skillFiles": {
-    "references.md": "distribution/skills/druzhe-mcp/references.md"
+    "references.md": "skills/druzhe/references.md"
   }
 }
