@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
+import fixtures from "./fixtures/relay.json";
 import { Approvals, approvalKey, indicator, rememberFor } from "../src/approvals";
-import type { RelayMsg } from "../src/protocol";
-import { view, type PopupState } from "../src/view";
+import { parseObj, type RelayMsg } from "../src/protocol";
+import { sendingView, view, type PopupState } from "../src/view";
 
 const ask = (id: number, extra: Partial<Extract<RelayMsg, { type: "confirm_ask" }>> = {}): Extract<RelayMsg, { type: "confirm_ask" }> => ({
   type: "confirm_ask",
@@ -114,7 +115,7 @@ describe("approvalKey", () => {
 });
 
 describe("view with approvals", () => {
-  const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 1, anyTab: false, approvals: [], attention: [] };
+  const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 1, anyTab: false, approvals: [], attention: [], takeover: [] };
   const pending = (id: number, keys: string[] = []) => ({ id, summary: `click "Publish ${id}"`, origin: "https://x.test", reason: "publishes", keys, expiresAt: 2_000 });
 
   it("shows the first pending approval with Deny as the default", () => {
@@ -143,7 +144,26 @@ describe("view with approvals", () => {
     expect(m.body).toMatchObject({ site: "editor.test:8080", reason: "publishes · last time sent POST /publish" });
   });
 
-  it("goes back to the tabs when nothing waits", () => {
+  it("shows what the held request will send, from the relay frame through to the card", () => {
+    const frame = fixtures.find((f) => f.type === "confirm_ask" && "sending" in f);
+    const { a } = setup();
+    a.ask(parseObj(frame) as Extract<RelayMsg, { type: "confirm_ask" }>);
+    expect(view({ ...base, approvals: [...a.list] }).body).toMatchObject({
+      kind: "approval",
+      sending: { target: "POST x.test/editor/publish", fields: [["title", "Hello"], ["tags", "Hiking, Weather"]], more: false },
+    });
+  });
+
+  it("shows a cut-off request and one without fields", () => {
+    expect(sendingView({ method: "POST", url: "https://x.test/a?q=1", truncated: true })).toEqual({ target: "POST x.test/a", fields: [], more: true });
+    expect(sendingView({ method: "PUT", url: "not a url", truncated: false }).target).toBe("PUT not a url");
+  });
+
+  it("leaves the preview out when the action sends nothing it can show", () => {
+    expect(view({ ...base, approvals: [pending(4)] }).body).not.toHaveProperty("sending");
+  });
+
+  it("goes back to the status when nothing waits", () => {
     expect(view(base).body.kind).toBe("connected");
   });
 

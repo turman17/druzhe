@@ -1,4 +1,4 @@
-// Bundles the service worker and popup into dist/, a loadable unpacked MV3 extension.
+// Bundles the service worker, popup and side panel into dist/, a loadable unpacked MV3 extension.
 import { build } from "esbuild";
 import { cpSync, mkdirSync, rmSync } from "node:fs";
 
@@ -10,7 +10,7 @@ mkdirSync("dist/fonts");
 cpSync(`${literata}/files/literata-latin-600-normal.woff2`, "dist/fonts/literata-latin-600-normal.woff2");
 cpSync(`${literata}/LICENSE`, "dist/fonts/OFL.txt");
 await build({
-  entryPoints: ["src/background.ts", "src/popup.ts"],
+  entryPoints: ["src/background.ts", "src/popup.ts", "src/sidepanel.ts"],
   outdir: "dist",
   bundle: true,
   format: "esm",

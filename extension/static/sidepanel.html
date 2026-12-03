@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Druzhe</title>
+    <link rel="stylesheet" href="ui.css" />
+    <style>
+      body { min-height: 100vh; display: flex; flex-direction: column; }
+      main { flex: 1; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img src="img/mark.svg" width="20" height="20" alt="" />
+      <span class="wordmark">Druzhe</span>
+      <span id="pill" class="pill" data-tone="neutral">Connecting</span>
+    </header>
+    <p id="live" class="sr-only" role="status" aria-live="polite"></p>
+    <main id="body"></main>
+    <footer>
+      <a id="dashboard" href="#" target="_blank" rel="noopener" hidden>Open dashboard ↗</a>
+      <span id="version" class="version"></span>
+    </footer>
+    <script src="sidepanel.js" type="module"></script>
+  </body>
+</html>

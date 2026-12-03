@@ -5,6 +5,7 @@ import { Approvals, indicator, type IconName, type Remember } from "./approvals"
 import { Attentions, toastMessage } from "./attention";
 import { Connection, type ConnStatus } from "./connection";
 import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
+import { Runs } from "./runs";
 import type { PopupState, UsableTab } from "./view";
 
 const browser: Browser = {
@@ -47,14 +48,14 @@ function iconPaths(name: IconName): Record<number, string> {
 
 const NOTIFICATION = "approval";
 const ATTENTION = "attention-";
-// The warn token of the popup, under the amber attention icon.
-chrome.action.setBadgeBackgroundColor({ color: "#8a5600" }).catch(() => {});
+// Amber "needs you" from design/tokens.css, under the amber attention icon.
+chrome.action.setBadgeBackgroundColor({ color: "#D97706" }).catch(() => {});
 
 let icon: IconName = "idle";
 let badge = "";
 let savedOwners: RouterState["owners"] | undefined;
 
-/** Tells an open popup to refresh (no listener when it is closed, which is fine), syncs the toolbar icon and badge and saves grants. */
+/** Tells an open popup or side panel to refresh (no listener when it is closed, which is fine), syncs the toolbar icon and badge and saves grants. */
 function changed(): void {
   chrome.runtime.sendMessage({ kind: "state_changed" }).catch(() => {});
   const { attached, owners } = router.state;
@@ -73,9 +74,12 @@ function changed(): void {
   chrome.action.setIcon({ path: iconPaths(icon) }).catch(() => {});
 }
 
-/** Brings the approval in front of the user: the popup if Chrome lets us open it, else a notification that opens it. */
+/** Brings the approval in front of the user: an open popup or side panel already shows it, else
+ *  the popup if Chrome lets us open it, else a notification that opens it. */
 async function showApproval(summary: string, origin: string): Promise<void> {
-  const open = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.POPUP] }).catch(() => []);
+  const open = await chrome.runtime
+    .getContexts({ contextTypes: [chrome.runtime.ContextType.POPUP, chrome.runtime.ContextType.SIDE_PANEL] })
+    .catch(() => []);
   if (open.length > 0) return;
   try {
     await chrome.action.openPopup();
@@ -118,6 +122,7 @@ let lastSeen: number | undefined;
 
 const attentions = new Attentions(changed);
 const approvals = new Approvals((m) => conn.send(m), changed);
+const runs = new Runs((m) => conn.send(m), changed);
 const router = new Router(browser, (m) => conn.send(m), chrome.runtime.getManifest().version, changed);
 const conn = new Connection(
   (host) => chrome.runtime.connectNative(host),
@@ -130,6 +135,7 @@ const conn = new Connection(
         conn.send(router.policy());
         // A restarted daemon does not know the tabs we kept attached; let it adopt them again, last one last.
         for (const tabId of router.state.attached) conn.send({ type: "attached", tab_id: tabId });
+        runs.resend();
         changed();
         return;
       }
@@ -158,6 +164,14 @@ const conn = new Connection(
         chrome.notifications.clear(ATTENTION + m.id).catch(() => {});
         return;
       }
+      if (m.type === "run_step") {
+        runs.step(m);
+        return;
+      }
+      if (m.type === "run_recap") {
+        runs.finish(m);
+        return;
+      }
       if (m.type === "confirm_cancel") {
         approvals.cancel(m.id);
         return;
@@ -171,6 +185,7 @@ const conn = new Connection(
         approvals.clear();
         for (const a of attentions.list) chrome.notifications.clear(ATTENTION + a.id).catch(() => {});
         attentions.clearAll();
+        runs.disconnected();
       }
       changed();
     },
@@ -179,7 +194,10 @@ const conn = new Connection(
 
 chrome.debugger.onEvent.addListener((source, method, params) => router.onEvent(source, method, params));
 chrome.debugger.onDetach.addListener((source, reason) => router.onDetach(source, reason));
-chrome.tabs.onRemoved.addListener((tabId) => router.onTabRemoved(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => {
+  router.onTabRemoved(tabId);
+  runs.tabRemoved(tabId);
+});
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && ANY_TAB in changes) void router.setAnyTab(changes[ANY_TAB].newValue === true);
 });
@@ -191,6 +209,8 @@ export type PopupRequest =
   | { kind: "set_any_tab"; value: boolean }
   | { kind: "answer"; id: number; approve: boolean; remember?: Remember }
   | { kind: "go_to_tab"; tabId: number }
+  | { kind: "stop" }
+  | { kind: "takeover"; tabId: number; on: boolean }
   | { kind: "retry" };
 
 async function popupState(): Promise<PopupState> {
@@ -211,6 +231,9 @@ async function popupState(): Promise<PopupState> {
     ...(lastSeen !== undefined && { lastSeen }),
     approvals: [...approvals.list],
     attention: [...attentions.list],
+    ...(runs.run !== undefined && { run: runs.run }),
+    ...(runs.recap !== undefined && { recap: runs.recap }),
+    takeover: runs.takeover,
   };
 }
 
@@ -232,6 +255,12 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
       break;
     case "go_to_tab":
       await focusTab(req.tabId);
+      break;
+    case "stop":
+      runs.stop();
+      break;
+    case "takeover":
+      runs.setTakeover(req.tabId, req.on);
       break;
     case "retry":
       conn.connect();
