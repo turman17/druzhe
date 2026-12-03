@@ -22,15 +22,14 @@ const presets = ['react', ['env', { targets: { esmodules: true }, bugfixes: true
 const LIB = ['lib/view.js', 'lib/api.js', 'lib/mock.js'];
 const JSX = [
   'ui/components.jsx',
+  'pages/Overview.jsx',
   'pages/LiveRun.jsx',
-  'pages/Confirmations.jsx',
-  'pages/Recaps.jsx',
+  'pages/Approvals.jsx',
   'pages/Flows.jsx',
-  'pages/Audit.jsx',
-  'pages/Usage.jsx',
+  'pages/Activity.jsx',
   'pages/Settings.jsx',
   'pages/Welcome.jsx',
-  'pages/Connection.jsx',
+  'pages/Agents.jsx',
   'App.jsx',
 ];
 const CSS = ['typography', 'colors', 'spacing', 'effects', 'base'];

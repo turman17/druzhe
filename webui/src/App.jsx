@@ -1,21 +1,23 @@
-/* Shell: nav + top bar, URL routing (?page=&flow=), theme, live state fed by /api/events, boot. */
+/* Shell: nav + top bar, URL routing (?page= plus page params), theme, live state fed by /api/events, boot. */
 (function () {
   const { Dot, Button } = window.BA.ui;
   const { applyEvent, tone } = window.BA.view;
   const P = window.BA.pages;
 
   const PAGES = [
+    { id: 'overview', label: 'Overview', glyph: '◫', C: P.Overview },
     { id: 'live', label: 'Live run', glyph: '▶', C: P.LiveRun },
-    { id: 'confirm', label: 'Confirmations', glyph: '⚠', C: P.Confirmations },
-    { id: 'recaps', label: 'Recaps', glyph: '✓', C: P.Recaps },
+    { id: 'approvals', label: 'Approvals', glyph: '⚠', C: P.Approvals },
     { id: 'flows', label: 'Flows', glyph: '↻', C: P.Flows },
-    { id: 'audit', label: 'Audit log', glyph: '≡', C: P.Audit },
-    { id: 'usage', label: 'Usage', glyph: '$', C: P.Usage },
+    { id: 'activity', label: 'Activity', glyph: '≡', C: P.Activity },
+    { id: 'agents', label: 'Agents', glyph: '⇄', C: P.Agents },
     { id: 'settings', label: 'Settings', glyph: '⚙', C: P.Settings },
-    { id: 'connection', label: 'Connection', glyph: '⇄', C: P.Connection },
     // Not in the nav: the first run opens it (GET /api/agents `first_run`).
     { id: 'welcome', label: 'Welcome', glyph: '✦', C: P.Welcome, hidden: true },
   ];
+  // Pages that were merged, so old links still land somewhere sensible.
+  const MOVED = { confirm: ['approvals'], recaps: ['activity'], audit: ['activity', { view: 'audit' }], connection: ['agents'], usage: ['overview'] };
+  const PARAMS = ['flow', 'period', 'view', 'recap'];
 
   function store(kind) {
     try { return window[kind]; } catch (e) { return null; }
@@ -28,16 +30,18 @@
 
   function readRoute() {
     const q = new URLSearchParams(location.search);
-    const page = PAGES.some((p) => p.id === q.get('page')) ? q.get('page') : 'live';
     const params = {};
-    if (q.get('flow')) params.flow = q.get('flow');
+    for (const k of PARAMS) if (q.get(k)) params[k] = q.get(k);
+    const moved = MOVED[q.get('page')];
+    if (moved) return { page: moved[0], params: { ...moved[1], ...params } };
+    const page = PAGES.some((p) => p.id === q.get('page')) ? q.get('page') : 'overview';
     return { page, params };
   }
 
   function writeRoute(page, params) {
     const q = new URLSearchParams(location.search);
-    for (const k of ['page', 'flow']) q.delete(k);
-    if (page !== 'live') q.set('page', page);
+    for (const k of ['page'].concat(PARAMS)) q.delete(k);
+    if (page !== 'overview') q.set('page', page);
     for (const [k, v] of Object.entries(params || {})) q.set(k, v);
     const s = q.toString();
     history.pushState(null, '', location.pathname + (s ? '?' + s : ''));
@@ -144,7 +148,7 @@
           {PAGES.filter((p) => !p.hidden).map((p) => (
             <button key={p.id} type="button" className="ba-nav-item" aria-current={p.id === route.page ? 'page' : undefined} onClick={() => go(p.id)}>
               <span className="glyph" aria-hidden="true">{p.glyph}</span>{p.label}
-              {p.id === 'confirm' && pending > 0 && <span className="count" style={{ color: 'var(--warn)' }}>{pending}</span>}
+              {p.id === 'approvals' && pending > 0 && <span className="count" style={{ color: 'var(--warn)' }}>{pending}</span>}
               {p.id === 'live' && run && (run.status === 'running' || run.status === 'waiting_confirm') && <span className="count"><Dot tone={tone(run.status)} pulse={run.status === 'running'} /></span>}
             </button>
           ))}
@@ -153,7 +157,7 @@
           <header className="ba-topbar">
             <span className="mono" style={{ fontSize: 'var(--fs-micro)', color: 'var(--text-lo)', border: '1px solid var(--border-hairline)', borderRadius: 'var(--r-xs)', padding: '1px 6px' }}>{mock ? 'mock data' : location.host || 'file'}</span>
             {conn && (
-              <button type="button" className="ba-btn ghost sm" onClick={() => go('connection')} title="Chrome connection">
+              <button type="button" className="ba-btn ghost sm" onClick={() => go('agents')} title="Chrome connection">
                 <Dot tone={tone(conn.status)} />chrome {conn.status}
               </button>
             )}
@@ -164,7 +168,7 @@
               </button>
             )}
             <span style={{ marginLeft: 'auto' }} />
-            {pending > 0 && <Button size="sm" variant="primary" onClick={() => go('confirm')}>{pending} to confirm</Button>}
+            {pending > 0 && <Button size="sm" variant="primary" onClick={() => go('approvals')}>{pending} to approve</Button>}
             <Button size="sm" variant="ghost" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label="Toggle theme" title="Toggle light/dark">{theme === 'dark' ? '◐ light' : '◑ dark'}</Button>
           </header>
           <Page api={api} live={live} go={go} toast={toast} params={route.params} setParams={setParams} />

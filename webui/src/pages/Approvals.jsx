@@ -1,7 +1,8 @@
-/* Confirmations: the pending queue of irreversible actions. Only a human click here resolves one. */
+/* Approvals: the pending queue of irreversible actions (only a human click here resolves one), and the
+   buttons the guard remembered per site. */
 (function () {
-  const { Button, Badge, Card, Empty, PageHead } = window.BA.ui;
-  const { fmtAgo, actionLabel, rememberFor, siteOf, sendingTarget } = window.BA.view;
+  const { Button, Badge, Card, Empty, Loading, ErrorLine, PageHead, useAsync } = window.BA.ui;
+  const { fmtAgo, actionLabel, rememberFor, siteOf, sendingTarget, learnedRow } = window.BA.view;
 
   function Row({ label, children }) {
     return (
@@ -82,19 +83,60 @@
     );
   }
 
-  function Confirmations({ api, live, toast }) {
+  // What each button did when clicked, and whether the user overrode it. Forget makes it unknown again.
+  function Remembered({ api, toast }) {
+    const res = useAsync(() => api.learned(), [api]);
+    const [busy, setBusy] = React.useState(null);
+    const forget = async (l) => {
+      setBusy(l.key);
+      try {
+        await api.forgetLearned(l.key);
+        res.setData(res.data.filter((x) => x.key !== l.key));
+        toast(`forgot ${l.name}`);
+      } catch (e) { toast(e.message, 'danger'); }
+      setBusy(null);
+    };
+    return (
+      <Card title="Remembered buttons" meta="learned from what each click sent; forget one to ask about it again" pad={false}>
+        {!res.data
+          ? <div style={{ padding: 12 }}><ErrorLine error={res.error} onRetry={res.reload} />{!res.error && <Loading />}</div>
+          : res.data.length === 0
+            ? <Empty>nothing remembered yet</Empty>
+            : <div className="ba-table-wrap"><table className="ba-table">
+              <thead><tr><th>Site</th><th>Button</th><th>What it did</th><th>Your choice</th><th></th></tr></thead>
+              <tbody>{res.data.map((l) => {
+                const r = learnedRow(l);
+                return (
+                  <tr key={l.key}>
+                    <td className="mono">{r.site}</td>
+                    <td className="mono">{r.button}</td>
+                    <td>{r.did}</td>
+                    <td>{r.choice}</td>
+                    <td><Button size="sm" variant="ghost" onClick={() => forget(l)} disabled={busy === l.key} aria-label={`Forget ${l.name} on ${r.site}`}>Forget</Button></td>
+                  </tr>
+                );
+              })}</tbody>
+            </table></div>}
+      </Card>
+    );
+  }
+
+  function Approvals({ api, live, toast }) {
     const list = live.confirmations;
     return (
       <div className="ba-page">
-        <PageHead title="Confirmations" sub="submit, publish, pay, send and delete wait here for you. The model can't answer these." >
+        <PageHead title="Approvals" sub="submit, publish, pay, send and delete wait here for you. The model can't answer these.">
           <Badge tone={list.length ? 'warn' : 'outline'}>{list.length} pending</Badge>
         </PageHead>
-        {list.length === 0
-          ? <Card><Empty>nothing waiting — new requests show up here live</Empty></Card>
-          : <div className="ba-grid">{list.map((c) => <Item key={c.id} c={c} api={api} toast={toast} />)}</div>}
+        <div className="ba-grid">
+          {list.length === 0
+            ? <Card><Empty>nothing waiting — new requests show up here live</Empty></Card>
+            : list.map((c) => <Item key={c.id} c={c} api={api} toast={toast} />)}
+          <Remembered api={api} toast={toast} />
+        </div>
       </div>
     );
   }
 
-  window.BA.pages = Object.assign(window.BA.pages || {}, { Confirmations });
+  window.BA.pages = Object.assign(window.BA.pages || {}, { Approvals });
 })();

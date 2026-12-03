@@ -40,6 +40,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/recaps?limit=20` | | `Recap[]` (newest first) |
 | GET | `/api/audit?q=&kind=&outcome=&run_id=&since=&limit=200` | | `{ "entries": AuditEntry[], "total" }` |
 | GET | `/api/usage?days=30` | | `Usage` |
+| GET | `/api/overview?period=today\|7d\|30d\|all` | | `Overview` (the dashboard's first page; shape in `docs/api.md`, 400 for another period) |
 | GET | `/api/settings` | | `Settings` |
 | PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref) |
 | GET | `/api/learned` | | `Learned[]` |

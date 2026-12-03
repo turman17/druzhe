@@ -39,13 +39,9 @@ test('placeholders finds vars and profile refs once, in order', () => {
   assert.deepEqual(v.placeholders({ url: 'https://x.test/50%off' }), []);
 });
 
-test('totals and replay share', () => {
+test('step totals', () => {
   const steps = [{ tier: 'replay' }, { tier: 'cheap', input_tokens: 10, output_tokens: 2, cost_usd: 0.001 }, { tier: 'top', input_tokens: 5, output_tokens: 1, cost_usd: 0.01 }];
   assert.deepEqual(v.sumTotals(steps), { llm_calls: 2, input_tokens: 15, output_tokens: 3, cost_usd: 0.011 });
-  assert.equal(v.replayShare({ replay_steps: 3, llm_steps: 1 }), 0.75);
-  assert.equal(v.replayShare({ replay_steps: 0, llm_steps: 0 }), null);
-  assert.deepEqual(v.usageTotals([{ runs: 1, cost_usd: 1 }, { runs: 2, cost_usd: 0.5, replay_steps: 4 }]),
-    { runs: 3, llm_calls: 0, input_tokens: 0, output_tokens: 0, cost_usd: 1.5, replay_steps: 4, llm_steps: 0 });
 });
 
 test('audit filter', () => {
@@ -168,4 +164,49 @@ test('agent rows and the Welcome headline', () => {
     { id: 'claude', steps: [{ what: 'mcp add', error: 'no auth' }, { what: 'skill install', error: 'later' }] },
     { id: 'codex', steps: [{ what: 'mcp add' }] },
   ]), { claude: 'no auth' });
+});
+
+test('overview helpers: agent colors by entity, ≈, percent, minutes, when', () => {
+  assert.equal(v.agentColor('Claude Code'), 'var(--agent-1)');
+  assert.equal(v.agentColor('Codex'), 'var(--agent-2)');
+  assert.equal(v.agentColor('Unknown'), 'var(--agent-other)');
+  assert.equal(v.approx(true, '$0.37'), '≈$0.37');
+  assert.equal(v.approx(false, '$0.37'), '$0.37');
+  assert.equal(v.fmtPct(0.846), '85%');
+  assert.equal(v.fmtPct(null), '–');
+  assert.equal(v.fmtMinutes(42.4), '42 min');
+  assert.equal(v.fmtMinutes(210), '3.5 h');
+  assert.equal(v.fmtMinutes(120), '2 h');
+  const now = new Date(2026, 11, 3, 16, 40).getTime();
+  assert.equal(v.fmtWhen(new Date(2026, 11, 3, 9, 5).getTime(), now), '09:05');
+  assert.equal(v.fmtWhen(new Date(2026, 11, 1, 9, 5).getTime(), now), 'Tue 09:05');
+  assert.equal(v.fmtWhen(new Date(2026, 10, 12, 9, 5).getTime(), now), 'Nov 12');
+  assert.equal(v.fmtWhen(null, now), '–');
+  assert.deepEqual(v.PERIODS.map((p) => p.value), ['today', '7d', '30d', 'all']);
+});
+
+test('stackDays: segments in slot order, nice axis max, agents with nothing dropped', () => {
+  const days = [
+    { day: '2026-12-01', tasks: 3, cost_usd: 0.5, by_agent: [{ agent: 'Codex', tasks: 1, cost_usd: 0.1 }, { agent: 'Claude Code', tasks: 2, cost_usd: 0.4 }] },
+    { day: '2026-12-02', tasks: 0, cost_usd: 0, by_agent: [{ agent: 'Gemini CLI', tasks: 0, cost_usd: 0 }] },
+    { day: '2026-12-03', tasks: 7, cost_usd: 1.3, by_agent: [{ agent: 'Standalone', tasks: 7, cost_usd: 1.3 }] },
+  ];
+  const s = v.stackDays(days, 'tasks');
+  assert.deepEqual(s.agents, ['Claude Code', 'Codex', 'Standalone']);
+  assert.deepEqual(s.cols[0].segs.map((x) => x.agent), ['Claude Code', 'Codex']);
+  assert.deepEqual(s.cols[1].segs, []);
+  assert.equal(s.max, 8);
+  assert.deepEqual(s.ticks.map((t) => +t.toFixed(2)), [2.67, 5.33, 8]);
+  assert.equal(v.stackDays(days, 'cost_usd').max, 1.5);
+  assert.equal(v.stackDays([], 'tasks').max, 1);
+  assert.equal(v.niceMax(0.37), 0.4);
+  assert.equal(v.niceMax(1100), 1500);
+});
+
+test('outcome shares and the empty overview', () => {
+  assert.deepEqual(v.outcomeShares({ done: 3, failed: 1, stopped: 0 }),
+    [{ outcome: 'done', share: 0.75, n: 3 }, { outcome: 'failed', share: 0.25, n: 1 }]);
+  assert.deepEqual(v.outcomeShares({ done: 0, failed: 0, stopped: 0 }), []);
+  assert.ok(v.overviewEmpty({ tiles: { tasks: { total: 0 } }, tasks: [] }));
+  assert.ok(!v.overviewEmpty({ tiles: { tasks: { total: 1 } }, tasks: [{}] }));
 });
