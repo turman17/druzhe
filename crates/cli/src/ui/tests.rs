@@ -141,7 +141,13 @@ fn mock(name: &str) -> Value {
 /// `learned` (a confirmation's learned-approval line), `sending` (what a held click would
 /// send, absent when asked before acting) and a flow's `schedule` may be missing on either side.
 fn same_shape(actual: &Value, mock: &Value, at: &str) {
-    const OPTIONAL: [&str; 5] = ["error", "restart_required", "learned", "sending", "schedule"];
+    const OPTIONAL: [&str; 5] = [
+        "error",
+        "restart_required",
+        "learned",
+        "sending",
+        "schedule",
+    ];
     const OPAQUE: [&str; 3] = ["action", "flow", "var_defaults"];
     match (actual, mock) {
         (Value::Object(a), Value::Object(m)) => {
