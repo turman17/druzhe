@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>You’re booked · Larchwick</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header class="wrap top" id="top"></header>
+<main class="wrap">
+  <section class="done" aria-labelledby="h">
+    <div class="ph" id="ph"></div>
+    <div class="copy">
+      <div class="tick" aria-hidden="true"><svg viewBox="0 0 30 30"><path d="M7 15.5l5.5 5.5L23 10"/></svg></div>
+      <h1 id="h"></h1>
+      <p class="lede" id="lede"></p>
+      <dl>
+        <div><dt>Booking</dt><dd id="ref"></dd></div>
+        <div><dt>Guests</dt><dd id="guests"></dd></div>
+        <div><dt>Check in</dt><dd id="in"></dd></div>
+        <div><dt>Check out</dt><dd id="out"></dd></div>
+        <div><dt>Total</dt><dd id="total"></dd></div>
+        <div><dt>Confirmation sent to</dt><dd id="email"></dd></div>
+      </dl>
+      <div class="actions"><a class="btn" href="#">View your trip</a><a class="btn ghost" href="index.html">Back to Larchwick</a></div>
+    </div>
+  </section>
+</main>
+<script src="site.js"></script>
+<script>
+  header('Stays');
+  const q = new URLSearchParams(location.search), s = stay(q);
+  const c = CABINS.find((x) => x.id === q.get('id')) || CABINS[0];
+  let b = {};
+  try { b = JSON.parse(sessionStorage.getItem('booking')) || {}; } catch {}
+  $('#ph').innerHTML = scene(c, 2);
+  const first = (b.name || 'friend').split(' ')[0];
+  $('#h').textContent = `You’re going to ${c.name.replace(/^The /, '')}, ${first}.`;
+  $('#lede').textContent = `${c.host} will message you the gate code and directions the day before you arrive.`;
+  $('#ref').textContent = `LW-${(c.id.length * 7919 + s.checkin.replaceAll('-', '') % 9973).toString(36).toUpperCase()}`;
+  $('#guests').textContent = `${s.guests} guest${s.guests === 1 ? '' : 's'}`;
+  const [a, z] = s.label.split(' – ');
+  $('#in').textContent = `${a}, from 3 pm`;
+  $('#out').textContent = `${z}, by 11 am`;
+  $('#total').textContent = b.total || usd(quote(c, s).total);
+  $('#email').textContent = b.email || 'your email';
+</script>
+</body></html>

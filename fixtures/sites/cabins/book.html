@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Confirm your stay · Larchwick</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header class="wrap top" id="top"></header>
+<main class="wrap">
+  <a class="back" id="back" href="#">← Back to the cabin</a>
+  <div class="book">
+    <form id="form" novalidate aria-labelledby="h">
+      <h1 id="h">Confirm your stay</h1>
+      <section class="step" aria-labelledby="who-h">
+        <h2 id="who-h">Who’s coming</h2>
+        <div class="inputs">
+          <label class="in wide"><span>Full name</span><input id="name" name="name" autocomplete="name" placeholder="As on your ID" required></label>
+          <label class="in"><span>Email</span><input id="email" name="email" type="email" autocomplete="email" placeholder="For the confirmation" required></label>
+          <label class="in"><span>Phone</span><input id="phone" name="phone" type="tel" autocomplete="tel" placeholder="The host may text on arrival" required></label>
+        </div>
+      </section>
+      <section class="step" aria-labelledby="pay-h">
+        <h2 id="pay-h">Payment</h2>
+        <div class="card-on-file">
+          <span class="cc" aria-hidden="true"></span>
+          <div><b>Card on file</b><p>The card saved to your Larchwick account is charged when the host accepts.</p></div>
+          <span class="ok"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Ready</span>
+        </div>
+        <p class="fine">Free cancellation until 48 hours before check-in. After that, the first night is non-refundable. By confirming you agree to the house rules and to Larchwick’s booking terms.</p>
+      </section>
+      <button class="btn clay block" id="confirm" type="submit"><span class="spin" aria-hidden="true"></span><span>Confirm and pay</span></button>
+      <p class="err" id="err" role="alert"></p>
+    </form>
+    <aside class="sumcard" aria-labelledby="sum-h">
+      <div class="head"><div class="ph" id="ph"></div><div><h3 id="sum-h"></h3><p id="sum-sub"></p><span class="rate" id="sum-rate"></span></div></div>
+      <div class="kv"><span>Dates</span><b id="dates"></b></div>
+      <div class="kv"><span>Guests</span><b id="guests"></b></div>
+      <ul class="lines" id="lines" aria-label="Price breakdown"></ul>
+    </aside>
+  </div>
+</main>
+<footer class="wrap"><span>© Larchwick Cabins · A fictional demo site</span><span>Help · Hosting · Privacy</span></footer>
+<script src="site.js"></script>
+<script>
+  header('Stays');
+  const q = new URLSearchParams(location.search), s = stay(q);
+  const c = CABINS.find((x) => x.id === q.get('id')) || CABINS[0], p = quote(c, s);
+  $('#back').href = `cabin.html?id=${c.id}&${stayQuery(s)}`;
+  $('#ph').innerHTML = scene(c, 0);
+  $('#sum-h').textContent = c.name;
+  $('#sum-sub').textContent = `${c.region} · ${c.view}`;
+  $('#sum-rate').innerHTML = `${star}${c.rating.toFixed(2)} · ${c.reviews} reviews`;
+  $('#dates').textContent = s.label;
+  $('#guests').textContent = `${s.guests} guest${s.guests === 1 ? '' : 's'}`;
+  $('#lines').innerHTML = `<li><span>${usd(c.price)} × ${s.nights} night${s.nights === 1 ? '' : 's'}</span><span>${usd(p.nightly)}</span></li>
+    <li><span>Cleaning fee</span><span>${usd(p.fee)}</span></li>
+    <li class="total"><span>Total (USD)</span><span>${usd(p.total)}</span></li>`;
+
+  $('#form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = e.target, bad = [...f.querySelectorAll('input')].filter((i) => !i.checkValidity() || !i.value.trim());
+    f.querySelectorAll('.in').forEach((l) => l.classList.toggle('bad', bad.includes(l.querySelector('input'))));
+    if (bad.length) {
+      $('#err').textContent = 'Please fill in your name, email and phone.';
+      $('#err').classList.add('on');
+      bad[0].focus();
+      return;
+    }
+    $('#err').classList.remove('on');
+    const booking = { cabin: c.name, dates: s.long, guests: s.guests, total: usd(p.total),
+                      name: $('#name').value.trim(), email: $('#email').value.trim() };
+    const btn = $('#confirm');
+    btn.disabled = true; btn.classList.add('busy');
+    fetch('book', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(booking) })
+      .then((r) => { if (!r.ok) throw new Error(r.status); })
+      .then(() => {
+        sessionStorage.setItem('booking', JSON.stringify({ ...booking, id: c.id, ...s }));
+        location.href = `confirmed.html?id=${c.id}&${stayQuery(s)}`;
+      })
+      .catch(() => {
+        btn.disabled = false; btn.classList.remove('busy');
+        $('#err').textContent = 'Your booking wasn’t sent, and you haven’t been charged. You can try again.';
+        $('#err').classList.add('on');
+      });
+  });
+</script>
+</body></html>

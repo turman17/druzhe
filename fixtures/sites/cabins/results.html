@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stays · Larchwick</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header class="wrap top" id="top"></header>
+<main class="wrap">
+  <div class="bar">
+    <div class="summary" aria-label="Your search"><span id="s-where"></span><span id="s-when"></span><span id="s-guests"></span>
+      <a class="btn" href="index.html">Change search</a></div>
+  </div>
+  <div class="layout">
+    <aside class="filters" aria-labelledby="filters-h">
+      <h2 id="filters-h">Filters</h2>
+      <fieldset>
+        <legend>Price per night</legend>
+        <div class="pills" id="price">
+          <label class="pill"><input type="radio" name="max" value=""><span>Any price</span></label>
+          <label class="pill"><input type="radio" name="max" value="150"><span>Under $150</span></label>
+          <label class="pill"><input type="radio" name="max" value="200"><span>Under $200</span></label>
+          <label class="pill"><input type="radio" name="max" value="250"><span>Under $250</span></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>The view</legend>
+        <label class="switch"><span>Lake view<small>On the water, with a dock</small></span><span class="ctl"><input type="checkbox" role="switch" id="lake"><span class="knob"></span></span></label>
+      </fieldset>
+      <fieldset>
+        <legend>Comforts</legend>
+        <label class="switch"><span>Wood stove</span><span class="ctl"><input type="checkbox" role="switch" id="stove"><span class="knob"></span></span></label>
+        <label class="switch"><span>Sauna</span><span class="ctl"><input type="checkbox" role="switch" id="sauna"><span class="knob"></span></span></label>
+      </fieldset>
+      <button class="reset link" type="button" id="reset">Clear all filters</button>
+    </aside>
+    <section aria-labelledby="count">
+      <div class="list-head">
+        <div><h1 id="count" aria-live="polite"></h1><p id="count-sub"></p></div>
+        <label class="sort">Sort by <select id="sort"><option value="">Recommended</option><option value="price">Price: low to high</option><option value="rating">Top rated</option></select></label>
+      </div>
+      <ul class="grid" id="grid" aria-label="Cabins"></ul>
+    </section>
+  </div>
+</main>
+<footer class="wrap"><span>© Larchwick Cabins · A fictional demo site</span><span>Help · Hosting · Privacy</span></footer>
+<script src="site.js"></script>
+<script>
+  header('Stays');
+  const q = new URLSearchParams(location.search), s = stay(q), region = q.get('region') || '';
+  $('#s-where').innerHTML = `<b>${esc(region || 'Anywhere')}</b>`;
+  $('#s-when').textContent = s.label;
+  $('#s-guests').textContent = `${s.guests} guest${s.guests === 1 ? '' : 's'}`;
+
+  // Filters start from the URL (so a filtered view can be linked) and update it as they change.
+  $(`#price input[value="${q.get('max') || ''}"]`).checked = true;
+  $('#lake').checked = q.get('lake') === '1';
+  $('#stove').checked = q.get('stove') === '1';
+  $('#sauna').checked = q.get('sauna') === '1';
+  $('#sort').value = q.get('sort') || '';
+
+  const thumbs = new Map(CABINS.map((c) => [c.id, scene(c, 0)]));
+
+  function render() {
+    const max = Number($('#price input:checked').value) || Infinity;
+    let list = CABINS.filter((c) => (!region || c.region === region) && c.sleeps >= s.guests && c.price < max
+      && (!$('#lake').checked || c.lake) && (!$('#stove').checked || c.stove) && (!$('#sauna').checked || c.sauna));
+    if ($('#sort').value === 'price') list = [...list].sort((a, b) => a.price - b.price);
+    if ($('#sort').value === 'rating') list = [...list].sort((a, b) => b.rating - a.rating);
+    $('#count').textContent = `${list.length} ${list.length === 1 ? 'stay' : 'stays'}${region ? ` in ${region}` : ' in the Northwoods'}`;
+    $('#count-sub').textContent = `${s.label} · ${s.nights} night${s.nights === 1 ? '' : 's'} · prices include the $${CLEANING_FEE} cleaning fee in the total`;
+    $('#grid').replaceChildren(...list.map((c, i) => el(`<li><a class="card" style="animation-delay:${i * 40}ms" href="cabin.html?id=${c.id}&${stayQuery(s)}">
+      <div class="ph">${thumbs.get(c.id)}<span class="badge">${c.view}</span></div>
+      <div class="meta"><h3>${esc(c.name)}</h3><span class="rate">${star}${c.rating.toFixed(2)}</span></div>
+      <div class="sub">${c.region} · Sleeps ${c.sleeps}</div>
+      <div class="price"><b>${usd(c.price)}</b> night · ${usd(quote(c, s).total)} total</div></a></li>`)));
+    if (!list.length) $('#grid').append(el('<li class="empty">No cabins match all of these filters. Try a higher price or fewer filters.</li>'));
+    const u = new URLSearchParams(q);
+    const set = (k, v) => (v ? u.set(k, v) : u.delete(k));
+    set('max', $('#price input:checked').value); set('lake', $('#lake').checked && '1');
+    set('stove', $('#stove').checked && '1'); set('sauna', $('#sauna').checked && '1'); set('sort', $('#sort').value);
+    history.replaceState(null, '', `?${u}`);
+  }
+  document.querySelector('.filters').addEventListener('change', render);
+  $('#sort').addEventListener('change', render);
+  $('#reset').onclick = () => { $('#price input[value=""]').checked = true; for (const id of ['lake', 'stove', 'sauna']) $(`#${id}`).checked = false; render(); };
+  render();
+</script>
+</body></html>
