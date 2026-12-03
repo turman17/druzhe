@@ -1,0 +1,68 @@
+<!doctype html>
+<!-- how-it-works.png: host → MCP → Druzhe → your Chrome, sketched; three notes underneath. -->
+<html lang="en"><head><meta charset="utf-8"><link rel="stylesheet" href="card.css"><style>
+  body { width: 1100px; height: 600px; position: relative; overflow: hidden; font-family: var(--hand); }
+  svg.ink { position: absolute; inset: 0; }
+  .t { position: absolute; line-height: 1.15; }
+  .h1 { font-size: 46px; font-weight: 700; color: var(--druzhe-teal-400); }
+  .path { font-size: 28px; color: var(--mid); }
+  .name { font-size: 38px; font-weight: 700; }
+  .body { font-size: 26px; color: #C9D6D3; }
+  .k { font-size: 25px; font-weight: 700; }
+  .lbl { font-size: 22px; color: var(--mid); }
+  .note { font-size: 26px; font-weight: 700; }
+  .note .s { display: block; font-weight: 500; color: #C9D6D3; font-size: 23px; margin-top: 4px; }
+</style></head>
+<body>
+<svg class="ink" width="1100" height="600" viewBox="0 0 1100 600" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <filter id="rough" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="7"/>
+      <feDisplacementMap in="SourceGraphic" scale="3.2"/>
+    </filter>
+    <marker id="head" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+      <path d="M1 1 L10 6 L1 11" stroke="#8FA6A2" stroke-width="1.6" fill="none"/>
+    </marker>
+  </defs>
+  <g filter="url(#rough)" stroke-width="2.4">
+    <!-- host, druzhe, chrome -->
+    <rect x="30" y="112" width="270" height="290" rx="22" stroke="#5B706C"/>
+    <rect x="392" y="96" width="330" height="322" rx="24" stroke="#2DD4BF" stroke-width="3"/>
+    <rect x="420" y="190" width="274" height="206" rx="16" stroke="#3E5753"/>
+    <rect x="812" y="112" width="258" height="290" rx="22" stroke="#5B706C"/>
+    <!-- arrows -->
+    <path d="M302 258 C 330 252, 360 262, 388 256" stroke="#8FA6A2" marker-end="url(#head)"/>
+    <path d="M724 258 C 752 252, 782 262, 808 256" stroke="#8FA6A2" marker-end="url(#head)"/>
+    <!-- notes -->
+    <rect x="30" y="452" width="334" height="104" rx="18" stroke="#D97706"/>
+    <rect x="384" y="452" width="334" height="104" rx="18" stroke="#D97706"/>
+    <rect x="738" y="452" width="332" height="104" rx="18" stroke="#2DD4BF"/>
+  </g>
+</svg>
+
+<div class="t h1" style="left:34px; top:26px">how it works</div>
+<div class="t path" style="left:310px; top:40px">host → MCP → druzhe → your Chrome</div>
+
+<div class="t name" style="left:58px; top:136px">host</div>
+<div class="t body" style="left:58px; top:194px">Claude · Codex<br>Gemini · ChatGPT<br><span style="color:var(--mid)">the brain, on your<br>own subscription</span></div>
+
+<div class="t lbl" style="left:318px; top:222px">MCP</div>
+
+<div class="t name teal" style="left:420px; top:118px">druzhe</div>
+<div class="t lbl" style="left:556px; top:132px">Rust · local</div>
+<div class="t body" style="left:446px; top:206px; line-height:1.4">
+  <span class="k teal">tools</span> &nbsp;snapshot · act · read<br>
+  <span class="k amber">guard</span> &nbsp;allowlist · holds<br>
+  <span class="k teal">flows</span> &nbsp;saved runs, replay<br>
+  <span class="k" style="color:#C9D6D3">audit</span> &nbsp;every action
+</div>
+
+<div class="t lbl" style="left:740px; top:222px">relay</div>
+
+<div class="t name" style="left:840px; top:136px">your Chrome</div>
+<div class="t body" style="left:840px; top:194px">the Druzhe extension<br>your logins, your tabs<br><span style="color:var(--mid)">agent tabs only,<br>unless you say so</span></div>
+
+<div class="t note amber" style="left:54px; top:468px">irreversible → held<span class="s">you approve or deny</span></div>
+<div class="t note amber" style="left:408px; top:468px">CAPTCHA → handed to you<span class="s">Druzhe waits, then goes on</span></div>
+<div class="t note teal" style="left:762px; top:468px">done → flow<span class="s">replays with 0 model calls</span></div>
+</body></html>
