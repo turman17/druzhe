@@ -1,0 +1,10 @@
+<!doctype html>
+<!-- Holds the built side panel at Chrome's side panel width (headless windows can't be that
+     narrow). render_images.sh serves it next to extension/dist with sidepanel-fake.js. -->
+<html lang="en"><head><meta charset="utf-8"><style>
+  html, body { margin: 0; background: #0B1514; }
+  body { padding: 24px; display: inline-block; }
+  iframe { display: block; width: 380px; height: 912px; border: 1px solid rgba(45, 212, 191, .28);
+           border-radius: 14px; background: #0B1514; }
+</style></head>
+<body><iframe src="sidepanel.html" title="Druzhe side panel"></iframe></body></html>

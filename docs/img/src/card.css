@@ -1,0 +1,37 @@
+/* Shared by the README cards: the brand fonts (OFL, in fonts/) and the dark card look.
+   Colors come from design/tokens.css, which render_images.sh copies next to this file. */
+@import url("tokens.css");
+
+@font-face { font-family: "Literata"; font-weight: 600; src: url("fonts/literata-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Archivo"; font-weight: 500; src: url("fonts/archivo-latin-500-normal.woff2") format("woff2"); }
+@font-face { font-family: "Archivo"; font-weight: 600; src: url("fonts/archivo-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Plex Mono"; font-weight: 400; src: url("fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Plex Mono"; font-weight: 500; src: url("fonts/ibm-plex-mono-latin-500-normal.woff2") format("woff2"); }
+@font-face { font-family: "Plex Mono"; font-weight: 600; src: url("fonts/ibm-plex-mono-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Caveat"; font-weight: 500; src: url("fonts/caveat-latin-500-normal.woff2") format("woff2"); }
+@font-face { font-family: "Caveat"; font-weight: 700; src: url("fonts/caveat-latin-700-normal.woff2") format("woff2"); }
+
+:root {
+  --bg: var(--druzhe-ink);
+  --card: var(--druzhe-ink-2);
+  --line: var(--druzhe-line);
+  --hair: rgba(255, 255, 255, 0.07);
+  --text: #E6F0EE;
+  --mid: #8FA6A2;
+  --dim: #5B706C;
+  --mono: "Plex Mono", ui-monospace, monospace;
+  --sans: "Archivo", system-ui, sans-serif;
+  --serif: "Literata", Georgia, serif;
+  --hand: "Caveat", cursive;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--text); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand svg { display: block; }
+.wordmark { font-family: var(--serif); font-weight: 600; letter-spacing: -0.01em; }
+.mono { font-family: var(--mono); }
+.teal { color: var(--druzhe-teal-400); }
+.amber { color: var(--druzhe-amber-400); }
