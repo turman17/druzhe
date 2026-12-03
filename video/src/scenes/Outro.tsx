@@ -31,7 +31,7 @@ export const Outro: React.FC = () => {
           <span style={{ display: "inline-block", width: 28, height: 52, marginLeft: 4, verticalAlign: "-8px", background: C.teal400, opacity: caret ? 1 : 0 }} />
         </div>
         <div style={{ font: `500 40px/1 ${FONT}`, color: C.muted, opacity: repo, transform: `translateY(${(1 - repo) * 12}px)` }}>
-          github.com/<span style={{ color: C.paper }}>turman17/browser-agent</span>
+          github.com/<span style={{ color: C.paper }}>turman17/druzhe</span>
         </div>
       </div>
     </AbsoluteFill>

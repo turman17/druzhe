@@ -32,7 +32,7 @@ if (!existsSync(bin)) {
   if (process.platform !== "darwin" && process.platform !== "linux") {
     console.error(
       `druzhe ships macOS and Linux binaries only (this is ${process.platform}); on Windows use WSL.\n` +
-        "Homebrew and curl | sh: https://github.com/turman17/browser-agent#install",
+        "Homebrew and curl | sh: https://github.com/turman17/druzhe#install",
     );
     process.exit(1);
   }

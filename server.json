@@ -4,7 +4,7 @@
   "title": "Druzhe",
   "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
   "repository": {
-    "url": "https://github.com/turman17/browser-agent",
+    "url": "https://github.com/turman17/druzhe",
     "source": "github"
   },
   "version": "0.1.0",

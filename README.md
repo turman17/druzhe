@@ -2,11 +2,11 @@
 
 **A browser agent for your own Chrome that asks before anything leaves it.**
 
-[![Release](https://img.shields.io/github/v/release/turman17/browser-agent?style=flat-square&color=0F766E)](https://github.com/turman17/browser-agent/releases)
-[![Downloads](https://img.shields.io/github/downloads/turman17/browser-agent/total?style=flat-square&label=downloads&color=0F766E)](https://github.com/turman17/browser-agent/releases)
+[![Release](https://img.shields.io/github/v/release/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/releases)
+[![Downloads](https://img.shields.io/github/downloads/turman17/druzhe/total?style=flat-square&label=downloads&color=0F766E)](https://github.com/turman17/druzhe/releases)
 [![npm installs](https://img.shields.io/npm/dt/druzhe?style=flat-square&label=npm%20installs&color=0F766E)](https://www.npmjs.com/package/druzhe)
-[![Stars](https://img.shields.io/github/stars/turman17/browser-agent?style=flat-square&color=0F766E)](https://github.com/turman17/browser-agent/stargazers)
-[![License](https://img.shields.io/github/license/turman17/browser-agent?style=flat-square&color=0F766E)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/stargazers)
+[![License](https://img.shields.io/github/license/turman17/druzhe?style=flat-square&color=0F766E)](LICENSE)
 
 ![Druzhe booking a cabin: the payment request is held until you approve](docs/druzhe.webp)
 
@@ -30,7 +30,7 @@ brew install turman17/tap/druzhe
 On Linux, or macOS without Homebrew:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/turman17/browser-agent/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/turman17/druzhe/main/install.sh | sh
 ```
 
 With Node.js you can skip the install and run `npx -y druzhe` instead.
@@ -43,7 +43,7 @@ MCP server and the Druzhe skill, installs the native host for the extension, and
 
 ![The dashboard after install: Connected to your agents](docs/img/ui-connected.webp)
 
-In Claude Code you can use the plugin instead: `claude plugin marketplace add turman17/browser-agent`,
+In Claude Code you can use the plugin instead: `claude plugin marketplace add turman17/druzhe`,
 then `claude plugin install druzhe@druzhe`.
 
 **3. Add the extension to Chrome.** The Chrome Web Store listing is pending; until then run

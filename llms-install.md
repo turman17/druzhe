@@ -10,7 +10,7 @@ Pick one:
 
 ```sh
 brew install turman17/tap/druzhe
-curl -fsSL https://raw.githubusercontent.com/turman17/browser-agent/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/turman17/druzhe/main/install.sh | sh
 ```
 
 `npx -y druzhe <command>` also works where Node.js is installed.
@@ -29,9 +29,9 @@ client to avoid duplicate servers:
 
 | Client | Install |
 | --- | --- |
-| Claude Code | `claude plugin marketplace add turman17/browser-agent`, then `claude plugin install druzhe@druzhe`; or `claude mcp add --scope user druzhe -- druzhe mcp` |
-| Codex | `codex plugin marketplace add turman17/browser-agent`; or `codex mcp add druzhe -- druzhe mcp` |
-| Gemini CLI | `gemini extensions install https://github.com/turman17/browser-agent`; or `gemini mcp add -s user druzhe druzhe mcp` |
+| Claude Code | `claude plugin marketplace add turman17/druzhe`, then `claude plugin install druzhe@druzhe`; or `claude mcp add --scope user druzhe -- druzhe mcp` |
+| Codex | `codex plugin marketplace add turman17/druzhe`; or `codex mcp add druzhe -- druzhe mcp` |
+| Gemini CLI | `gemini extensions install https://github.com/turman17/druzhe`; or `gemini mcp add -s user druzhe druzhe mcp` |
 | Antigravity | From a checkout: `agy plugin install ./integrations/antigravity` |
 | Cursor, VS Code | The install badges in the README, or any client: command `druzhe`, args `["mcp"]` |
 

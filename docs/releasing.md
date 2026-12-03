@@ -8,7 +8,7 @@ publishes a GitHub Release, pushes the Homebrew formula to the tap, then `publis
 ## One-time setup (on GitHub, before the first release)
 
 1. Create the public tap repo `turman17/homebrew-tap` (can be empty). dist pushes `Formula/druzhe.rb`.
-2. Add repo secrets in `turman17/browser-agent` → Settings → Secrets and variables → Actions:
+2. Add repo secrets in `turman17/druzhe` → Settings → Secrets and variables → Actions:
 
    | Secret | What | How |
    |---|---|---|

@@ -3,14 +3,14 @@
 # fall back to a source build when run from a checkout, then point at `druzhe connect`.
 # Re-runnable. Installs `druzhe` and its old-name alias `bagent`.
 #
-#   curl -fsSL https://raw.githubusercontent.com/turman17/browser-agent/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/turman17/druzhe/main/install.sh | sh
 #
 # Env: BIN_DST (install dir, default ~/.local/bin), DRUZHE_VERSION (pin a tag like v0.2.0),
 #      DRUZHE_FROM_SOURCE=1 or `--from-source` (force building from a checkout),
 #      DRUZHE_INSTALL_BINARY_ONLY=1 (skip the final hints).
 set -eu
 
-REPO="turman17/browser-agent"
+REPO="turman17/druzhe"
 BIN_DST="${BIN_DST:-$HOME/.local/bin}"
 TMP_ROOT="$(mktemp -d)"
 cleanup() { rm -rf "$TMP_ROOT"; }
