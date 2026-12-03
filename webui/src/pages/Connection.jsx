@@ -1,6 +1,7 @@
-/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup. */
+/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup,
+   and the coding agents Druzhe is connected to (the Welcome page's card). */
 (function () {
-  const { Button, Badge, StatusBadge, Card, Field, Input, Seg, Empty, PageHead } = window.BA.ui;
+  const { Button, Badge, StatusBadge, Card, Field, Input, Seg, Empty, PageHead, useAgents, AgentsCard } = window.BA.ui;
   const { fmtAgo } = window.BA.view;
 
   function CopyCommand({ cmd, toast }) {
@@ -47,7 +48,8 @@
   function Connection({ api, live, toast }) {
     const c = live.connection;
     const [busy, setBusy] = React.useState(false);
-    if (!c) return <div className="ba-page"><PageHead title="Connection" /><Empty>no connection info yet</Empty></div>;
+    const agents = useAgents(api, toast, false);
+    if (!c) return <div className="ba-page"><PageHead title="Connection" /><Empty>no connection info yet</Empty><AgentsCard agents={agents} /></div>;
     const setMode = async (mode) => {
       if (mode === c.mode) return;
       setBusy(true);
@@ -63,6 +65,7 @@
           <StatusBadge status={c.status} />
         </PageHead>
         <div className="ba-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', alignItems: 'start' }}>
+          <AgentsCard agents={agents} />
           <Card title="Chrome mode" actions={<Seg value={c.mode} onChange={busy ? () => {} : setMode} items={[{ value: 'auto_connect', label: 'Auto-connect' }, { value: 'extension', label: 'Extension' }]} />}>
             {c.mode === 'auto_connect' ? (
               <div className="ba-grid" style={{ gap: 10 }}>

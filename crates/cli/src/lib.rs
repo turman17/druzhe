@@ -2,6 +2,7 @@
 //! socket server (and the MCP server and dashboard) call.
 
 pub mod activity;
+pub mod agents;
 pub mod api;
 pub mod bench;
 pub mod bridge;
@@ -17,6 +18,7 @@ pub mod record;
 pub mod run;
 pub mod service;
 pub mod setup;
+pub mod skills;
 pub mod ui;
 
 #[cfg(test)]

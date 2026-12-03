@@ -43,8 +43,23 @@ pub struct Cli {
     /// Print raw JSON responses.
     #[arg(long, global = true)]
     pub json: bool,
+    /// None (a bare `druzhe`): see `bare_command`.
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub cmd: Option<Cmd>,
+}
+
+/// What a bare `druzhe` runs: from an interactive terminal the dashboard, which opens on its
+/// Welcome page the first time; with piped stdin (a host app starting it) or `DRUZHE_NO_UI`
+/// set, the MCP server.
+pub fn bare_command(stdin_tty: bool, no_ui: bool) -> Cmd {
+    if stdin_tty && !no_ui {
+        Cmd::Ui {
+            port: 0,
+            no_open: false,
+        }
+    } else {
+        Cmd::Mcp
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -102,12 +117,16 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: TabCmd,
     },
-    /// Set up in one go: the native host for the Druzhe extension, then the MCP server in
-    /// each installed host app (Claude Code, Codex, Gemini CLI, Antigravity), asking for each.
+    /// Set up in one go: the native host for the Druzhe extension, then the MCP server and
+    /// the Druzhe skill in each installed agent (Claude Code, Codex, Gemini CLI, Antigravity;
+    /// Cursor gets the skill), asking for each.
     Connect {
         /// Print what it would do and change nothing.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "yes")]
         print: bool,
+        /// Connect every installed agent without asking, as the dashboard's Welcome page does.
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Register bagent with Chrome so the Druzhe extension can reach it (native messaging).
     Setup {
@@ -473,7 +492,12 @@ fn read_input(file: &std::path::Path) -> Result<String> {
 /// Runs the CLI; returns the process exit code.
 pub async fn run(cli: Cli) -> Result<i32> {
     let paths = Paths::from_env()?;
-    match &cli.cmd {
+    let cmd = cli.cmd.unwrap_or_else(|| {
+        use std::io::IsTerminal;
+        let no_ui = std::env::var_os("DRUZHE_NO_UI").is_some_and(|v| !v.is_empty());
+        bare_command(std::io::stdin().is_terminal(), no_ui)
+    });
+    match &cmd {
         Cmd::Daemon => {
             let config = Config::load(&paths.config_file())?;
             daemon::run(paths, config).await?;
@@ -507,7 +531,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             println!("daemon stopping");
             return Ok(0);
         }
-        Cmd::Connect { print } => return connect(&paths, *print),
+        Cmd::Connect { print, yes } => return connect(&paths, *print, *yes),
         Cmd::Setup {
             host: Some(host),
             print,
@@ -529,8 +553,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         Cmd::Bench { file, out } => return crate::bench::cli(&paths, file, out, cli.json).await,
         _ => {}
     }
-    let mut cmd = cli
-        .cmd
+    let mut api_cmd = cmd
         .to_command()?
         .ok_or_else(|| anyhow!("not a daemon command"))?;
     // Refs come from this CLI's last snapshot; the daemon refuses them once anyone snapshots
@@ -538,7 +561,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
     let seen = paths.snapshot_generation();
     if let Command::Act {
         step, generation, ..
-    } = &mut cmd
+    } = &mut api_cmd
         && matches!(step.target(), Some(Target::Ref(_)))
     {
         *generation = std::fs::read_to_string(&seen)
@@ -546,14 +569,14 @@ pub async fn run(cli: Cli) -> Result<i32> {
             .and_then(|s| s.trim().parse().ok());
     }
     let mut client = Client::connect_or_spawn(&paths).await?;
-    let resp = client.call(cmd).await?;
+    let resp = client.call(api_cmd).await?;
     if let (Cmd::Snapshot { .. }, Some(g)) = (
-        &cli.cmd,
+        &cmd,
         resp.data.as_ref().and_then(|d| d["generation"].as_u64()),
     ) {
         std::fs::write(&seen, format!("{g}\n"))?;
     }
-    print_response(&cli.cmd, &resp, cli.json)
+    print_response(&cmd, &resp, cli.json)
 }
 
 /// Runs (or prints) the host's own command that adds `<exe> mcp` as `druzhe` for the user.
@@ -600,7 +623,7 @@ fn run_setup(paths: &Paths, opts: &setup::Options, uninstall: bool) -> Result<i3
 }
 
 /// Writes the native host wrapper and manifests for the running binary.
-fn install_native_host(
+pub(crate) fn install_native_host(
     home: &std::path::Path,
     paths: &Paths,
     opts: &setup::Options,
@@ -620,19 +643,18 @@ fn install_native_host(
     setup::install(home, &paths.data_dir, &exe, &exports, opts)
 }
 
-/// `druzhe connect`: the native host, then each installed host app after a y/N.
-fn connect(paths: &Paths, print: bool) -> Result<i32> {
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
-    let home = std::path::Path::new(&home);
-    let exe = std::env::current_exe()?.canonicalize()?;
+/// `druzhe connect`: the native host, then each installed agent: after a y/N, or all of
+/// them with `--yes` (the Welcome page's path, `agents::connect`).
+fn connect(paths: &Paths, print: bool, yes: bool) -> Result<i32> {
+    let env = crate::agents::Env::from_process()?;
     println!("Native messaging host (lets the Druzhe extension reach this binary):");
     if print {
         println!(
             "{} setup",
-            setup::shell_line(&[exe.to_string_lossy().into_owned()])
+            setup::shell_line(&[env.exe.to_string_lossy().into_owned()])
         );
     } else {
-        match install_native_host(home, paths, &setup::Options::default()) {
+        match install_native_host(&env.home, paths, &setup::Options::default()) {
             Ok(written) => written
                 .iter()
                 .for_each(|p| println!("  wrote {}", p.display())),
@@ -640,47 +662,76 @@ fn connect(paths: &Paths, print: bool) -> Result<i32> {
             Err(e) => println!("  not installed: {e:#}"),
         }
     }
-    println!("\nMCP server, per host app:");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let hosts: Vec<_> = setup::HOSTS
-        .iter()
-        .map(|&h| (h, setup::on_path(h.program(), &path)))
-        .collect();
-    let done = setup::connect_hosts(
-        &hosts,
-        &exe,
-        print,
-        std::io::stdin().lock(),
-        std::io::stdout(),
-        |argv| {
-            let status = std::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .status()
-                .with_context(|| format!("run {}", argv[0]))?;
-            Ok(status.success())
-        },
-    )?;
+    println!("\nMCP server and Druzhe skill, per agent:");
+    let mut outcomes = Vec::new();
+    if yes {
+        let kinds: Vec<_> = crate::agents::KINDS.into_iter().collect();
+        outcomes = crate::agents::connect(&env, &kinds, &mut |a: &[String]| env.run(a));
+    } else {
+        let hosts: Vec<_> = setup::HOSTS
+            .iter()
+            .map(|&h| (h, setup::on_path(h.program(), &env.path)))
+            .collect();
+        setup::connect_hosts(
+            &hosts,
+            &env.exe,
+            print,
+            std::io::stdin().lock(),
+            std::io::stdout(),
+            |argv| {
+                // A yes connects that host the same way `--yes` does, skill included.
+                let kind = crate::agents::Kind::parse(&argv[0])
+                    .ok_or_else(|| anyhow!("unknown host {}", argv[0]))?;
+                let o = crate::agents::connect(&env, &[kind], &mut |a: &[String]| env.run(a));
+                let ok = o.iter().all(crate::agents::Outcome::ok);
+                outcomes.extend(o);
+                Ok(ok)
+            },
+        )?;
+    }
+    record_agent_steps(paths, &outcomes);
     let mut code = 0;
-    for (host, r) in &done {
-        match r {
-            setup::Registered::Done => {
-                println!("{}: registered as `{}`", host.label(), setup::MCP_NAME);
-                println!("  {}", setup::old_name_note(*host));
+    for o in &outcomes {
+        if o.not_found {
+            println!("{}: not installed, skipped", o.label);
+            continue;
+        }
+        let part = |name: &str, v: Option<&str>| v.map(|v| format!("{name} {v}"));
+        let parts: Vec<_> = [part("MCP", o.mcp), part("skill", o.skill)]
+            .into_iter()
+            .flatten()
+            .collect();
+        println!("{}: {}", o.label, parts.join(", "));
+        for s in &o.steps {
+            match &s.error {
+                Some(e) => {
+                    println!("  {} failed: {e}", s.what);
+                    code = 1;
+                }
+                None => println!("  {}: {}", s.what, s.detail),
             }
-            setup::Registered::Failed(e) => {
-                println!("{}: failed: {e}", host.label());
-                code = 1;
-            }
-            _ => {}
         }
     }
     if !print {
         println!(
-            "\nNext: load the Druzhe extension in Chrome, then ask your host to use Druzhe \
+            "\nNext: load the Druzhe extension in Chrome, then ask your agent to use Druzhe \
              (or run `druzhe ui` for the dashboard)."
         );
     }
     Ok(code)
+}
+
+/// Notes each change to the agents' configs in the audit log. Best effort.
+pub(crate) fn record_agent_steps(paths: &Paths, outcomes: &[crate::agents::Outcome]) {
+    let lines = crate::agents::audit_lines(outcomes);
+    if lines.is_empty() {
+        return;
+    }
+    let r = bagent_guard::AuditLog::open(&paths.audit_log())
+        .and_then(|log| lines.iter().try_for_each(|t| log.record_timing(t)));
+    if let Err(e) = r {
+        eprintln!("audit log not written: {e:#}");
+    }
 }
 
 fn ok_data(resp: &Response) -> Result<Value> {
@@ -809,10 +860,29 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_bare_command_opens_the_dashboard_only_from_a_terminal() {
+        assert!(Cli::try_parse_from(["druzhe"]).unwrap().cmd.is_none());
+        assert!(matches!(
+            bare_command(true, false),
+            Cmd::Ui {
+                port: 0,
+                no_open: false
+            }
+        ));
+        assert!(matches!(bare_command(false, false), Cmd::Mcp));
+        assert!(matches!(bare_command(true, true), Cmd::Mcp), "DRUZHE_NO_UI");
+        let Cmd::Connect { yes, print } = parse(&["connect", "--yes"]) else {
+            panic!()
+        };
+        assert!(yes && !print);
+        assert!(Cli::try_parse_from(["druzhe", "connect", "-y", "--print"]).is_err());
+    }
+
     fn parse(args: &[&str]) -> Cmd {
         let mut v = vec!["bagent"];
         v.extend_from_slice(args);
-        Cli::try_parse_from(v).unwrap().cmd
+        Cli::try_parse_from(v).unwrap().cmd.unwrap()
     }
 
     fn cmd(args: &[&str]) -> Command {

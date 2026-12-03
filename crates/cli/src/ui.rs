@@ -6,6 +6,7 @@
 //! `bagent mcp` can reuse it), and writes a same-origin `Origin`. The JSON API is specified
 //! in docs/api.md.
 
+mod agents;
 mod runs;
 mod settings;
 #[cfg(test)]
@@ -92,6 +93,9 @@ pub struct Ui {
     events: broadcast::Sender<Event>,
     /// Screencast of the attached tab, running only while a live view watches.
     live: Arc<Live>,
+    /// Where `/api/agents` looks and what it runs: this process's HOME and PATH. None (in
+    /// tests, until one is set) refuses the routes, so no test reaches the real configs.
+    agent_env: Mutex<Option<crate::agents::Env>>,
 }
 
 #[derive(Debug)]
@@ -129,7 +133,12 @@ impl Ui {
     /// `port` is where the server listens; only that port is accepted in `Host` and `Origin`.
     pub fn new(svc: Arc<Service>, store: FlowStore, token: String, port: u16) -> Arc<Self> {
         let live = svc.live();
-        Self::with_live(svc, store, token, port, live)
+        let ui = Self::with_live(svc, store, token, port, live);
+        match crate::agents::Env::from_process() {
+            Ok(env) => *lock(&ui.agent_env) = Some(env),
+            Err(e) => tracing::warn!("agent setup unavailable: {e:#}"),
+        }
+        ui
     }
 
     fn with_live(
@@ -156,6 +165,7 @@ impl Ui {
             next_confirm: Mutex::new(0),
             events,
             live,
+            agent_env: Mutex::default(),
         });
         ui.ingest_audit();
         ui.mark_sent();
@@ -191,6 +201,9 @@ impl Ui {
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/tabs/{id}/attach", post(attach))
             .route("/api/attention", get(attention))
+            .route("/api/agents", get(agents::agents_get))
+            .route("/api/agents/connect", post(agents::agents_connect))
+            .route("/api/agents/disconnect", post(agents::agents_disconnect))
             .route("/api/events", get(events))
             .route("/api/{*rest}", axum::routing::any(api_not_found))
             .fallback(static_file)

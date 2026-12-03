@@ -143,3 +143,29 @@ test('applyEvent: run_recap prepends once per task', () => {
   assert.equal(s2.recaps[0].flow, 'substack draft');
   assert.equal(v.applyEvent({}, 'run_recap', r).recaps.length, 1);
 });
+
+test('agent rows and the Welcome headline', () => {
+  const agent = (o) => ({ id: 'x', present: true, mcp: false, skill: { installed: false }, ...o });
+  assert.equal(v.agentState(agent({ present: false })), 'not_found');
+  assert.equal(v.agentState(agent({})), 'not_connected');
+  assert.equal(v.agentState(agent({ mcp: true })), 'not_connected', 'the skill is missing');
+  assert.equal(v.agentState(agent({ mcp: true, skill: { installed: true } })), 'connected');
+  assert.equal(v.agentState(agent({ mcp: true, skill: null })), 'connected', 'Antigravity: MCP only');
+  assert.equal(v.agentState(agent({ mcp: null, skill: { installed: true } })), 'connected', 'Cursor: skill only');
+  assert.equal(v.agentParts(agent({})), 'MCP · skill');
+  assert.equal(v.agentParts(agent({ skill: null })), 'MCP');
+  assert.equal(v.agentParts(agent({ mcp: null })), 'skill');
+
+  const on = agent({ mcp: true, skill: { installed: true } });
+  assert.equal(v.welcomeState([on, agent({})], true), 'connecting');
+  assert.equal(v.welcomeState([agent({ present: false })], false), 'none_found');
+  assert.equal(v.welcomeState([], false), 'none_found');
+  assert.equal(v.welcomeState([on, agent({ present: false })], false), 'connected');
+  assert.equal(v.welcomeState([on, agent({})], false), 'partial');
+  assert.equal(v.welcomeState([agent({})], false), 'not_connected');
+
+  assert.deepEqual(v.agentErrors([
+    { id: 'claude', steps: [{ what: 'mcp add', error: 'no auth' }, { what: 'skill install', error: 'later' }] },
+    { id: 'codex', steps: [{ what: 'mcp add' }] },
+  ]), { claude: 'no auth' });
+});

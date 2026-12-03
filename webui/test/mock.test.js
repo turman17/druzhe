@@ -158,3 +158,18 @@ test('a held click shows what it would send', async () => {
   has(c.sending, ['method', 'url', 'fields', 'truncated']);
   for (const f of c.sending.fields) has(f, ['name', 'value']);
 });
+
+test('agents connect on first run and disconnect by name', async () => {
+  const api = client();
+  const before = await api.agents();
+  assert.equal(before.first_run, true);
+  for (const a of before.agents) has(a, ['id', 'label', 'present', 'mcp', 'old_mcp', 'skill', 'hint']);
+  const after = await api.connectAgents();
+  assert.equal(after.first_run, false);
+  assert.deepEqual(after.results.map((r) => r.id), ['claude', 'codex', 'gemini']);
+  assert.ok(after.agents.filter((a) => a.present).every((a) => a.mcp && a.skill.installed));
+  await assert.rejects(api.disconnectAgents([]), (e) => e.status === 400);
+  await assert.rejects(api.connectAgents(['nope']), (e) => e.status === 400);
+  const off = await api.disconnectAgents(['codex']);
+  assert.equal(off.agents.find((a) => a.id === 'codex').mcp, false);
+});
