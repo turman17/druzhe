@@ -6,3 +6,5 @@ docs/plans/*.status/
 !.env.example
 /target
 scripts/__pycache__/
+video/node_modules
+video/out
