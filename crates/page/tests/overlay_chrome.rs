@@ -1,12 +1,18 @@
-//! Activity overlay against a real Chrome on the mock ATS form (`fixtures/sites/ats`).
+//! Activity overlay against a real Chrome on the mock ATS form (`fixtures/sites/ats`) and the
+//! cabin booking form (`fixtures/sites/cabins`).
 //! Run: `CHROME_PATH=... cargo test -p bagent-page --test overlay_chrome -- --ignored`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bagent_cdp::{CdpTransport, Chrome, WsTransport, find_chrome, wait_for_event};
-use bagent_core::{Action, Browser, Locator, SnapshotOpts, Target};
+use async_trait::async_trait;
+use bagent_cdp::{
+    CdpTransport, Chrome, WsTransport, close_target, create_target, find_chrome, wait_for_event,
+};
+use bagent_core::{
+    Action, Browser, Decision, Hold, Locator, Sending, SnapshotOpts, Target, WaitCond,
+};
 use bagent_page::CdpBrowser;
 use bagent_page::overlay::WORLD;
 use serde_json::{Value, json};
@@ -93,6 +99,58 @@ async fn open() -> Env {
     }
 }
 
+/// Evaluates `expr` in the main world of the page on `session`.
+async fn eval_in(t: &dyn CdpTransport, session: &str, expr: &str) -> Value {
+    let r = t
+        .send(
+            Some(session),
+            "Runtime.evaluate",
+            json!({"expression": expr, "returnByValue": true}),
+        )
+        .await
+        .unwrap();
+    r["result"]["value"].clone()
+}
+
+/// The overlay's state from its own world on `session`, or null when it is not installed.
+async fn overlay_in(t: &dyn CdpTransport, session: &str) -> Value {
+    let s = Some(session);
+    let tree = t.send(s, "Page.getFrameTree", json!({})).await.unwrap();
+    let w = t
+        .send(
+            s,
+            "Page.createIsolatedWorld",
+            json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": WORLD}),
+        )
+        .await
+        .unwrap();
+    let r = t
+        .send(
+            s,
+            "Runtime.evaluate",
+            json!({"expression": "globalThis.__bagentOverlay?.state() ?? null",
+                   "contextId": w["executionContextId"], "returnByValue": true}),
+        )
+        .await
+        .unwrap();
+    r["result"]["value"].clone()
+}
+
+/// Main-world bounding rect of `sel` on `session`.
+async fn rect_in(t: &dyn CdpTransport, session: &str, sel: &str) -> (f64, f64, f64, f64) {
+    let r = eval_in(
+        t,
+        session,
+        &format!(
+            "(r => [r.x, r.y, r.width, r.height])(document.querySelector({}).getBoundingClientRect())",
+            json!(sel)
+        ),
+    )
+    .await;
+    let n = |i: usize| r[i].as_f64().unwrap();
+    (n(0), n(1), n(2), n(3))
+}
+
 impl Env {
     async fn go(&self, page: &str) {
         self.act(Action::Navigate {
@@ -114,44 +172,17 @@ impl Env {
 
     /// Evaluates `expr` in the page's main world.
     async fn eval(&self, expr: &str) -> Value {
-        let r = self
-            .send(
-                "Runtime.evaluate",
-                json!({"expression": expr, "returnByValue": true}),
-            )
-            .await;
-        r["result"]["value"].clone()
+        eval_in(self.t.as_ref(), &self.session, expr).await
     }
 
     /// The overlay's state from its own world, or null when it is not installed.
     async fn overlay(&self) -> Value {
-        let tree = self.send("Page.getFrameTree", json!({})).await;
-        let w = self
-            .send(
-                "Page.createIsolatedWorld",
-                json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": WORLD}),
-            )
-            .await;
-        let r = self
-            .send(
-                "Runtime.evaluate",
-                json!({"expression": "globalThis.__bagentOverlay?.state() ?? null",
-                       "contextId": w["executionContextId"], "returnByValue": true}),
-            )
-            .await;
-        r["result"]["value"].clone()
+        overlay_in(self.t.as_ref(), &self.session).await
     }
 
     /// Main-world bounding rect of `sel`.
     async fn rect(&self, sel: &str) -> (f64, f64, f64, f64) {
-        let r = self
-            .eval(&format!(
-                "(r => [r.x, r.y, r.width, r.height])(document.querySelector({}).getBoundingClientRect())",
-                json!(sel)
-            ))
-            .await;
-        let n = |i: usize| r[i].as_f64().unwrap();
-        (n(0), n(1), n(2), n(3))
+        rect_in(self.t.as_ref(), &self.session, sel).await
     }
 
     async fn host(&self) -> Value {
@@ -396,4 +427,97 @@ async fn overlay_on_ats_form() {
     e.go("ats/index.html").await;
     assert_eq!(e.host().await, Value::Null);
     assert_eq!(e.overlay().await, Value::Null);
+}
+
+/// Approves, keeping the overlay's state at the moment it was asked.
+struct AskedAt {
+    t: Arc<dyn CdpTransport>,
+    session: String,
+    state: Mutex<Option<Value>>,
+}
+
+#[async_trait]
+impl Hold for AskedAt {
+    async fn approve(&self, _: &Sending) -> bagent_core::Result<Decision> {
+        let st = overlay_in(self.t.as_ref(), &self.session).await;
+        *self.state.lock().unwrap() = Some(st);
+        Ok(Decision::Approve)
+    }
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn overlay_follows_fills_and_held_clicks_on_a_new_tab() {
+    let e = open().await;
+    let t = e.t.clone();
+    // Like `tab_open`: the tab opens on the page and the overlay goes on while it loads.
+    for _ in 0..3 {
+        let id = create_target(
+            t.as_ref(),
+            &format!("{}/cabins/book.html?id=alder-point", e.base),
+        )
+        .await
+        .unwrap();
+        let s = t
+            .send(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": id, "flatten": true}),
+            )
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let b = CdpBrowser::attach(t.clone(), Some(&s)).await.unwrap();
+        b.set_overlay(true).await.unwrap();
+        b.act(&Action::Wait {
+            cond: WaitCond::Load,
+        })
+        .await
+        .unwrap();
+
+        // fill: the cursor glides to each field and rings it.
+        for (sel, value) in [
+            ("#name", "Ada Lovelace"),
+            ("#email", "ada@example.com"),
+            ("#phone", "+1 555 0100"),
+        ] {
+            b.act(&Action::Fill {
+                target: css(sel),
+                value: value.into(),
+            })
+            .await
+            .unwrap();
+            let st = overlay_in(t.as_ref(), &s).await;
+            assert_eq!(st["caption"], "Typing", "{st}");
+            assert!(st["glide"].as_u64().unwrap() > 0, "{sel}: {st}");
+            assert_points_at(&st, rect_in(t.as_ref(), &s, sel).await);
+        }
+
+        // A held click: the cursor is on the button before the user is asked.
+        let hold = AskedAt {
+            t: t.clone(),
+            session: s.clone(),
+            state: Mutex::default(),
+        };
+        b.act_holding(
+            &Action::Click {
+                target: css("#confirm"),
+            },
+            &hold,
+        )
+        .await
+        .unwrap();
+        let st = hold
+            .state
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the click was held");
+        assert!(st["glide"].as_u64().unwrap() > 0, "{st}");
+        assert_eq!(st["caption"], "Clicking", "{st}");
+        assert_points_at(&st, rect_in(t.as_ref(), &s, "#confirm").await);
+        close_target(t.as_ref(), &id).await.unwrap();
+    }
 }
