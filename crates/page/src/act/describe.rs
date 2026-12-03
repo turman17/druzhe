@@ -42,7 +42,9 @@ const FACTS: &str = r#"function() {
       if (missing.length >= 10) break;
     }
   }
-  const target = submits ? (this.getAttribute('formtarget') || form.getAttribute('target') || '') : '';
+  // A field submits by Enter through the form's default button, so its formtarget counts.
+  const by = submits ? this : form && form.querySelector('button:not([type]),[type=submit],input[type=image]');
+  const target = form ? ((by && by.getAttribute('formtarget')) || form.getAttribute('target') || '') : '';
   const new_tab = !['', '_self', '_top', '_parent'].includes(target.toLowerCase());
   return {tag: t, submits, in_form: !!form, search, new_tab, text: String(raw).trim(), missing};
 }"#;

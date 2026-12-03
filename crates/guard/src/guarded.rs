@@ -500,21 +500,25 @@ impl Guarded {
             Rule::Unknown => classified(),
         };
         // An unknown element the classifier flags runs at once; only the data it sends is
-        // asked about (ADR 0014), so a GET filter form runs and a POST is held. A submit
-        // into another tab stays asked first: that tab is out of this page's reach.
-        let hold = match (&ask, action, &rule) {
-            (Some(reason), Action::Click { .. }, Rule::Unknown)
-                if !replay_approved && !el.as_ref().is_some_and(|e| e.submits && e.new_tab) =>
-            {
-                Some(reason.clone())
-            }
+        // asked about (ADR 0014), so a GET filter form runs and a POST is held. Enter in a
+        // field (pressed or typed) is held the same way: it may only add a chip. A submit
+        // into another tab stays asked first: that tab is out of this page's reach. So does
+        // a key press with unknown focus.
+        let holdable = match action {
+            Action::Click { .. } => !el.as_ref().is_some_and(|e| e.submits && e.new_tab),
+            Action::Type { .. } => el.as_ref().is_some_and(|e| !e.new_tab),
+            Action::Press { .. } => focus.as_ref().is_some_and(|e| !e.new_tab),
+            _ => false,
+        };
+        let hold = match (&ask, &rule) {
+            (Some(reason), Rule::Unknown) if holdable && !replay_approved => Some(reason.clone()),
             _ => None,
         };
         if let Some(classified) = hold {
             let learned = self.learned_text(sig.as_ref(), &rule);
             let asker = Asker {
                 g: self,
-                summary: summary(action, el.as_ref()),
+                summary: summary(action, el.as_ref().or(focus.as_ref())),
                 origin: &page_origin,
                 action,
                 attempt: (
@@ -636,8 +640,9 @@ impl Guarded {
             (Err(_), Some((Decision::Deny, reason))) => {
                 self.log(origin, action, AuditDecision::Denied, Some(reason));
                 Err(Error::Denied(format!(
-                    "user denied: {}: the click ran, nothing was sent",
-                    wrap_untrusted("confirmation", &asker.summary)
+                    "user denied: {}: the {} ran, nothing was sent",
+                    wrap_untrusted("confirmation", &asker.summary),
+                    held_noun(action)
                 )))
             }
             (Ok(o), _) => {
@@ -749,7 +754,11 @@ impl Hold for Asker<'_> {
             .ok()
             .and_then(|u| u.host_str().map(String::from))
             .unwrap_or_else(|| origin(url));
-        let reason = format!("this click sends {} to {host}", sending.method);
+        let reason = format!(
+            "this {} sends {} to {host}",
+            held_noun(self.action),
+            sending.method
+        );
         let mut req = self
             .g
             .request(self.summary.clone(), self.origin, &reason, self.action);
@@ -759,6 +768,14 @@ impl Hold for Asker<'_> {
         self.g.remember(self.sig, remember);
         *lock(&self.asked) = Some((d, reason));
         Ok(d)
+    }
+}
+
+/// What a held act is called in prompts and errors: a typed newline is an Enter.
+fn held_noun(action: &Action) -> &'static str {
+    match action {
+        Action::Press { .. } | Action::Type { .. } => "key press",
+        _ => "click",
     }
 }
 
@@ -1024,9 +1041,9 @@ mod tests {
         text: String,
         /// `snapshot` shows a human check until cleared.
         challenge: AtomicBool,
-        /// Data-changing requests an act on a target (by `key`) sends.
+        /// Data-changing requests an act sends, by `sent_by`.
         sends: HashMap<String, Vec<String>>,
-        /// Holds what a click sends (`act_holding`), counting the held acts.
+        /// Holds what an act sends (`act_holding`), counting the held acts.
         holds: bool,
         held: AtomicUsize,
     }
@@ -1036,6 +1053,11 @@ mod tests {
             Target::Ref(r) => r.id(),
             Target::Locator(l) => l.css.clone().unwrap_or_default(),
         }
+    }
+
+    /// Whose `sends` an act sends: its target's, or `focus` for a key press.
+    fn sent_by(a: &Action) -> String {
+        a.target().map_or_else(|| "focus".into(), key)
     }
 
     #[async_trait]
@@ -1074,11 +1096,7 @@ mod tests {
             if let Action::Navigate { url } = a {
                 *lock(&self.url) = url.clone();
             }
-            let mutations = a
-                .target()
-                .and_then(|t| self.sends.get(&key(t)))
-                .cloned()
-                .unwrap_or_default();
+            let mutations = self.sends.get(&sent_by(a)).cloned().unwrap_or_default();
             Ok(ActOutcome {
                 effects: bagent_core::Effects {
                     mutations,
@@ -1096,11 +1114,7 @@ mod tests {
             }
             hold.starting()?;
             self.held.fetch_add(1, Ordering::SeqCst);
-            if let Some(first) = a
-                .target()
-                .and_then(|t| self.sends.get(&key(t)))
-                .and_then(|s| s.first())
-            {
+            if let Some(first) = self.sends.get(&sent_by(a)).and_then(|s| s.first()) {
                 let (method, path) = first.split_once(' ').unwrap();
                 // What a page would send: a profile value and a long note.
                 let s = Sending {
@@ -1728,7 +1742,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_same_tab_submit_is_held_and_a_new_tab_submit_or_key_asks_first() {
+    async fn a_same_tab_submit_is_held_and_a_new_tab_submit_asks_first() {
         let mut p = page("https://shop.test/cart");
         p.holds = true;
         let mut submit = el("button", "Place order");
@@ -1740,21 +1754,79 @@ mod tests {
         p.elements.insert("#popup".into(), popup);
         p.focus = Some(submit);
         let e = env_with("held-submit", Decision::Deny, p, |g| g);
-        // Same tab: it runs held; the fake sends nothing, so nobody is asked.
+        // Same tab, by click or by key: it runs held; the fake sends nothing, so nobody is
+        // asked.
         e.g.act(&click(Locator::css("#submit"))).await.unwrap();
-        assert_eq!(e.page.held.load(Ordering::SeqCst), 1);
+        e.g.act(&enter()).await.unwrap();
+        assert_eq!(e.page.held.load(Ordering::SeqCst), 2);
         assert_eq!(asked(&e), 0);
-        // Into another tab, or by key: asked before, and denied, so nothing runs.
+        // Into another tab: asked before, and denied, so nothing runs.
         assert!(e.g.act(&click(Locator::css("#popup"))).await.is_err());
+        assert_eq!(asked(&e), 1);
+        assert_eq!(e.page.held.load(Ordering::SeqCst), 2);
+    }
+
+    fn enter() -> Action {
+        Action::Press {
+            key: "Enter".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_in_a_field_runs_held_and_asks_only_when_it_sends() {
+        // Bench 2026-12-03: Enter in the editor's topic box asked first, and was denied.
+        let mut p = page("https://blog.test/new");
+        p.holds = true;
+        p.focus = Some(el("textbox", "Add a topic"));
+        let e = env_with("held-enter", Decision::Deny, p, |g| g);
+        e.g.act(&enter()).await.unwrap();
+        assert_eq!((e.page.held.load(Ordering::SeqCst), asked(&e)), (1, 0));
+
+        // The same Enter submitting a POST form: held, asked, and denied it sends nothing.
+        let mut p = page("https://jobs.test/apply");
+        p.holds = true;
+        p.focus = Some(el("textbox", "Email"));
+        p.sends.insert("focus".into(), vec!["POST /apply".into()]);
+        let e = env_with("held-enter-post", Decision::Deny, p, |g| g);
+        let err = e.g.act(&enter()).await.unwrap_err();
         assert!(
-            e.g.act(&Action::Press {
-                key: "Enter".into()
-            })
-            .await
-            .is_err()
+            matches!(&err, Error::Denied(m) if m.ends_with("the key press ran, nothing was sent")),
+            "{err}"
         );
-        assert_eq!(asked(&e), 2);
-        assert_eq!(e.page.held.load(Ordering::SeqCst), 1);
+        let req = lock(&e.confirm.2)[0].clone();
+        assert_eq!(req.reason, "this key press sends POST to jobs.test");
+        assert_eq!(req.summary, r#"press "Enter" on textbox "Email""#);
+    }
+
+    #[tokio::test]
+    async fn a_typed_newline_runs_held_but_a_new_tab_form_or_unknown_focus_asks_first() {
+        let mut p = page("https://jobs.test/apply");
+        p.holds = true;
+        let e = env_with("held-type", Decision::Deny, p, |g| g);
+        let ty = Action::Type {
+            target: Locator::css("#email").into(),
+            text: "me@x.test\n".into(),
+        };
+        e.g.act(&ty).await.unwrap();
+        assert_eq!((e.page.held.load(Ordering::SeqCst), asked(&e)), (1, 0));
+
+        let mut field = el("textbox", "Email");
+        field.in_form = true;
+        field.new_tab = true;
+        let mut p = page("https://jobs.test/apply");
+        p.holds = true;
+        p.elements.insert("#email".into(), field.clone());
+        p.focus = Some(field);
+        let e = env_with("new-tab-type", Decision::Deny, p, |g| g);
+        assert!(e.g.act(&ty).await.is_err());
+        assert!(e.g.act(&enter()).await.is_err());
+        assert_eq!((e.page.held.load(Ordering::SeqCst), asked(&e)), (0, 2));
+
+        let mut p = page("https://jobs.test/apply");
+        p.holds = true;
+        let e = env_with("unknown-focus", Decision::Deny, p, |g| g);
+        assert!(e.g.act(&enter()).await.is_err());
+        assert_eq!((e.page.held.load(Ordering::SeqCst), asked(&e)), (0, 1));
     }
 
     #[tokio::test]

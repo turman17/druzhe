@@ -1,5 +1,5 @@
-//! Held clicks (ADR 0014) against a real Chrome on the editor fixture (`fixtures/sites/editor`):
-//! a click runs at once and only the data it sends waits for the user.
+//! Held clicks and key presses (ADR 0014) against a real Chrome on the editor fixture
+//! (`fixtures/sites/editor`): the act runs at once and only the data it sends waits for the user.
 //! Run: `CHROME_PATH=... cargo test -p bagent-page --test hold_chrome -- --ignored`.
 
 use std::path::{Path, PathBuf};
@@ -145,14 +145,50 @@ impl Env {
                 })
                 .await
                 .unwrap();
-            self.b
-                .act(&Action::Press {
-                    key: "Enter".into(),
-                })
-                .await
-                .unwrap();
+            // Enter in the topic box only adds a chip: held, and nobody is asked.
+            let out = self.b.act_holding(&enter(), hold).await.unwrap();
+            assert!(out.is_some());
+            assert!(hold.1.lock().unwrap().is_empty(), "a topic sent nothing");
         }
     }
+}
+
+fn enter() -> Action {
+    Action::Press {
+        key: "Enter".into(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome"]
+async fn enter_that_submits_a_post_form_is_held() {
+    let e = open().await;
+    e.b.act(&Action::Navigate {
+        url: format!("{}/editor/comment.html", e.base),
+    })
+    .await
+    .unwrap();
+    // Typing leaves the field focused, as a host would before pressing Enter.
+    e.b.act(&Action::Type {
+        target: Locator::css("#comment").into(),
+        text: "Held".into(),
+    })
+    .await
+    .unwrap();
+    let hold = Answer(Decision::Deny, Mutex::default());
+    let err = e.b.act_holding(&enter(), &hold).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Denied(m) if m.contains("nothing was sent")),
+        "{err:?}"
+    );
+    let asked = hold.1.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        (asked[0].method.as_str(), asked[0].url.as_str()),
+        ("POST", format!("{}/editor/comment", e.base).as_str())
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(e.posts.lock().unwrap().is_empty(), "{:?}", e.posts);
 }
 
 #[tokio::test]

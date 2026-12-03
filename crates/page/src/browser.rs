@@ -573,7 +573,7 @@ impl CdpBrowser {
             Some(Err(e)) => return Err(e),
             Some(Ok(Held::Denied(asked))) => {
                 return Err(Error::Denied(format!(
-                    "user denied {asked}: the click ran, nothing was sent"
+                    "user denied {asked}: the action ran, nothing was sent"
                 )));
             }
             _ => {}
@@ -613,10 +613,13 @@ impl Browser for CdpBrowser {
             .ok_or_else(|| Error::Other("the action did not run".into()))
     }
 
-    /// Holds only clicks: a key press or typed newline that submits stays asked before. A
-    /// page under a service worker may send through it, out of this page's interception.
+    /// Holds clicks, key presses and typing (a newline is Enter). A page under a service
+    /// worker may send through it, out of this page's interception.
     async fn act_holding(&self, action: &Action, hold: &dyn Hold) -> Result<Option<ActOutcome>> {
-        if !matches!(action, Action::Click { .. }) {
+        if !matches!(
+            action,
+            Action::Click { .. } | Action::Press { .. } | Action::Type { .. }
+        ) {
             return Ok(None);
         }
         let sw = self
@@ -923,7 +926,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_clicks_on_pages_without_a_service_worker_are_held() {
+    async fn nothing_is_held_on_a_page_with_a_service_worker() {
         let f = relay_page_sw(true);
         let b = CdpBrowser::attach(f.clone(), None).await.unwrap();
         b.snapshot(&SnapshotOpts::default()).await.unwrap();
