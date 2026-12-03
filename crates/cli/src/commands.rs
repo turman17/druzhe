@@ -1,4 +1,5 @@
-//! `bagent` command line: clap definitions, mapping to API commands, and output.
+//! `druzhe` (and its alias `bagent`) command line: clap definitions, mapping to API commands,
+//! and output.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,8 +14,31 @@ use crate::config::{Config, Paths};
 use crate::daemon::{self, Client};
 use crate::setup::{self, BrowserKind, Host};
 
+/// The whole program, for both binary names: the native messaging host when Chrome starts it,
+/// else the command line. Returns the exit code.
+pub async fn main() -> i32 {
+    // Chrome starts the native messaging host with the caller's origin as argv[1].
+    if let Some(origin) = std::env::args()
+        .nth(1)
+        .filter(|a| a.starts_with("chrome-extension://"))
+    {
+        return crate::bridge::main(&origin).await;
+    }
+    match run(Cli::parse()).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
-#[command(name = "bagent", version, about = "Browser agent for your own Chrome")]
+#[command(
+    name = "druzhe",
+    version,
+    about = "Druzhe: a browser agent for your own Chrome"
+)]
 pub struct Cli {
     /// Print raw JSON responses.
     #[arg(long, global = true)]
@@ -77,6 +101,13 @@ pub enum Cmd {
     Tab {
         #[command(subcommand)]
         cmd: TabCmd,
+    },
+    /// Set up in one go: the native host for the Druzhe extension, then the MCP server in
+    /// each installed host app (Claude Code, Codex, Gemini CLI, Antigravity), asking for each.
+    Connect {
+        /// Print what it would do and change nothing.
+        #[arg(long)]
+        print: bool,
     },
     /// Register bagent with Chrome so the Druzhe extension can reach it (native messaging).
     Setup {
@@ -358,6 +389,7 @@ impl Cmd {
             | Cmd::Ui { .. }
             | Cmd::Config { .. }
             | Cmd::Setup { .. }
+            | Cmd::Connect { .. }
             | Cmd::Run(_)
             | Cmd::Bench { .. } => {
                 return Ok(None);
@@ -474,6 +506,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             println!("daemon stopping");
             return Ok(0);
         }
+        Cmd::Connect { print } => return connect(&paths, *print),
         Cmd::Setup {
             host: Some(host),
             print,
@@ -525,7 +558,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
 /// Runs (or prints) the host's own command that adds `bagent mcp` for the user.
 fn register_host(host: Host, print: bool) -> Result<i32> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    let argv = setup::host_add_command(host, &exe);
+    // `setup --host` keeps the name it always registered; `connect` registers `druzhe`.
+    let argv = setup::host_add_command(host, &exe, "bagent");
     let line = setup::shell_line(&argv);
     if print {
         println!("{line}");
@@ -552,6 +586,22 @@ fn run_setup(paths: &Paths, opts: &setup::Options, uninstall: bool) -> Result<i3
         }
         return Ok(0);
     }
+    for p in install_native_host(home, paths, opts)? {
+        println!("wrote {}", p.display());
+    }
+    println!(
+        "\nNext: load the Druzhe extension in Chrome (chrome://extensions, Developer mode, \
+         Load unpacked: extension/dist), then run `bagent ui`. Its popup shows Connected."
+    );
+    Ok(0)
+}
+
+/// Writes the native host wrapper and manifests for the running binary.
+fn install_native_host(
+    home: &std::path::Path,
+    paths: &Paths,
+    opts: &setup::Options,
+) -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let exports = setup::EXPORTED_VARS
         .iter()
@@ -561,14 +611,69 @@ fn run_setup(paths: &Paths, opts: &setup::Options, uninstall: bool) -> Result<i3
             Some((k.to_string(), v.to_string_lossy().into_owned()))
         })
         .collect::<Vec<_>>();
-    for p in setup::install(home, &paths.data_dir, &exe, &exports, opts)? {
-        println!("wrote {}", p.display());
+    setup::install(home, &paths.data_dir, &exe, &exports, opts)
+}
+
+/// `druzhe connect`: the native host, then each installed host app after a y/N.
+fn connect(paths: &Paths, print: bool) -> Result<i32> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let home = std::path::Path::new(&home);
+    let exe = std::env::current_exe()?.canonicalize()?;
+    println!("Native messaging host (lets the Druzhe extension reach this binary):");
+    if print {
+        println!(
+            "{} setup",
+            setup::shell_line(&[exe.to_string_lossy().into_owned()])
+        );
+    } else {
+        match install_native_host(home, paths, &setup::Options::default()) {
+            Ok(written) => written
+                .iter()
+                .for_each(|p| println!("  wrote {}", p.display())),
+            // The hosts can still use Druzhe with its own Chrome.
+            Err(e) => println!("  not installed: {e:#}"),
+        }
     }
-    println!(
-        "\nNext: load the Druzhe extension in Chrome (chrome://extensions, Developer mode, \
-         Load unpacked: extension/dist), then run `bagent ui`. Its popup shows Connected."
-    );
-    Ok(0)
+    println!("\nMCP server, per host app:");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let hosts: Vec<_> = setup::HOSTS
+        .iter()
+        .map(|&h| (h, setup::on_path(h.program(), &path)))
+        .collect();
+    let done = setup::connect_hosts(
+        &hosts,
+        &exe,
+        print,
+        std::io::stdin().lock(),
+        std::io::stdout(),
+        |argv| {
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+                .with_context(|| format!("run {}", argv[0]))?;
+            Ok(status.success())
+        },
+    )?;
+    let mut code = 0;
+    for (host, r) in &done {
+        match r {
+            setup::Registered::Done => {
+                println!("{}: registered as `{}`", host.label(), setup::MCP_NAME)
+            }
+            setup::Registered::Failed(e) => {
+                println!("{}: failed: {e}", host.label());
+                code = 1;
+            }
+            _ => {}
+        }
+    }
+    if !print {
+        println!(
+            "\nNext: load the Druzhe extension in Chrome, then ask your host to use Druzhe \
+             (or run `druzhe ui` for the dashboard)."
+        );
+    }
+    Ok(code)
 }
 
 fn ok_data(resp: &Response) -> Result<Value> {
