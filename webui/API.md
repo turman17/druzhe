@@ -36,6 +36,8 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/flows/{id}/export` | | `Flow` (core JSON, as `bagent flow export`) |
 | POST | `/api/flows/import` | `Flow` | `FlowSummary` (409 if id+version exists) |
 | POST | `/api/flows/{id}/run` | `{ "vars": { name: value } }` | `{ "run_id" }` |
+| PUT | `/api/flows/{id}/schedule` | `{ "schedule": Schedule \| null }` | `FlowSummary` (400 for a bad spec; null turns it off) |
+| GET | `/api/recaps?limit=20` | | `Recap[]` (newest first) |
 | GET | `/api/audit?q=&kind=&outcome=&run_id=&since=&limit=200` | | `{ "entries": AuditEntry[], "total" }` |
 | GET | `/api/usage?days=30` | | `Usage` |
 | GET | `/api/settings` | | `Settings` |
@@ -59,9 +61,12 @@ RunStep       { n, at, tier: "replay"|"cheap"|"top"|"vision", model: string|null
 Totals        { llm_calls, input_tokens, output_tokens, cost_usd }
 SnapshotText  { url, title, text }                       // core::Snapshot minus refs
 Confirmation  { id, run_id, created_at, summary, origin, reason,  // core::ConfirmRequest +
-                action: core::Action, unresolved: string[] }      // placeholders still unresolved
-FlowSummary   { id, name, version, url_patterns, vars, step_count, runs, last_run_at, updated_at }
-FlowDetail    { flow: core::Flow, var_defaults: {name: value}, versions: FlowVersion[] }
+                action: core::Action, unresolved: string[],       // placeholders still unresolved
+                sending?: core::Sending }                         // { method, url, fields: [{name, value}], truncated }
+FlowSummary   { id, name, version, url_patterns, vars, step_count, runs, last_run_at, updated_at, schedule: Schedule|null }
+FlowDetail    { flow: core::Flow, var_defaults: {name: value}, versions: FlowVersion[], schedule: Schedule|null }
+Schedule      "hourly" | "daily HH:MM"                   // 24h local time, as flows.toml stores it
+Recap         core::RelayMsg::RunRecap fields + { ended_at }  // { task_id, title, steps, wall_ms, tokens?, cost_usd?, flow?, gif?, ended_at }
 FlowVersion   { version, updated_at, change }            // change: "recorded" | "healed step 3" | ...
 AuditEntry    { id, at, run_id, kind: "action"|"navigate"|"confirm"|"blocked"|"flow"|"error",
                 origin, summary, tier: Tier|null, outcome: "ok"|"failed"|"approved"|"denied"|"blocked" }
@@ -95,6 +100,7 @@ Standard SSE (`event:` + one JSON `data:` line). Sent with the Bearer header, so
 | `attention` | `Attention` (`{ id, kind: "captcha", site, message, tab_id }`) |
 | `attention_resolved` | `{ id }` |
 | `connection` | `Connection` |
+| `run_recap` | `Recap` (a task finished) |
 
 ## Live view (`GET /api/runs/current/screencast`)
 Same transport and auth as `/api/events` (Bearer header, `fetch` + stream parser). The server runs

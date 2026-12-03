@@ -4,9 +4,20 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
-The first v1 build. Not released yet.
+The first release, with the v2 polish: Druzhe's own name, look and installer. Not released yet.
 
 ### Added
+- Install in a minute: `brew install turman17/druzhe/druzhe`, then `druzhe connect` registers the MCP
+  server with Claude, Codex and Gemini (one confirmation each) and installs the Chrome native host.
+  `bagent` stays as an alias. Tagged releases ship macOS (arm64, x86_64) and Linux (x86_64, arm64)
+  tarballs and the rendered Homebrew formula; a Claude Code plugin manifest registers the MCP server.
+- Approval previews: a held request shows what it would send (method, site, readable fields; profile
+  values masked, passwords and tokens hidden) on the popup, side panel, dashboard and in the host.
+- Recaps: each finished task shows what was done, steps, time, tokens and cost when known, the GIF if
+  recorded, and the flow it was saved as, in the side panel and on the dashboard's Recaps page.
+- Flow schedules: run a flow hourly or daily at a set time from the dashboard or the side panel; the
+  daemon replays it with zero model calls and irreversible steps still wait for approval.
+- README: one-minute install, bench matrix results and the publish-safety result.
 - Druzhe asks when a click sends data, not before it: the click runs, and the first request that
   would change something (POST, PUT, PATCH, DELETE) is held until you approve; denied, nothing is
   sent. Buttons that only change the page (a "Publish" that opens a preview, "Apply filters")
@@ -47,6 +58,8 @@ The first v1 build. Not released yet.
 - The popup no longer hangs on a blank "Connecting" when Chrome refuses the native host.
 
 ### Changed
+- Druzhe's own look: deep teal across the dashboard, extension and page overlay, with amber for
+  "needs you". The orange accent is gone.
 - The extension relay now uses Chrome native messaging (`com.druzhe.bridge`). Run `bagent setup` once, load the
   extension, and it connects with no pairing. The dashboard Connection page shows Connected, Not set up
   (with a copy button for `bagent setup`), Waiting for the extension, or Disconnected.

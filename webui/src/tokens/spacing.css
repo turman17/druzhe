@@ -1,4 +1,4 @@
-/* browser-agent — spacing, radius, layout. 4px base, tight mechanical radii. */
+/* Druzhe — spacing, radius, layout. 4px base, tight mechanical radii. */
 :root {
   --space-1: 2px;  --space-2: 4px;  --space-3: 6px;  --space-4: 8px;
   --space-5: 12px; --space-6: 16px; --space-7: 20px; --space-8: 24px;

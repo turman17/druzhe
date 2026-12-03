@@ -1,0 +1,11 @@
+{
+  "name": "druzhe",
+  "owner": { "name": "Turman" },
+  "plugins": [
+    {
+      "name": "druzhe",
+      "source": "./",
+      "description": "Browser agent for your own logged-in Chrome (needs the druzhe binary: brew install turman17/druzhe/druzhe)."
+    }
+  ]
+}

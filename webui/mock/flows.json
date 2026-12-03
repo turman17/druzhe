@@ -388,6 +388,7 @@
         "updated_at": 1763380800,
         "change": "recorded"
       }
-    ]
+    ],
+    "schedule": "daily 08:30"
   }
 ]

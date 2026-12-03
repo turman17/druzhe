@@ -1,8 +1,8 @@
 /* Flows: saved replays. List, detail (steps, locators, postconditions, versions), var defaults,
-   delete, export/import JSON, run with vars. */
+   schedule, delete, export/import JSON, run with vars. */
 (function () {
-  const { Button, Badge, Card, Field, Input, Modal, Empty, Loading, ErrorLine, PageHead, useAsync, download } = window.BA.ui;
-  const { fmtAgo, fmtClock, actionLabel, locatorLabel, postconditionLabel, placeholders } = window.BA.view;
+  const { Button, Badge, Card, Field, Input, Seg, Modal, Empty, Loading, ErrorLine, PageHead, useAsync, download } = window.BA.ui;
+  const { fmtAgo, fmtClock, actionLabel, locatorLabel, postconditionLabel, placeholders, validSchedule, scheduleLabel } = window.BA.view;
 
   function RunModal({ api, detail, onClose, go, toast }) {
     const f = detail.flow;
@@ -43,7 +43,7 @@
     const f = detail.flow;
     const [vals, setVals] = React.useState(detail.var_defaults);
     const [busy, setBusy] = React.useState(false);
-    React.useEffect(() => setVals(detail.var_defaults), [detail]);
+    React.useEffect(() => setVals(detail.var_defaults), [detail.var_defaults]);
     const dirty = f.vars.some((k) => (vals[k] || '') !== (detail.var_defaults[k] || ''));
     const save = async () => {
       setBusy(true);
@@ -65,6 +65,43 @@
             ))}
           </div>
         )}
+      </Card>
+    );
+  }
+
+  // Off, hourly or daily at a local time. The daemon replays it with zero model calls; an
+  // irreversible step still waits for approval.
+  function ScheduleCard({ api, detail, onSaved, toast }) {
+    const saved = detail.schedule || null;
+    const [kind, setKind] = React.useState(saved ? saved.split(' ')[0] : 'off');
+    const [at, setAt] = React.useState(saved && saved.startsWith('daily ') ? saved.slice(6) : '09:00');
+    const [busy, setBusy] = React.useState(false);
+    React.useEffect(() => {
+      setKind(saved ? saved.split(' ')[0] : 'off');
+      if (saved && saved.startsWith('daily ')) setAt(saved.slice(6));
+    }, [saved]);
+    const next = kind === 'off' ? null : kind === 'hourly' ? 'hourly' : `daily ${at}`;
+    const ok = validSchedule(next);
+    const save = async () => {
+      setBusy(true);
+      try {
+        const s = await api.setSchedule(detail.flow.id, next);
+        onSaved((d) => ({ ...d, schedule: s.schedule }));
+        toast(s.schedule ? `scheduled ${detail.flow.name} · ${scheduleLabel(s.schedule)}` : 'schedule off');
+      } catch (e) { toast(e.message, 'danger'); }
+      setBusy(false);
+    };
+    return (
+      <Card title="Schedule" meta={scheduleLabel(saved)} actions={<Button size="sm" variant="primary" onClick={save} disabled={busy || !ok || next === saved}>{busy ? 'Saving…' : 'Save'}</Button>}>
+        <div className="ba-grid" style={{ gap: 10 }}>
+          <Seg value={kind} onChange={setKind} items={[{ value: 'off', label: 'Off' }, { value: 'hourly', label: 'Hourly' }, { value: 'daily', label: 'Daily' }]} />
+          {kind === 'daily' && (
+            <Field label="at (local time)" error={ok ? null : 'use HH:MM'}>
+              <Input mono type="time" value={at} onChange={(e) => setAt(e.target.value)} />
+            </Field>
+          )}
+          <div className="ba-hint">runs in the daemon with var defaults and zero model calls; irreversible steps still wait for you.</div>
+        </div>
       </Card>
     );
   }
@@ -126,6 +163,7 @@
             {f.steps.map((s, i) => <StepCard key={i} s={s} i={i} />)}
           </Card>
           <div className="ba-grid">
+            <ScheduleCard api={api} detail={d.data} onSaved={d.setData} toast={toast} />
             <VarsCard api={api} detail={d.data} onSaved={d.setData} toast={toast} />
             <Card title="Versions" pad={false}>
               {d.data.versions.map((v, i) => (
@@ -176,7 +214,7 @@
         <Card pad={false}>
           {list.loading && !list.data ? <Loading /> : list.data && list.data.length === 0 ? <Empty>no flows yet — finish a run and save it, or import a JSON export</Empty> : list.data && (
             <div className="ba-table-wrap"><table className="ba-table">
-              <thead><tr><th>Name</th><th>URL patterns</th><th>Vars</th><th className="num">Steps</th><th className="num">Runs</th><th className="num">Last run</th><th className="num">Version</th></tr></thead>
+              <thead><tr><th>Name</th><th>URL patterns</th><th>Vars</th><th className="num">Steps</th><th className="num">Runs</th><th className="num">Last run</th><th>Schedule</th><th className="num">Version</th></tr></thead>
               <tbody>{list.data.map((f) => (
                 <tr key={f.id} onClick={() => open(f.id)} style={{ cursor: 'pointer' }}>
                   <td><a href={`?page=flows&flow=${encodeURIComponent(f.id)}`} onClick={(e) => { e.preventDefault(); open(f.id); }} style={{ color: 'var(--text-hi)', textDecoration: 'none', fontWeight: 500 }}>{f.name}</a></td>
@@ -185,6 +223,7 @@
                   <td className="num">{f.step_count}</td>
                   <td className="num">{f.runs}</td>
                   <td className="num" style={{ color: 'var(--text-lo)' }}>{fmtAgo(f.last_run_at)}</td>
+                  <td>{f.schedule ? <Badge tone="accent">{scheduleLabel(f.schedule)}</Badge> : <span style={{ color: 'var(--text-faint)' }}>–</span>}</td>
                   <td className="num">v{f.version}</td>
                 </tr>
               ))}</tbody>

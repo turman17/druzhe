@@ -214,7 +214,30 @@
     };
   }
 
-  // Applies one SSE event to the live state {run, confirmations, connection}; returns a new state.
+  const SCHEDULE = /^(?:hourly|daily (?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+  // A flow schedule as flows.toml stores it: "hourly" or "daily HH:MM" (24h, local); null is off.
+  function validSchedule(s) {
+    return s == null || SCHEDULE.test(s);
+  }
+
+  function scheduleLabel(s) {
+    if (!s) return 'off';
+    return s === 'hourly' ? 'every hour' : 'daily at ' + s.slice(6);
+  }
+
+  // core::Sending -> "POST substack.com/api/v1/drafts" (the url already has no query string).
+  function sendingTarget(s) {
+    if (!s) return '';
+    try {
+      const u = new URL(s.url);
+      return `${s.method} ${u.host}${u.pathname}`;
+    } catch (e) {
+      return `${s.method} ${s.url}`;
+    }
+  }
+
+  // Applies one SSE event to the live state {run, confirmations, connection, recaps}; returns a new state.
   function applyEvent(state, type, data) {
     switch (type) {
       case 'run_step': {
@@ -249,6 +272,8 @@
         return state.attention && state.attention.id === data.id ? { ...state, attention: null } : state;
       case 'connection':
         return { ...state, connection: data };
+      case 'run_recap':
+        return { ...state, recaps: [data].concat((state.recaps || []).filter((r) => r.task_id !== data.task_id)) };
       default:
         return state;
     }
@@ -258,6 +283,6 @@
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
     sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
-    rememberFor, siteOf, learnedRow,
+    rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
   };
 });

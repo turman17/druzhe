@@ -1,4 +1,4 @@
-/* In-memory stand-in for the `bagent ui` server, used with ?mock=1 and by tests. It is a `fetch`
+/* In-memory stand-in for the `druzhe ui` server, used with ?mock=1 and by tests. It is a `fetch`
    replacement over the fixtures in webui/mock/*.json, so the real API client runs unchanged.
    /api/events replays mock/events.json (one step every few seconds) and echoes mutations. */
 (function (root, factory) {
@@ -16,7 +16,7 @@
     + '<rect x="24" y="252" width="420" height="36" rx="4" fill="#fff" stroke="#bbb"/>'
     + '<rect x="24" y="520" width="190" height="44" rx="4" fill="#2f6f4f"/>'
     + '<text x="52" y="548" fill="#fff" font-family="sans-serif" font-size="17">Submit application</text>'
-    + '<rect x="20" y="516" width="198" height="52" rx="6" fill="none" stroke="#ff7a1a" stroke-width="3"/></svg>';
+    + '<rect x="20" y="516" width="198" height="52" rx="6" fill="none" stroke="#0f766e" stroke-width="3"/></svg>';
 
   const json = (status, body) => new Response(JSON.stringify(body), {
     status, headers: { 'content-type': 'application/json' },
@@ -36,6 +36,7 @@
     return {
       id: f.id, name: f.name, version: f.version, url_patterns: f.url_patterns, vars: f.vars || [],
       step_count: f.steps.length, runs: d.runs || 0, last_run_at: d.last_run_at || null, updated_at: f.updated_at,
+      schedule: d.schedule || null,
     };
   }
 
@@ -61,7 +62,10 @@
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
-    let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null };
+    let live = {
+      run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null,
+      recaps: (s.recaps || []).slice().sort((a, b) => b.ended_at - a.ended_at),
+    };
     const subs = new Set();
     let script = (s.events || []).slice();
     let playing = false;
@@ -197,12 +201,27 @@
         d.runs = (d.runs || 0) + 1;
         d.last_run_at = run.started_at;
         emit('run_status', { run_id: run.id, status: run.status, totals: run.totals });
+        if (run.status === 'done') {
+          emit('run_recap', {
+            task_id: 'flow:' + run.id, title: `Replayed ${d.flow.name}`, steps: run.steps.length,
+            wall_ms: run.steps.reduce((t, x) => t + x.duration_ms, 0), tokens: 0, cost_usd: 0, flow: d.flow.name, ended_at: run.ended_at,
+          });
+        }
         return json(200, { run_id: run.id });
+      }],
+      ['PUT', /^\/api\/flows\/([^/]+)\/schedule$/, (m, q, body) => {
+        const d = s.flows.find((x) => x.flow.id === m[1]);
+        if (!d) return err(404, 'flow not found');
+        const sched = body.schedule == null ? null : body.schedule;
+        if (!view.validSchedule(sched)) return err(400, 'schedule must be "hourly", "daily HH:MM" or null');
+        d.schedule = sched;
+        return json(200, flowSummary(d));
       }],
       ['GET', /^\/api\/flows\/([^/]+)$/, (m) => {
         const d = s.flows.find((x) => x.flow.id === m[1]);
-        return d ? json(200, d) : err(404, 'flow not found');
+        return d ? json(200, { ...d, schedule: d.schedule || null }) : err(404, 'flow not found');
       }],
+      ['GET', /^\/api\/recaps$/, (m, q) => json(200, live.recaps.slice(0, Number(q.get('limit')) || 20))],
       ['DELETE', /^\/api\/flows\/([^/]+)$/, (m) => {
         if (!s.flows.some((x) => x.flow.id === m[1])) return err(404, 'flow not found');
         s.flows = s.flows.filter((x) => x.flow.id !== m[1]);

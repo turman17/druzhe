@@ -1,0 +1,84 @@
+name: Release
+
+# A `v*` tag builds `druzhe` (and its `bagent` alias) for macOS arm64/x86_64 and Linux x86_64/arm64,
+# attaches the tarballs with sha256 sums to a GitHub release, and renders the Homebrew formula for
+# the tap with the tag's source sha256 (copy `druzhe.rb` to turman17/homebrew-druzhe/Formula/).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: macos-14, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Check the tag matches the crate version
+        run: |
+          crate="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "bagent") | .version')"
+          test "v${crate}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != crate v${crate}"; exit 1; }
+      - name: Build
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p bagent
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="druzhe-${GITHUB_REF_NAME}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/druzhe" "target/${TARGET}/release/bagent" "dist/${name}/"
+          cp README.md LICENSE NOTICE CHANGELOG.md "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: druzhe-${{ matrix.target }}
+          path: dist/druzhe-*.tar.gz*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Render the Homebrew formula
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          sha="$(curl -fsSL "${url}" | shasum -a 256 | cut -d' ' -f1)"
+          sed -e "s|/v[0-9][0-9.]*\.tar\.gz\"|/v${version}.tar.gz\"|" \
+              -e "s|sha256 \"[0-9a-f]\{64\}\"|sha256 \"${sha}\"|" \
+              packaging/homebrew/druzhe.rb > dist/druzhe.rb
+          grep -q "v${version}.tar.gz" dist/druzhe.rb && grep -q "${sha}" dist/druzhe.rb
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="$(awk '/^## \[/{n++} n==1' CHANGELOG.md)"
+          gh release create "${GITHUB_REF_NAME}" dist/* --title "Druzhe ${GITHUB_REF_NAME}" --notes "${notes:-Druzhe ${GITHUB_REF_NAME}}"

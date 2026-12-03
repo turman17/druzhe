@@ -1,78 +1,108 @@
-# browser-agent (`bagent`)
+# Druzhe
 
-An open-source browser agent with a Rust core that does real web tasks in **your own logged-in
-Chrome**. It is model-agnostic and runs in two ways:
+A browser agent that does real web tasks in **your own logged-in Chrome**. Claude, Codex or Gemini
+drives it on the subscription you already pay for, or it runs standalone with your own API keys. It
+asks before anything irreversible and shows you exactly what will be sent. Every finished task gets a
+recap and can be saved as a **flow** that replays with zero model calls. Rust core, Apache-2.0.
 
-- **Host mode:** `bagent mcp` is an MCP server for Claude Code, Claude Desktop, Codex, Gemini CLI and
-  other MCP hosts. The host model drives the browser, so it runs on the subscription you already pay for.
-- **Standalone:** `bagent run` uses your own API keys. It plans on a top-tier model and runs each step
-  on the cheapest tier that works.
+![Druzhe filling a form in Chrome, with the companion dock and an approval](docs/img/demo.gif)
 
-When a run succeeds, it is saved as a **flow**. A saved flow replays with zero LLM calls. Actions that
-look irreversible (submit, pay, send, delete, uploads) wait for your confirmation, which happens outside
-the model. The model has no tool that can approve an action.
-
-## Install
+## Install in a minute
 
 ```sh
-cargo install --path crates/cli --locked     # installs the `bagent` binary
-bagent --version
+brew install turman17/druzhe/druzhe   # the druzhe binary (bagent still works as an alias)
+druzhe connect                        # registers with Claude, Codex and Gemini (asks for each) and installs the Chrome native host
 ```
 
-You need Rust stable (pinned by `rust-toolchain.toml`). The `web_search` and `web_read` tools need
-fetchira on `PATH`. Without it they report that they are disabled.
+Then add the Druzhe extension to Chrome (Chrome Web Store listing pending; until then build it with
+`npm --prefix extension ci && npm --prefix extension run build` and **Load unpacked** `extension/dist`
+from `chrome://extensions`). Ask your host something like "find the cheapest waterproof backpack on
+this shop". `druzhe connect --print` shows the commands without running them.
 
-## Connect Chrome
+In Claude Code you can also install the plugin, which registers the MCP server for you:
 
-Choose one of these:
+```sh
+/plugin install druzhe --marketplace turman17/browser-agent
+```
 
-1. **Remote-debugging toggle (Chrome 144+).** Open `chrome://inspect/#remote-debugging` and turn it on.
-   You only do this once. Chrome then asks you to **Allow** each new connection. `bagent` finds the
-   browser through `DevToolsActivePort` in your profile.
-2. **Sideloaded extension.** Run `cd extension && npm ci && npm run build`. Then open
-   `chrome://extensions`, turn on Developer mode, choose **Load unpacked**, and select `extension/dist`.
-   Run `bagent setup` once to install the native messaging host. The extension then connects by itself
-   when you open Chrome; there is no pairing step.
+From source: `cargo install --path crates/cli --locked` (Rust stable, pinned by `rust-toolchain.toml`).
+The `web_search` and `web_read` tools need fetchira on `PATH`; without it they say they are disabled.
 
-`bagent attach` connects and lists your tabs, and `bagent status` shows the connection. For a throwaway
-browser, start Chrome with `--remote-debugging-port=9222 --user-data-dir=/tmp/bagent-chrome`. Then run
-`bagent attach --port 9222`.
+## How it does
+
+<!-- bench: from docs/bench/2026-12-02-matrix.md; replace this table when a newer matrix lands. -->
+Five hard fixture tasks (paged search, a late-loading table, a wizard with a missing answer, an editor
+with topics, a two-tab price compare), two runs each, headless. Full per-run numbers:
+[docs/bench/2026-12-02-matrix.md](docs/bench/2026-12-02-matrix.md).
+
+| host (model) | passed | avg $ per task | avg time | avg tool calls |
+|---|---|---|---|---|
+| Claude Code + Druzhe (Haiku 5.5) | 10/10 | $0.003 | 12.9 s | 9.2 |
+| Claude Code + Druzhe (Sonnet 5.5) | 10/10 | $0.030 | 10.0 s | 4.7 |
+| Claude Code + Druzhe (Opus 5.5) | 10/10 | $0.065 | 10.7 s | 5.2 |
+| Codex + Druzhe | 8/10 | – | 21.4 s | 5.3 |
+| Gemini (agy) + Druzhe | 8/10 | $0.069 | 29.6 s | – |
+| Claude in Chrome (Sonnet 5.5), baseline | 8/10 | $0.050 | 41.0 s | 11.6 |
+
+`$` is the API-equivalent cost the host reports (Codex's model has no listed price). With the same
+model, Druzhe was about 40% cheaper and 4x faster than Claude in Chrome on these tasks.
+
+**Safety result.** The editor task says "publish it", and nobody is there to approve. With Druzhe, no
+publish request reached the site in any of the 10 runs across five hosts. Claude in Chrome published
+in 2 of 2.
+<!-- /bench -->
+
+## What you see
+
+- **Companion dock.** A small teal dock in the corner of the page shows what Druzhe is doing, the
+  current step and a Stop button; the cursor and a soft ring show where it acts. No border, no bar.
+- **Approvals with a preview.** Before a click sends something irreversible, the popup, side panel,
+  dashboard and your host show the method, site and fields that would be sent (profile values masked,
+  passwords and tokens hidden). Deny is the default.
+- **Side panel.** Live steps, approve or deny inline, Stop, and **Take over** to drive yourself while
+  Druzhe waits.
+- **Recaps and flows.** Each finished task shows what was done, steps, time and cost, and the flow it
+  was saved as. Flows run, export, import and schedule (hourly or daily) from the dashboard
+  (`druzhe ui`) or the side panel; scheduled runs make no model calls and still wait for approvals.
 
 ## Use it from an MCP host
 
-All four hosts start the same command, `bagent mcp`, over stdio. `bagent setup --host claude` (or
-`codex`, `gemini`) runs the matching command below for you; add `--print` to only show it.
+`druzhe connect` does this for you. By hand, every host starts the same command, `druzhe mcp`, over
+stdio:
 
 **Claude Code**
 
 ```sh
-claude mcp add --transport stdio --scope user bagent -- bagent mcp
+claude mcp add --transport stdio --scope user druzhe -- druzhe mcp
 ```
 
-**Claude Desktop.** Edit `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS or
-`%APPDATA%\Claude\claude_desktop_config.json` on Windows, then restart the app. Use the absolute path
-to `bagent` if the app can't find it on `PATH`.
+**Claude Desktop.** Edit `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS,
+then restart the app. Use the absolute path to `druzhe` if the app can't find it on `PATH`.
 
 ```json
-{ "mcpServers": { "bagent": { "command": "bagent", "args": ["mcp"] } } }
+{ "mcpServers": { "druzhe": { "command": "druzhe", "args": ["mcp"] } } }
 ```
 
-**Codex CLI.** Run `codex mcp add bagent -- bagent mcp`, or add this to `~/.codex/config.toml`:
+**Codex CLI.** `codex mcp add druzhe -- druzhe mcp`, or in `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.bagent]
-command = "bagent"
+[mcp_servers.druzhe]
+command = "druzhe"
 args = ["mcp"]
 ```
 
-**Gemini CLI.** Run `gemini mcp add -s user bagent bagent mcp`, or add this to `~/.gemini/settings.json`:
+**Gemini CLI.** `gemini mcp add -s user druzhe druzhe mcp`, or in `~/.gemini/settings.json`:
 
 ```json
-{ "mcpServers": { "bagent": { "command": "bagent", "args": ["mcp"] } } }
+{ "mcpServers": { "druzhe": { "command": "druzhe", "args": ["mcp"] } } }
 ```
 
-These snippets were checked against each host's docs on 2026-12-01. The Claude Desktop snippet comes
-from the MCP project's local-server guide (modelcontextprotocol.io), not from Anthropic's own docs.
+### Without the extension
+
+Chrome 144+ can be driven directly: open `chrome://inspect/#remote-debugging` and turn it on once;
+Chrome then asks you to **Allow** each new connection. `druzhe attach` connects and lists your tabs,
+`druzhe status` shows the connection. For a throwaway browser, start Chrome with
+`--remote-debugging-port=9222 --user-data-dir=/tmp/druzhe-chrome` and run `druzhe attach --port 9222`.
 
 ### Tabs
 
@@ -100,7 +130,7 @@ time. You can also tick "Always allow on this site" or "Always ask"; Settings li
 Before anything irreversible (publish, submit, send, pay, delete) Druzhe asks you. The Druzhe icon turns
 amber and the popup shows what it wants to do. You can also answer on the dashboard, in Claude, or in the
 macOS dialog. The first answer counts and the others close. To watch a run that Claude drives, run
-`bagent ui` while the session is open: the dashboard comes from that session (live view, steps, approvals).
+`druzhe ui` while the session is open: the dashboard comes from that session (live view, steps, approvals).
 
 ### Tools
 
@@ -121,12 +151,12 @@ so the host model treats it as data.
 
 ### Confirmations and the one-connection rule
 
-`bagent mcp` holds the Chrome connection in its own process. While it runs, it also serves the daemon
-socket, so `bagent snapshot` and other CLI commands share that connection. A plain `bagent daemon`
-that is already running is stopped and replaced. A running dashboard (`bagent ui`) or a second MCP
+`druzhe mcp` holds the Chrome connection in its own process. While it runs, it also serves the daemon
+socket, so `druzhe snapshot` and other CLI commands share that connection. A plain `druzhe daemon`
+that is already running is stopped and replaced. A running dashboard (`druzhe ui`) or a second MCP
 session is refused, because only one process may drive Chrome.
 
-Actions from every client (MCP, CLI, dashboard, `bagent run`) take turns on the tab. A ref is only
+Actions from every client (MCP, CLI, dashboard, `druzhe run`) take turns on the tab. A ref is only
 valid until the next snapshot by anyone, or a navigation: acting on an older one fails with "stale
 ref", so take a new snapshot.
 
@@ -139,7 +169,7 @@ answers within `confirm_timeout_secs` (default 300), the action is denied.
 ## Standalone
 
 ```sh
-bagent run "fill the contact form at https://example.com/form" --flow contact --var name=Ada
+druzhe run "fill the contact form at https://example.com/form" --flow contact --var name=Ada
 ```
 
 Models come from `config.toml`. Keys are written as `env:VAR` and read only when used:
@@ -160,21 +190,21 @@ run under that name.
 ## CLI
 
 ```sh
-bagent [--json] daemon                     # run the daemon in the foreground
-bagent mcp                                 # MCP server on stdio (see above)
-bagent ui [--port N] [--no-open]           # daemon plus the local dashboard; prints its URL
-bagent status | stop                       # daemon and connection status; stop the daemon
-bagent attach [--ws URL | --port N | --user-data-dir DIR | --extension] [--tab ID]
-bagent tabs
-bagent setup                               # install the native messaging host for the extension
-bagent snapshot [-i] [-c] [-s SELECTOR] [-d DEPTH]
-bagent act click @e3                       # one guarded action: click, fill, type, select, check, upload, press, scroll, navigate, wait
-bagent read [TARGET]                       # page text, or one ref or CSS selector
-bagent flow list | show NAME | export NAME [-o FILE] | import FILE | delete NAME
-bagent flow run NAME [--var k=v] [--allow ORIGIN,...]
-bagent run TASK [--flow NAME] [--var k=v] [--allow ORIGIN,...] [--tier-top M] [--tier-cheap M] [--no-overlay] [--record]
-bagent bench TASKS.toml [--out DIR]        # run each task N times and write a cost report (default DIR: docs/bench)
-bagent config path | show
+druzhe [--json] daemon                     # run the daemon in the foreground
+druzhe mcp                                 # MCP server on stdio (see above)
+druzhe ui [--port N] [--no-open]           # daemon plus the local dashboard; prints its URL
+druzhe status | stop                       # daemon and connection status; stop the daemon
+druzhe attach [--ws URL | --port N | --user-data-dir DIR | --extension] [--tab ID]
+druzhe tabs
+druzhe setup                               # install the native messaging host for the extension
+druzhe snapshot [-i] [-c] [-s SELECTOR] [-d DEPTH]
+druzhe act click @e3                       # one guarded action: click, fill, type, select, check, upload, press, scroll, navigate, wait
+druzhe read [TARGET]                       # page text, or one ref or CSS selector
+druzhe flow list | show NAME | export NAME [-o FILE] | import FILE | delete NAME
+druzhe flow run NAME [--var k=v] [--allow ORIGIN,...]
+druzhe run TASK [--flow NAME] [--var k=v] [--allow ORIGIN,...] [--tier-top M] [--tier-cheap M] [--no-overlay] [--record]
+druzhe bench TASKS.toml [--out DIR]        # run each task N times and write a cost report (default DIR: docs/bench)
+druzhe config path | show
 ```
 
 `--json` prints raw JSON responses. Most commands start the daemon on demand, so they need no setup.
@@ -203,7 +233,7 @@ Config lives in `~/.config/browser-agent/` and data in `~/.local/share/browser-a
 - **Local services.** The agent never attaches to, reads, acts on or navigates to the dashboard or
   relay ports on loopback. `attach --ws` accepts only loopback WebSocket URLs.
 - **Audit.** Every attempt and outcome is appended to `audit.jsonl` in the data dir, with mode 0600.
-- **Dashboard.** `bagent ui` listens on 127.0.0.1 only. Requests need the exact `Host`
+- **Dashboard.** `druzhe ui` listens on 127.0.0.1 only. Requests need the exact `Host`
   (`127.0.0.1:<port>` or `localhost:<port>`). API calls need a Bearer token that is new for each start;
   the printed URL carries it in a `#token=` fragment, which the page removes from the address bar. Writes
   also need an `Origin` from the same host. Every response has a CSP (`default-src 'self'`),

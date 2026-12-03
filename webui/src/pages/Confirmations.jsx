@@ -1,13 +1,32 @@
 /* Confirmations: the pending queue of irreversible actions. Only a human click here resolves one. */
 (function () {
   const { Button, Badge, Card, Empty, PageHead } = window.BA.ui;
-  const { fmtAgo, actionLabel, rememberFor, siteOf } = window.BA.view;
+  const { fmtAgo, actionLabel, rememberFor, siteOf, sendingTarget } = window.BA.view;
 
   function Row({ label, children }) {
     return (
       <div style={{ display: 'grid', gridTemplateColumns: '88px minmax(0, 1fr)', gap: 10, padding: '5px 0', alignItems: 'baseline' }}>
         <span className="eyebrow">{label}</span>
         <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{children}</span>
+      </div>
+    );
+  }
+
+  // What the held click would send (core::Sending). Values come from the page: render as text only.
+  function SendingPreview({ s }) {
+    return (
+      <div className="ba-well" style={{ marginTop: 10, padding: '10px 12px' }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap', marginBottom: s.fields.length ? 6 : 0 }}>
+          <span className="eyebrow">will send</span>
+          <span className="mono" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-hi)', overflowWrap: 'anywhere' }}>{sendingTarget(s)}</span>
+        </div>
+        {s.fields.map((f, i) => (
+          <div key={i} style={{ display: 'grid', gridTemplateColumns: 'minmax(80px, 160px) minmax(0, 1fr)', gap: 10, padding: '2px 0', fontSize: 'var(--fs-label)' }}>
+            <span className="mono" style={{ color: 'var(--text-lo)', overflowWrap: 'anywhere' }}>{f.name}</span>
+            <span className="mono" style={{ color: f.value === '(hidden)' ? 'var(--text-faint)' : 'var(--text-mid)', overflowWrap: 'anywhere' }}>{f.value}</span>
+          </div>
+        ))}
+        {s.truncated && <div className="ba-hint" style={{ marginTop: 4 }}>more was sent than shown</div>}
       </div>
     );
   }
@@ -41,6 +60,7 @@
                 : <span style={{ color: 'var(--text-lo)' }}>none</span>}
             </Row>
             <Row label="run"><span className="mono" style={{ color: 'var(--text-lo)' }}>{c.run_id} · asked {fmtAgo(c.created_at)}</span></Row>
+            {c.sending && <SendingPreview s={c.sending} />}
           </div>
           <div style={{ display: 'flex', gap: 8, marginLeft: 'auto' }}>
             <Button variant="danger" onClick={() => decide('deny')} disabled={!!busy}>{busy === 'deny' ? 'Denying…' : '✕ Deny'}</Button>

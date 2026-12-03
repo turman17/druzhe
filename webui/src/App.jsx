@@ -7,6 +7,7 @@
   const PAGES = [
     { id: 'live', label: 'Live run', glyph: '▶', C: P.LiveRun },
     { id: 'confirm', label: 'Confirmations', glyph: '⚠', C: P.Confirmations },
+    { id: 'recaps', label: 'Recaps', glyph: '✓', C: P.Recaps },
     { id: 'flows', label: 'Flows', glyph: '↻', C: P.Flows },
     { id: 'audit', label: 'Audit log', glyph: '≡', C: P.Audit },
     { id: 'usage', label: 'Usage', glyph: '$', C: P.Usage },
@@ -42,9 +43,9 @@
 
   function Banner({ link }) {
     const msg = {
-      offline: <span>dashboard server offline — start it with <code>bagent ui</code></span>,
-      stale: <span>this tab's token was rejected — open the fresh URL printed by <code>bagent ui</code></span>,
-      notoken: <span>no token — open the URL printed by <code>bagent ui</code>, or add <code>?mock=1</code> for a demo</span>,
+      offline: <span>dashboard server offline — start it with <code>druzhe ui</code></span>,
+      stale: <span>this tab's token was rejected — open the fresh URL printed by <code>druzhe ui</code></span>,
+      notoken: <span>no token — open the URL printed by <code>druzhe ui</code>, or add <code>?mock=1</code> for a demo</span>,
     }[link];
     if (!msg) return null;
     return (
@@ -57,7 +58,7 @@
   function App({ api, mock, hasToken }) {
     const [route, setRoute] = React.useState(readRoute);
     const [theme, setTheme] = React.useState(readTheme);
-    const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null, attention: null });
+    const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null, attention: null, recaps: [] });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
     const [toastMsg, setToastMsg] = React.useState(null);
 
@@ -130,7 +131,7 @@
               <path d="M6 15.5l3.5-4 3 2.5 5.5-7" fill="none" stroke="var(--text-hi)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
               <circle cx="18" cy="7" r="1.8" fill="var(--accent)" />
             </svg>
-            <span style={{ fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 16, letterSpacing: '-0.02em' }}>browser-agent</span>
+            <span style={{ fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 16, letterSpacing: '-0.02em' }}>Druzhe</span>
           </div>
           {PAGES.map((p) => (
             <button key={p.id} type="button" className="ba-nav-item" aria-current={p.id === route.page ? 'page' : undefined} onClick={() => go(p.id)}>

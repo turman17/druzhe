@@ -119,3 +119,27 @@ test('learnedRow says what the button did and the choice', () => {
   assert.equal(v.learnedRow({ ...base, kind: 'ui_only', user: 'ask' }).choice, 'always ask');
   assert.equal(v.siteOf('not a url'), 'not a url');
 });
+
+test('flow schedules: hourly or daily HH:MM, null is off', () => {
+  for (const s of [null, undefined, 'hourly', 'daily 09:00', 'daily 23:59']) assert.ok(v.validSchedule(s), String(s));
+  for (const s of ['', 'daily', 'daily 9:00', 'daily 24:00', 'weekly', 'hourly ']) assert.ok(!v.validSchedule(s), s);
+  assert.equal(v.scheduleLabel(null), 'off');
+  assert.equal(v.scheduleLabel('hourly'), 'every hour');
+  assert.equal(v.scheduleLabel('daily 09:00'), 'daily at 09:00');
+});
+
+test('sendingTarget: method, host and path of a held request', () => {
+  assert.equal(v.sendingTarget({ method: 'POST', url: 'https://substack.com/api/v1/drafts' }), 'POST substack.com/api/v1/drafts');
+  assert.equal(v.sendingTarget({ method: 'PUT', url: 'not a url' }), 'PUT not a url');
+  assert.equal(v.sendingTarget(null), '');
+});
+
+test('applyEvent: run_recap prepends once per task', () => {
+  const r = { task_id: 'act:mcp-3', title: 'Published a draft', steps: 4, wall_ms: 9000 };
+  const s1 = v.applyEvent({ recaps: [] }, 'run_recap', r);
+  assert.deepEqual(s1.recaps, [r]);
+  const s2 = v.applyEvent(s1, 'run_recap', { ...r, flow: 'substack draft' });
+  assert.equal(s2.recaps.length, 1);
+  assert.equal(s2.recaps[0].flow, 'substack draft');
+  assert.equal(v.applyEvent({}, 'run_recap', r).recaps.length, 1);
+});

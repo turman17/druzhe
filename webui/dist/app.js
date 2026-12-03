@@ -216,7 +216,30 @@
     };
   }
 
-  // Applies one SSE event to the live state {run, confirmations, connection}; returns a new state.
+  const SCHEDULE = /^(?:hourly|daily (?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+  // A flow schedule as flows.toml stores it: "hourly" or "daily HH:MM" (24h, local); null is off.
+  function validSchedule(s) {
+    return s == null || SCHEDULE.test(s);
+  }
+
+  function scheduleLabel(s) {
+    if (!s) return 'off';
+    return s === 'hourly' ? 'every hour' : 'daily at ' + s.slice(6);
+  }
+
+  // core::Sending -> "POST substack.com/api/v1/drafts" (the url already has no query string).
+  function sendingTarget(s) {
+    if (!s) return '';
+    try {
+      const u = new URL(s.url);
+      return `${s.method} ${u.host}${u.pathname}`;
+    } catch (e) {
+      return `${s.method} ${s.url}`;
+    }
+  }
+
+  // Applies one SSE event to the live state {run, confirmations, connection, recaps}; returns a new state.
   function applyEvent(state, type, data) {
     switch (type) {
       case 'run_step': {
@@ -251,6 +274,8 @@
         return state.attention && state.attention.id === data.id ? { ...state, attention: null } : state;
       case 'connection':
         return { ...state, connection: data };
+      case 'run_recap':
+        return { ...state, recaps: [data].concat((state.recaps || []).filter((r) => r.task_id !== data.task_id)) };
       default:
         return state;
     }
@@ -260,12 +285,12 @@
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
     sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
-    rememberFor, siteOf, learnedRow,
+    rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
   };
 });
 
 /* ---- lib/api.js ---- */
-/* API client for the `bagent ui` server (contract: webui/API.md). One module for REST + SSE.
+/* API client for the `druzhe ui` server (contract: webui/API.md). One module for REST + SSE.
    Auth: token from the URL fragment (#token=...), sent only as `Authorization: Bearer`.
    Mock mode swaps `fetch` for the in-memory backend in mock.js; everything else is shared. */
 (function (root, factory) {
@@ -368,7 +393,7 @@
       try {
         r = await doFetch(base + path, init);
       } catch (e) {
-        throw new ApiError(0, 'dashboard server offline — run `bagent ui`');
+        throw new ApiError(0, 'dashboard server offline — run `druzhe ui`');
       }
       const text = await r.text();
       let json = null;
@@ -459,6 +484,9 @@
       exportFlow: (id) => request('GET', `/api/flows/${seg(id)}/export`),
       importFlow: (flow) => request('POST', '/api/flows/import', flow),
       runFlow: (id, vars) => request('POST', `/api/flows/${seg(id)}/run`, { vars }),
+      // schedule: "hourly" | "daily HH:MM" | null (off); the daemon runs it with zero model calls.
+      setSchedule: (id, schedule) => request('PUT', `/api/flows/${seg(id)}/schedule`, { schedule }),
+      recaps: (limit) => request('GET', '/api/recaps' + query({ limit })),
       audit: (filter) => request('GET', '/api/audit' + query(filter)),
       usage: (days) => request('GET', '/api/usage' + query({ days })),
       settings: () => request('GET', '/api/settings'),
@@ -476,7 +504,7 @@
 });
 
 /* ---- lib/mock.js ---- */
-/* In-memory stand-in for the `bagent ui` server, used with ?mock=1 and by tests. It is a `fetch`
+/* In-memory stand-in for the `druzhe ui` server, used with ?mock=1 and by tests. It is a `fetch`
    replacement over the fixtures in webui/mock/*.json, so the real API client runs unchanged.
    /api/events replays mock/events.json (one step every few seconds) and echoes mutations. */
 (function (root, factory) {
@@ -494,7 +522,7 @@
     + '<rect x="24" y="252" width="420" height="36" rx="4" fill="#fff" stroke="#bbb"/>'
     + '<rect x="24" y="520" width="190" height="44" rx="4" fill="#2f6f4f"/>'
     + '<text x="52" y="548" fill="#fff" font-family="sans-serif" font-size="17">Submit application</text>'
-    + '<rect x="20" y="516" width="198" height="52" rx="6" fill="none" stroke="#ff7a1a" stroke-width="3"/></svg>';
+    + '<rect x="20" y="516" width="198" height="52" rx="6" fill="none" stroke="#0f766e" stroke-width="3"/></svg>';
 
   const json = (status, body) => new Response(JSON.stringify(body), {
     status, headers: { 'content-type': 'application/json' },
@@ -514,6 +542,7 @@
     return {
       id: f.id, name: f.name, version: f.version, url_patterns: f.url_patterns, vars: f.vars || [],
       step_count: f.steps.length, runs: d.runs || 0, last_run_at: d.last_run_at || null, updated_at: f.updated_at,
+      schedule: d.schedule || null,
     };
   }
 
@@ -539,7 +568,10 @@
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
-    let live = { run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null };
+    let live = {
+      run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null,
+      recaps: (s.recaps || []).slice().sort((a, b) => b.ended_at - a.ended_at),
+    };
     const subs = new Set();
     let script = (s.events || []).slice();
     let playing = false;
@@ -675,12 +707,27 @@
         d.runs = (d.runs || 0) + 1;
         d.last_run_at = run.started_at;
         emit('run_status', { run_id: run.id, status: run.status, totals: run.totals });
+        if (run.status === 'done') {
+          emit('run_recap', {
+            task_id: 'flow:' + run.id, title: `Replayed ${d.flow.name}`, steps: run.steps.length,
+            wall_ms: run.steps.reduce((t, x) => t + x.duration_ms, 0), tokens: 0, cost_usd: 0, flow: d.flow.name, ended_at: run.ended_at,
+          });
+        }
         return json(200, { run_id: run.id });
+      }],
+      ['PUT', /^\/api\/flows\/([^/]+)\/schedule$/, (m, q, body) => {
+        const d = s.flows.find((x) => x.flow.id === m[1]);
+        if (!d) return err(404, 'flow not found');
+        const sched = body.schedule == null ? null : body.schedule;
+        if (!view.validSchedule(sched)) return err(400, 'schedule must be "hourly", "daily HH:MM" or null');
+        d.schedule = sched;
+        return json(200, flowSummary(d));
       }],
       ['GET', /^\/api\/flows\/([^/]+)$/, (m) => {
         const d = s.flows.find((x) => x.flow.id === m[1]);
-        return d ? json(200, d) : err(404, 'flow not found');
+        return d ? json(200, { ...d, schedule: d.schedule || null }) : err(404, 'flow not found');
       }],
+      ['GET', /^\/api\/recaps$/, (m, q) => json(200, live.recaps.slice(0, Number(q.get('limit')) || 20))],
       ['DELETE', /^\/api\/flows\/([^/]+)$/, (m) => {
         if (!s.flows.some((x) => x.flow.id === m[1])) return err(404, 'flow not found');
         s.flows = s.flows.filter((x) => x.flow.id !== m[1]);
@@ -1382,7 +1429,7 @@ window.BA.ui = {
     }, /*#__PURE__*/React.createElement(ErrorLine, {
       error: runs.error,
       onRetry: runs.reload
-    }), runs.data && !runs.data.length && /*#__PURE__*/React.createElement(Empty, null, "no runs yet \u2014 try ", /*#__PURE__*/React.createElement("code", null, "bagent run \"\u2026\""), " or a flow"), runs.data && runs.data.length > 0 && /*#__PURE__*/React.createElement("div", {
+    }), runs.data && !runs.data.length && /*#__PURE__*/React.createElement(Empty, null, "no runs yet \u2014 try ", /*#__PURE__*/React.createElement("code", null, "druzhe run \"\u2026\""), " or a flow"), runs.data && runs.data.length > 0 && /*#__PURE__*/React.createElement("div", {
       className: "ba-table-wrap"
     }, /*#__PURE__*/React.createElement("table", {
       className: "ba-table"
@@ -1642,7 +1689,8 @@ window.BA.ui = {
     fmtAgo,
     actionLabel,
     rememberFor,
-    siteOf
+    siteOf,
+    sendingTarget
   } = window.BA.view;
   function Row({
     label,
@@ -1664,6 +1712,62 @@ window.BA.ui = {
         overflowWrap: 'anywhere'
       }
     }, children));
+  }
+
+  // What the held click would send (core::Sending). Values come from the page: render as text only.
+  function SendingPreview({
+    s
+  }) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-well",
+      style: {
+        marginTop: 10,
+        padding: '10px 12px'
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'baseline',
+        flexWrap: 'wrap',
+        marginBottom: s.fields.length ? 6 : 0
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "eyebrow"
+    }, "will send"), /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 'var(--fs-sm)',
+        color: 'var(--text-hi)',
+        overflowWrap: 'anywhere'
+      }
+    }, sendingTarget(s))), s.fields.map((f, i) => /*#__PURE__*/React.createElement("div", {
+      key: i,
+      style: {
+        display: 'grid',
+        gridTemplateColumns: 'minmax(80px, 160px) minmax(0, 1fr)',
+        gap: 10,
+        padding: '2px 0',
+        fontSize: 'var(--fs-label)'
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        color: 'var(--text-lo)',
+        overflowWrap: 'anywhere'
+      }
+    }, f.name), /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        color: f.value === '(hidden)' ? 'var(--text-faint)' : 'var(--text-mid)',
+        overflowWrap: 'anywhere'
+      }
+    }, f.value))), s.truncated && /*#__PURE__*/React.createElement("div", {
+      className: "ba-hint",
+      style: {
+        marginTop: 4
+      }
+    }, "more was sent than shown"));
   }
   function Item({
     c,
@@ -1746,7 +1850,9 @@ window.BA.ui = {
       style: {
         color: 'var(--text-lo)'
       }
-    }, c.run_id, " \xB7 asked ", fmtAgo(c.created_at)))), /*#__PURE__*/React.createElement("div", {
+    }, c.run_id, " \xB7 asked ", fmtAgo(c.created_at))), c.sending && /*#__PURE__*/React.createElement(SendingPreview, {
+      s: c.sending
+    })), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         gap: 8,
@@ -1817,6 +1923,133 @@ window.BA.ui = {
 })();
 })();
 
+/* ---- pages/Recaps.jsx ---- */
+(function () {
+/* Recaps: one card per finished task (host tasks, standalone runs, flow replays): what was done,
+   steps, time, tokens and cost when known, the GIF if recorded, and the flow it was saved as. */
+(function () {
+  const {
+    Button,
+    Badge,
+    Card,
+    Empty,
+    Loading,
+    ErrorLine,
+    PageHead,
+    Stat,
+    useAsync
+  } = window.BA.ui;
+  const {
+    fmtAgo,
+    fmtMs,
+    fmtTokens,
+    fmtUsd
+  } = window.BA.view;
+  function RecapCard({
+    r,
+    go
+  }) {
+    const replay = r.tokens === 0;
+    return /*#__PURE__*/React.createElement(Card, {
+      className: "ba-row-in"
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 10,
+        alignItems: 'baseline',
+        flexWrap: 'wrap',
+        marginBottom: 12
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontFamily: 'var(--font-display)',
+        fontSize: 'var(--fs-h3)',
+        fontWeight: 600,
+        flex: '1 1 320px',
+        minWidth: 0,
+        overflowWrap: 'anywhere'
+      }
+    }, r.title), /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--text-lo)'
+      }
+    }, r.task_id, " \xB7 ", fmtAgo(r.ended_at))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
+        gap: 16
+      }
+    }, /*#__PURE__*/React.createElement(Stat, {
+      label: "steps",
+      value: r.steps
+    }), /*#__PURE__*/React.createElement(Stat, {
+      label: "time",
+      value: fmtMs(r.wall_ms)
+    }), /*#__PURE__*/React.createElement(Stat, {
+      label: "tokens",
+      value: r.tokens == null ? '–' : fmtTokens(r.tokens),
+      sub: r.tokens == null ? 'host subscription' : replay ? '0 model calls' : null
+    }), /*#__PURE__*/React.createElement(Stat, {
+      label: "cost",
+      value: r.cost_usd == null ? '–' : fmtUsd(r.cost_usd),
+      tone: r.cost_usd ? 'accent' : null
+    })), (r.flow || r.gif) && /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        marginTop: 12
+      }
+    }, r.flow && /*#__PURE__*/React.createElement(Badge, {
+      tone: "ok"
+    }, "saved as flow"), r.flow && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      onClick: () => go('flows')
+    }, r.flow, " \u2192"), r.gif && /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      title: "GIF of the run",
+      style: {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--text-mid)',
+        overflowWrap: 'anywhere'
+      }
+    }, "GIF \xB7 ", r.gif)));
+  }
+  function Recaps({
+    api,
+    live,
+    go
+  }) {
+    const list = useAsync(() => api.recaps(), [api]);
+    // Live recaps arrive by SSE; the fetched list fills in what happened before this tab opened.
+    const seen = new Set((live.recaps || []).map(r => r.task_id));
+    const all = (live.recaps || []).concat((list.data || []).filter(r => !seen.has(r.task_id)));
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-page"
+    }, /*#__PURE__*/React.createElement(PageHead, {
+      title: "Recaps",
+      sub: "what each finished task did, what it cost, and the flow it was saved as"
+    }), /*#__PURE__*/React.createElement(ErrorLine, {
+      error: list.error,
+      onRetry: list.reload
+    }), list.loading && !list.data && !all.length ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Loading, null)) : all.length === 0 ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Empty, null, "no finished tasks yet \u2014 recaps show up here when a task ends")) : /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid"
+    }, all.map(r => /*#__PURE__*/React.createElement(RecapCard, {
+      key: r.task_id,
+      r: r,
+      go: go
+    }))));
+  }
+  window.BA.pages = Object.assign(window.BA.pages || {}, {
+    Recaps
+  });
+})();
+})();
+
 /* ---- pages/Flows.jsx ---- */
 (function () {
 function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
@@ -1825,7 +2058,7 @@ function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
 /* Flows: saved replays. List, detail (steps, locators, postconditions, versions), var defaults,
-   delete, export/import JSON, run with vars. */
+   schedule, delete, export/import JSON, run with vars. */
 (function () {
   const {
     Button,
@@ -1833,6 +2066,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     Card,
     Field,
     Input,
+    Seg,
     Modal,
     Empty,
     Loading,
@@ -1847,7 +2081,9 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     actionLabel,
     locatorLabel,
     postconditionLabel,
-    placeholders
+    placeholders,
+    validSchedule,
+    scheduleLabel
   } = window.BA.view;
   function RunModal({
     api,
@@ -1913,7 +2149,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     const f = detail.flow;
     const [vals, setVals] = React.useState(detail.var_defaults);
     const [busy, setBusy] = React.useState(false);
-    React.useEffect(() => setVals(detail.var_defaults), [detail]);
+    React.useEffect(() => setVals(detail.var_defaults), [detail.var_defaults]);
     const dirty = f.vars.some(k => (vals[k] || '') !== (detail.var_defaults[k] || ''));
     const save = async () => {
       setBusy(true);
@@ -1953,6 +2189,77 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
         [k]: e.target.value
       }))
     })))));
+  }
+
+  // Off, hourly or daily at a local time. The daemon replays it with zero model calls; an
+  // irreversible step still waits for approval.
+  function ScheduleCard({
+    api,
+    detail,
+    onSaved,
+    toast
+  }) {
+    const saved = detail.schedule || null;
+    const [kind, setKind] = React.useState(saved ? saved.split(' ')[0] : 'off');
+    const [at, setAt] = React.useState(saved && saved.startsWith('daily ') ? saved.slice(6) : '09:00');
+    const [busy, setBusy] = React.useState(false);
+    React.useEffect(() => {
+      setKind(saved ? saved.split(' ')[0] : 'off');
+      if (saved && saved.startsWith('daily ')) setAt(saved.slice(6));
+    }, [saved]);
+    const next = kind === 'off' ? null : kind === 'hourly' ? 'hourly' : `daily ${at}`;
+    const ok = validSchedule(next);
+    const save = async () => {
+      setBusy(true);
+      try {
+        const s = await api.setSchedule(detail.flow.id, next);
+        onSaved(d => _objectSpread(_objectSpread({}, d), {}, {
+          schedule: s.schedule
+        }));
+        toast(s.schedule ? `scheduled ${detail.flow.name} · ${scheduleLabel(s.schedule)}` : 'schedule off');
+      } catch (e) {
+        toast(e.message, 'danger');
+      }
+      setBusy(false);
+    };
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Schedule",
+      meta: scheduleLabel(saved),
+      actions: /*#__PURE__*/React.createElement(Button, {
+        size: "sm",
+        variant: "primary",
+        onClick: save,
+        disabled: busy || !ok || next === saved
+      }, busy ? 'Saving…' : 'Save')
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid",
+      style: {
+        gap: 10
+      }
+    }, /*#__PURE__*/React.createElement(Seg, {
+      value: kind,
+      onChange: setKind,
+      items: [{
+        value: 'off',
+        label: 'Off'
+      }, {
+        value: 'hourly',
+        label: 'Hourly'
+      }, {
+        value: 'daily',
+        label: 'Daily'
+      }]
+    }), kind === 'daily' && /*#__PURE__*/React.createElement(Field, {
+      label: "at (local time)",
+      error: ok ? null : 'use HH:MM'
+    }, /*#__PURE__*/React.createElement(Input, {
+      mono: true,
+      type: "time",
+      value: at,
+      onChange: e => setAt(e.target.value)
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "ba-hint"
+    }, "runs in the daemon with var defaults and zero model calls; irreversible steps still wait for you.")));
   }
   function StepCard({
     s,
@@ -2120,7 +2427,12 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       i: i
     }))), /*#__PURE__*/React.createElement("div", {
       className: "ba-grid"
-    }, /*#__PURE__*/React.createElement(VarsCard, {
+    }, /*#__PURE__*/React.createElement(ScheduleCard, {
+      api: api,
+      detail: d.data,
+      onSaved: d.setData,
+      toast: toast
+    }), /*#__PURE__*/React.createElement(VarsCard, {
       api: api,
       detail: d.data,
       onSaved: d.setData,
@@ -2221,7 +2533,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       className: "num"
     }, "Runs"), /*#__PURE__*/React.createElement("th", {
       className: "num"
-    }, "Last run"), /*#__PURE__*/React.createElement("th", {
+    }, "Last run"), /*#__PURE__*/React.createElement("th", null, "Schedule"), /*#__PURE__*/React.createElement("th", {
       className: "num"
     }, "Version"))), /*#__PURE__*/React.createElement("tbody", null, list.data.map(f => /*#__PURE__*/React.createElement("tr", {
       key: f.id,
@@ -2268,7 +2580,13 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       style: {
         color: 'var(--text-lo)'
       }
-    }, fmtAgo(f.last_run_at)), /*#__PURE__*/React.createElement("td", {
+    }, fmtAgo(f.last_run_at)), /*#__PURE__*/React.createElement("td", null, f.schedule ? /*#__PURE__*/React.createElement(Badge, {
+      tone: "accent"
+    }, scheduleLabel(f.schedule)) : /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--text-faint)'
+      }
+    }, "\u2013")), /*#__PURE__*/React.createElement("td", {
       className: "num"
     }, "v", f.version))))))));
   }
@@ -3047,7 +3365,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       }, /*#__PURE__*/React.createElement(Badge, {
         tone: "warn"
       }, "Not set up"), /*#__PURE__*/React.createElement(CopyCommand, {
-        cmd: "bagent setup",
+        cmd: "druzhe connect",
         toast: toast
       }), /*#__PURE__*/React.createElement("div", {
         className: "ba-hint"
@@ -3238,6 +3556,11 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     glyph: '⚠',
     C: P.Confirmations
   }, {
+    id: 'recaps',
+    label: 'Recaps',
+    glyph: '✓',
+    C: P.Recaps
+  }, {
     id: 'flows',
     label: 'Flows',
     glyph: '↻',
@@ -3299,9 +3622,9 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     link
   }) {
     const msg = {
-      offline: /*#__PURE__*/React.createElement("span", null, "dashboard server offline \u2014 start it with ", /*#__PURE__*/React.createElement("code", null, "bagent ui")),
-      stale: /*#__PURE__*/React.createElement("span", null, "this tab's token was rejected \u2014 open the fresh URL printed by ", /*#__PURE__*/React.createElement("code", null, "bagent ui")),
-      notoken: /*#__PURE__*/React.createElement("span", null, "no token \u2014 open the URL printed by ", /*#__PURE__*/React.createElement("code", null, "bagent ui"), ", or add ", /*#__PURE__*/React.createElement("code", null, "?mock=1"), " for a demo")
+      offline: /*#__PURE__*/React.createElement("span", null, "dashboard server offline \u2014 start it with ", /*#__PURE__*/React.createElement("code", null, "druzhe ui")),
+      stale: /*#__PURE__*/React.createElement("span", null, "this tab's token was rejected \u2014 open the fresh URL printed by ", /*#__PURE__*/React.createElement("code", null, "druzhe ui")),
+      notoken: /*#__PURE__*/React.createElement("span", null, "no token \u2014 open the URL printed by ", /*#__PURE__*/React.createElement("code", null, "druzhe ui"), ", or add ", /*#__PURE__*/React.createElement("code", null, "?mock=1"), " for a demo")
     }[link];
     if (!msg) return null;
     return /*#__PURE__*/React.createElement("div", {
@@ -3328,7 +3651,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       run: null,
       confirmations: [],
       connection: null,
-      attention: null
+      attention: null,
+      recaps: []
     });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
     const [toastMsg, setToastMsg] = React.useState(null);
@@ -3454,7 +3778,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
         fontSize: 16,
         letterSpacing: '-0.02em'
       }
-    }, "browser-agent")), PAGES.map(p => /*#__PURE__*/React.createElement("button", {
+    }, "Druzhe")), PAGES.map(p => /*#__PURE__*/React.createElement("button", {
       key: p.id,
       type: "button",
       className: "ba-nav-item",
