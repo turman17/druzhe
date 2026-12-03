@@ -25,7 +25,7 @@ const outputs = new Map();
 const put = (file, content) => outputs.set(file, Buffer.from(content));
 const json = (file, content) => put(file, `${JSON.stringify(content, null, 2)}\n`);
 const bundle = 'plugins/druzhe';
-const skillDir = 'skills/druzhe-mcp';
+const skillDir = 'skills/druzhe';
 
 json('server.json', {
   $schema: 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json',
