@@ -730,6 +730,53 @@ async fn settings_round_trip_rejects_literal_keys() {
     assert_eq!(get_ok(&e.app, "/api/settings").await, v);
 }
 
+#[tokio::test]
+async fn overview_counts_mcp_calls_and_the_toggle_is_a_setting() {
+    let e = env("ui-overview").await;
+    let (code, _) = call(&e.app, "GET", "/api/overview?period=week", None).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let empty = get_ok(&e.app, "/api/overview").await;
+    assert_eq!(empty["period"], "30d");
+    assert_eq!(empty["tiles"]["tasks"]["total"], 0);
+    assert_eq!(empty["tiles"]["approvals"]["median_answer_ms"], Value::Null);
+    assert_eq!(empty["by_day"].as_array().unwrap().len(), 30);
+    // This process has no agent env: no agent logs are read.
+    assert_eq!(empty["usage_source"], "estimate");
+    let line = crate::overview::CallLine {
+        ts_ms: now_ms() - 60_000,
+        session: "s".into(),
+        client: Some("claude-code".into()),
+        tool: "read".into(),
+        duration_ms: 500,
+        out_chars: 400,
+        ok: true,
+    };
+    crate::overview::append(&e.paths.calls_log(), &line).unwrap();
+    let v = get_ok(&e.app, "/api/overview?period=today").await;
+    let t = &v["tasks"][0];
+    assert_eq!(
+        (t["agent"].as_str(), t["tokens_in"].as_u64()),
+        (Some("Claude Code"), Some(100))
+    );
+    assert_eq!(t["estimated"], true);
+
+    assert_eq!(
+        get_ok(&e.app, "/api/settings").await["read_agent_logs"],
+        true
+    );
+    let mut body = get_ok(&e.app, "/api/settings").await;
+    body["read_agent_logs"] = json!(false);
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["read_agent_logs"], false);
+    assert!(
+        !Config::load(&e.paths.config_file())
+            .unwrap()
+            .usage
+            .read_agent_logs
+    );
+}
+
 fn press_tab(id: &str) -> crate::api::Request {
     serde_json::from_value(json!({"id": id, "action": "act",
         "step": {"action": "press", "key": "Tab"}}))

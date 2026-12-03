@@ -197,6 +197,7 @@ impl Ui {
             .route("/api/learned", get(learned))
             .route("/api/learned/{key}", axum::routing::delete(learned_forget))
             .route("/api/usage", get(usage))
+            .route("/api/overview", get(overview))
             .route("/api/settings", get(settings_get).put(settings_put))
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/tabs/{id}/attach", post(attach))
@@ -1104,7 +1105,7 @@ struct Days {
 }
 
 /// UTC `YYYY-MM-DD` of a unix time (Howard Hinnant's civil-from-days).
-fn ymd(secs: i64) -> String {
+pub(crate) fn ymd(secs: i64) -> String {
     let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1241,6 +1242,20 @@ async fn usage(State(ui): State<Arc<Ui>>, Query(q): Query<Days>) -> ApiResult {
         "by_task": by_task,
         "by_day": by_day.into_values().collect::<Vec<_>>(),
     })))
+}
+
+#[derive(Deserialize)]
+struct PeriodQuery {
+    period: Option<String>,
+}
+
+async fn overview(State(ui): State<Arc<Ui>>, Query(q): Query<PeriodQuery>) -> ApiResult {
+    let period = crate::overview::Period::parse(q.period.as_deref())
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let logs = ui.config()?.usage.read_agent_logs;
+    let env = lock(&ui.agent_env).clone();
+    let v = crate::overview::overview(&ui.svc.paths, &ui.store, logs, env, period).await?;
+    Ok(Json(v))
 }
 
 async fn settings_get(State(ui): State<Arc<Ui>>) -> ApiResult {
