@@ -130,6 +130,31 @@ pub struct ConfirmRequest {
     /// acting (nothing is known to be sent yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sending: Option<Sending>,
+    /// `sending` with the profile values the user may see shown as themselves, for the
+    /// channels only the user sees. Never serialized, so the host, the audit log and any
+    /// other serialized copy keep the placeholders.
+    #[serde(skip)]
+    pub revealed: Option<Revealed>,
+}
+
+impl ConfirmRequest {
+    /// What a prompt only the user sees shows: the revealed preview, else the masked one.
+    pub fn shown(&self) -> Option<&Sending> {
+        self.revealed
+            .as_ref()
+            .map(|r| &r.0)
+            .or(self.sending.as_ref())
+    }
+}
+
+/// A [`Sending`] holding the user's own profile values. No `Serialize`; `Debug` is redacted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Revealed(pub Sending);
+
+impl std::fmt::Debug for Revealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Revealed(<redacted>)")
+    }
 }
 
 /// A held request, shown to the user before it is sent. Built from page data: untrusted.
@@ -244,6 +269,7 @@ mod tests {
             run_id: None,
             task_id: "t".into(),
             sending: None,
+            revealed: None,
         };
         assert_eq!(block_on(c.confirm(&req)).unwrap(), Decision::Deny);
     }

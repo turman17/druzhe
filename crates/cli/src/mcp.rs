@@ -1805,6 +1805,7 @@ mod tests {
             run_id: None,
             task_id: "t".into(),
             sending: None,
+            revealed: None,
         };
         let mut req = req;
         let t = elicit_text(&req);
@@ -1820,7 +1821,12 @@ mod tests {
             }],
             truncated: false,
         });
+        // The host never sees the user's own values, even when a human channel does.
+        let mut shown = req.sending.clone().unwrap();
+        shown.fields[0].value = "me@x.test".into();
+        req.revealed = Some(bagent_core::Revealed(shown));
         let t = elicit_text(&req);
+        assert!(!t.contains("me@x.test"), "{t}");
         assert!(
             t.ends_with(
                 "\nSends: POST https://x.test/publish\n  tags: a Why this needs you: nothing"
