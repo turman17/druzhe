@@ -66,7 +66,8 @@ pub struct Element {
     pub in_form: bool,
     /// A search field: `type=search`, or inside a `role=search` landmark.
     pub search: bool,
-    /// A submit whose form opens its result in another tab or window (`target`).
+    /// A submit, or a field (Enter submits), whose form opens its result in another tab or
+    /// window (`target`).
     #[serde(default)]
     pub new_tab: bool,
     /// Origin of the document the element is in (an iframe's own), when known.

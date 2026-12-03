@@ -93,7 +93,12 @@ pub async fn main(origin: &str) -> i32 {
 
 /// Only our extension may start the host (Chrome also checks the manifest's origins).
 pub fn check_origin(origin: &str) -> Result<()> {
-    if origin.trim_end_matches('/') != crate::setup::origin().trim_end_matches('/') {
+    let store = crate::setup::store_id()?;
+    let ours = crate::setup::origins(store.as_deref());
+    if !ours
+        .iter()
+        .any(|o| o.trim_end_matches('/') == origin.trim_end_matches('/'))
+    {
         bail!("refusing caller {origin}: not the Druzhe extension");
     }
     Ok(())

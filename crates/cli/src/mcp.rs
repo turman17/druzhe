@@ -32,8 +32,11 @@ use bagent_guard::{
 use bagent_page::diff_snapshots;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ServerCapabilities, ServerConfig};
-use rmcp::service::{ElicitationError, ServiceError};
+use rmcp::model::{
+    CancelledNotificationParam, ClientResult, ElicitRequest, ElicitRequestParams,
+    ElicitationAction, ElicitationSchema, ServerCapabilities, ServerConfig, ServerRequest,
+};
+use rmcp::service::{ElicitationMode, PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -1156,7 +1159,7 @@ struct Approval {
 rmcp::elicit_safe!(Approval);
 
 /// Asks each confirmation by MCP elicitation, next to the hub's other channels. A question
-/// answered elsewhere drops its elicitation.
+/// that ends elsewhere (or by Stop) cancels its elicitation.
 async fn answer_confirms(
     mut rx: mpsc::UnboundedReceiver<Ticket>,
     peer: Peer<RoleServer>,
@@ -1165,11 +1168,8 @@ async fn answer_confirms(
     while let Some(t) = rx.recv().await {
         let peer = peer.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                d = decide(&peer, &t.req, timeout) => if let Some(d) = d {
-                    t.respond(d);
-                },
-                () = t.withdrawn() => {}
+            if let Some(d) = decide(&peer, &t, timeout).await {
+                t.respond(d);
             }
         });
     }
@@ -1193,31 +1193,62 @@ fn elicit_text(req: &ConfirmRequest) -> String {
 }
 
 /// The user's answer by elicitation; None when the client can't elicit (the hub's other
-/// channels still ask).
-async fn decide(
-    peer: &Peer<RoleServer>,
-    req: &ConfirmRequest,
-    timeout: Duration,
-) -> Option<Decision> {
-    match peer
-        .elicit_with_timeout::<Approval>(elicit_text(req), Some(timeout))
-        .await
+/// channels still ask). A question that ends first (answered elsewhere, timed out, or the
+/// user pressed Stop) is cancelled, so the host closes its prompt.
+async fn decide(peer: &Peer<RoleServer>, t: &Ticket, timeout: Duration) -> Option<Decision> {
+    // No elicitation (capability, protocol 2026-07-28, transport): the other channels ask.
+    let unavailable = |e: &dyn std::fmt::Display| {
+        tracing::info!("elicitation unavailable ({e}); the other channels ask");
+        None
+    };
+    if !peer
+        .supported_elicitation_modes()
+        .contains(&ElicitationMode::Form)
     {
-        Ok(Some(Approval { approve: true })) => Some(Decision::Approve),
-        Ok(_)
-        | Err(
-            ElicitationError::UserDeclined
-            | ElicitationError::UserCancelled
-            | ElicitationError::NoContent
-            | ElicitationError::ParseError { .. },
-        ) => Some(Decision::Deny),
-        // Timed out: the hub's own timeout denies.
-        Err(ElicitationError::Service(ServiceError::Timeout { .. })) => None,
-        // No elicitation (capability, protocol 2026-07-28, transport).
-        Err(e) => {
-            tracing::info!("elicitation unavailable ({e}); the other channels ask");
-            None
+        return unavailable(&"the client can't elicit forms");
+    }
+    let schema = match ElicitationSchema::from_type::<Approval>() {
+        Ok(s) => s,
+        Err(e) => return unavailable(&e),
+    };
+    let request = ServerRequest::ElicitRequest(ElicitRequest::new(
+        ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: elicit_text(&t.req),
+            requested_schema: schema,
+        },
+    ));
+    let mut options = PeerRequestOptions::no_options();
+    options.timeout = Some(timeout);
+    let handle = match peer.send_cancellable_request(request, options).await {
+        Ok(h) => h,
+        Err(e) => return unavailable(&e),
+    };
+    let id = handle.id.clone();
+    let answer = tokio::select! {
+        r = handle.await_response() => r,
+        () = t.withdrawn() => {
+            let cancel = CancelledNotificationParam::new(Some(id), Some("withdrawn".into()));
+            if let Err(e) = peer.notify_cancelled(cancel).await {
+                tracing::debug!("elicitation cancel not sent: {e}");
+            }
+            return None;
         }
+    };
+    match answer {
+        Ok(ClientResult::ElicitResult(r)) => Some(match (r.action, r.content) {
+            (ElicitationAction::Accept, Some(v))
+                if Approval::deserialize(&v).is_ok_and(|a| a.approve) =>
+            {
+                Decision::Approve
+            }
+            // Declined, cancelled, or no or bad content.
+            _ => Decision::Deny,
+        }),
+        // Timed out: the hub's own timeout denies.
+        Err(ServiceError::Timeout { .. }) => None,
+        Ok(_) => unavailable(&"unexpected response"),
+        Err(e) => unavailable(&e),
     }
 }
 

@@ -120,7 +120,8 @@ pub enum Cmd {
         /// Remove what setup wrote.
         #[arg(long)]
         uninstall: bool,
-        /// Instead, register bagent as an MCP server in this host app (its own `mcp add`).
+        /// Instead, register Druzhe as the MCP server `druzhe` in this host app (its own
+        /// `mcp add`).
         #[arg(long, value_enum, conflicts_with = "uninstall")]
         host: Option<Host>,
         /// With --host: print the command instead of running it.
@@ -555,11 +556,10 @@ pub async fn run(cli: Cli) -> Result<i32> {
     print_response(&cli.cmd, &resp, cli.json)
 }
 
-/// Runs (or prints) the host's own command that adds `bagent mcp` for the user.
+/// Runs (or prints) the host's own command that adds `<exe> mcp` as `druzhe` for the user.
 fn register_host(host: Host, print: bool) -> Result<i32> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    // `setup --host` keeps the name it always registered; `connect` registers `druzhe`.
-    let argv = setup::host_add_command(host, &exe, "bagent");
+    let argv = setup::host_add_command(host, &exe, setup::MCP_NAME);
     let line = setup::shell_line(&argv);
     if print {
         println!("{line}");
@@ -570,6 +570,9 @@ fn register_host(host: Host, print: bool) -> Result<i32> {
         .args(&argv[1..])
         .status()
         .with_context(|| format!("run {} (is it installed and on PATH?)", argv[0]))?;
+    if status.success() {
+        println!("{}", setup::old_name_note(host));
+    }
     Ok(status.code().unwrap_or(1))
 }
 
@@ -603,7 +606,7 @@ fn install_native_host(
     opts: &setup::Options,
 ) -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    let exports = setup::EXPORTED_VARS
+    let mut exports = setup::EXPORTED_VARS
         .iter()
         .filter_map(|k| {
             let v = std::env::var_os(k).filter(|v| !v.is_empty())?;
@@ -611,6 +614,9 @@ fn install_native_host(
             Some((k.to_string(), v.to_string_lossy().into_owned()))
         })
         .collect::<Vec<_>>();
+    if let Some(id) = setup::store_id()? {
+        exports.push((setup::STORE_ID_VAR.to_string(), id));
+    }
     setup::install(home, &paths.data_dir, &exe, &exports, opts)
 }
 
@@ -658,7 +664,8 @@ fn connect(paths: &Paths, print: bool) -> Result<i32> {
     for (host, r) in &done {
         match r {
             setup::Registered::Done => {
-                println!("{}: registered as `{}`", host.label(), setup::MCP_NAME)
+                println!("{}: registered as `{}`", host.label(), setup::MCP_NAME);
+                println!("  {}", setup::old_name_note(*host));
             }
             setup::Registered::Failed(e) => {
                 println!("{}: failed: {e}", host.label());
