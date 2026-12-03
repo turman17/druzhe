@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bagent_cdp::CdpTransport;
 use bagent_core::Error;
-use bagent_core::relay::RelayMsg;
+use bagent_core::relay::{AgentStatus, RelayMsg};
 use bagent_relay::{ExtRelay, RelayConfig};
 use serde_json::{Value, json};
 use tokio::io::{
@@ -178,6 +178,28 @@ async fn daemon_welcome_has_no_dashboard_url() {
     assert_eq!(
         ext.hello().await,
         json!({"type": "welcome", "mode": "daemon"})
+    );
+}
+
+#[tokio::test]
+async fn status_ask_is_answered_with_the_status() {
+    let r = relay();
+    r.on_status_ask(|| RelayMsg::Status {
+        version: "0.3.0".into(),
+        agents: vec![AgentStatus {
+            name: "Claude Code".into(),
+            present: true,
+            mcp: Some(true),
+            skill: Some(true),
+        }],
+    });
+    let mut ext = connected(&r).await;
+    ext.send(json!({"type": "status_ask"})).await;
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "status", "version": "0.3.0", "agents": [
+            {"name": "Claude Code", "present": true, "mcp": true, "skill": true},
+        ]})
     );
 }
 

@@ -460,6 +460,7 @@ impl Service {
             record::recordings_dir(&p.paths),
         );
         let relay = Arc::new(ExtRelay::new(RelayConfig::default()));
+        relay.on_status_ask(crate::agents::relay_status);
         let audit = Arc::new(p.audit);
         let runs = Arc::default();
         let activity = Arc::new(Activity::new(

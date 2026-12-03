@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Welcome to Druzhe</title>
+    <link rel="icon" href="icons/idle-32.png" />
+    <link rel="stylesheet" href="ui.css" />
+  </head>
+  <body class="welcome">
+    <header>
+      <div class="bar">
+        <img src="img/mark.svg" width="24" height="24" alt="" />
+        <span class="wordmark">Druzhe</span>
+        <span id="pill" class="pill" data-tone="neutral">Checking</span>
+      </div>
+    </header>
+    <p id="live" class="sr-only" role="status" aria-live="polite"></p>
+    <main id="body"></main>
+    <footer>
+      <div class="bar">
+        <a id="dashboard" href="#" target="_blank" rel="noopener" hidden>Open dashboard ↗</a>
+        <span id="version" class="version"></span>
+      </div>
+    </footer>
+    <script src="welcome.js" type="module"></script>
+  </body>
+</html>

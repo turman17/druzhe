@@ -34,6 +34,18 @@ export function command(text: string): HTMLElement {
   return el("div", { className: "command" }, el("code", {}, text), copy);
 }
 
+/** The welcome page walks through installing and linking Druzhe; one tab of it is enough. */
+export async function openWelcome(): Promise<void> {
+  const url = chrome.runtime.getURL("welcome.html");
+  const [open] = await chrome.tabs.query({ url });
+  if (open?.id !== undefined) {
+    await chrome.tabs.update(open.id, { active: true });
+    if (open.windowId !== undefined) await chrome.windows.update(open.windowId, { focused: true });
+  } else {
+    await chrome.tabs.create({ url });
+  }
+}
+
 /** Talks to the service worker and hands each fresh state to `render`. */
 export class Requests {
   /** The last error, shown under the body until the next action. */
@@ -91,7 +103,8 @@ export class Requests {
           el("p", { className: "lead" }, "Run this once in a terminal. The extension connects by itself afterwards."),
           command(b.command),
           ...(b.reason !== undefined ? [el("p", { className: "note" }, `Chrome said: ${b.reason}`)] : []),
-          this.act("Retry", "primary", { kind: "retry" }),
+          el("button", { className: "primary", id: "set-up", onclick: () => void openWelcome() }, "Set up Druzhe"),
+          this.act("Retry", "secondary", { kind: "retry" }),
         ];
       case "offline":
         return [

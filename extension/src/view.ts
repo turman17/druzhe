@@ -4,7 +4,7 @@
 import type { Approval } from "./approvals";
 import type { Attention } from "./attention";
 import type { ConnStatus } from "./connection";
-import type { Sending } from "./protocol";
+import type { AgentStatus, Sending } from "./protocol";
 import type { Owner } from "./router";
 import { duration, type Recap, type Run } from "./runs";
 
@@ -41,6 +41,13 @@ export interface PopupState {
   recap?: Recap;
   /** Tabs the user is driving; the daemon is paused on them. */
   takeover: number[];
+  /** The daemon's version and agents, once it answered `status_ask`. */
+  daemon?: DaemonStatus;
+}
+
+export interface DaemonStatus {
+  version: string;
+  agents: AgentStatus[];
 }
 
 export type Tone = "ok" | "warn" | "danger" | "signal" | "neutral";

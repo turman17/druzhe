@@ -6,7 +6,7 @@ import { Attentions, toastMessage } from "./attention";
 import { Connection, type ConnStatus } from "./connection";
 import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
 import { Runs } from "./runs";
-import type { PopupState, UsableTab } from "./view";
+import type { DaemonStatus, PopupState, UsableTab } from "./view";
 
 const browser: Browser = {
   async queryTabs() {
@@ -118,6 +118,8 @@ chrome.notifications.onClicked.addListener(async (id) => {
 });
 
 let welcome: { mode?: string; dashboardUrl?: string } = {};
+/** The daemon's answer to `status_ask`; an older daemon never sends one. */
+let daemon: DaemonStatus | undefined;
 let lastSeen: number | undefined;
 
 const attentions = new Attentions(changed);
@@ -133,9 +135,15 @@ const conn = new Connection(
       if (m.type === "welcome") {
         welcome = { mode: m.mode, ...(m.dashboard_url !== undefined && { dashboardUrl: m.dashboard_url }) };
         conn.send(router.policy());
+        conn.send({ type: "status_ask" });
         // A restarted daemon does not know the tabs we kept attached; let it adopt them again, last one last.
         for (const tabId of router.state.attached) conn.send({ type: "attached", tab_id: tabId });
         runs.resend();
+        changed();
+        return;
+      }
+      if (m.type === "status") {
+        daemon = { version: m.version, agents: m.agents };
         changed();
         return;
       }
@@ -182,6 +190,7 @@ const conn = new Connection(
       if (s !== "connected") {
         if (welcome.mode !== undefined) lastSeen = Date.now();
         welcome = {};
+        daemon = undefined;
         approvals.clear();
         for (const a of attentions.list) chrome.notifications.clear(ATTENTION + a.id).catch(() => {});
         attentions.clearAll();
@@ -211,7 +220,11 @@ export type PopupRequest =
   | { kind: "go_to_tab"; tabId: number }
   | { kind: "stop" }
   | { kind: "takeover"; tabId: number; on: boolean }
-  | { kind: "retry" };
+  | { kind: "retry" }
+  /** The welcome page, while it waits for setup: try the bridge now instead of after the backoff. */
+  | { kind: "nudge" }
+  /** The welcome page, when it opens: ask the daemon for its version and agents again. */
+  | { kind: "status_ask" };
 
 async function popupState(): Promise<PopupState> {
   const tabs: UsableTab[] = await Promise.all(
@@ -229,6 +242,7 @@ async function popupState(): Promise<PopupState> {
     attached: router.state.attached.length,
     anyTab: router.state.anyTab,
     ...(lastSeen !== undefined && { lastSeen }),
+    ...(daemon !== undefined && { daemon }),
     approvals: [...approvals.list],
     attention: [...attentions.list],
     ...(runs.run !== undefined && { run: runs.run }),
@@ -265,6 +279,12 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
     case "retry":
       conn.connect();
       break;
+    case "nudge":
+      conn.nudge();
+      break;
+    case "status_ask":
+      conn.send({ type: "status_ask" });
+      break;
   }
   return popupState();
 }
@@ -286,6 +306,11 @@ async function restore(): Promise<void> {
   }
   router.state.anyTab = local[ANY_TAB] === true;
 }
+
+// A fresh install has no Druzhe program to talk to yet; the welcome page says how to get it.
+chrome.runtime.onInstalled.addListener((d) => {
+  if (d.reason === chrome.runtime.OnInstalledReason.INSTALL) void chrome.tabs.create({ url: "welcome.html" }).catch(() => {});
+});
 
 // Restore first, so the first policy after welcome is the stored one.
 void restore().finally(() => conn.connect());
