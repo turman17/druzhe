@@ -51,7 +51,9 @@ impl Overlay {
         let o = Self {
             script: r["identifier"].as_str().unwrap_or_default().to_string(),
         };
-        run(cdp, top, "0").await?;
+        // A tab still loading can swap documents under this first install. The overlay stays
+        // on regardless: the script above and every later step install it again.
+        let _ = run(cdp, top, "0").await;
         Ok(o)
     }
 
@@ -268,15 +270,21 @@ pub fn target_name(refs: &RefMap, target: Option<&Target>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::CdpBrowser;
     use crate::act::fake::Fake;
-    use bagent_core::{Browser, Locator, Ref, WaitCond};
+    use bagent_core::{Browser, Error, Locator, Ref, WaitCond};
 
     /// A page with one button (backend id 5) at quad (10..30, 10..20).
     fn page() -> Arc<Fake> {
-        Arc::new(Fake::new(|_, m, p| match m {
+        Arc::new(Fake::new(|_, m, p| answer(m, p)))
+    }
+
+    /// How that page answers `m`.
+    fn answer(m: &str, p: &Value) -> Result<Value> {
+        match m {
             "Page.getFrameTree" => Ok(
                 json!({"frameTree": {"frame": {"id": "TOP", "url": "https://a.test/", "loaderId": "L"}}}),
             ),
@@ -296,7 +304,7 @@ mod tests {
                 Ok(json!({"model": {"content": [100, 200, 400, 200, 400, 500, 100, 500]}}))
             }
             _ => Ok(json!({})),
-        }))
+        }
     }
 
     /// Overlay calls (expressions run in the overlay world), in order, with the input events
@@ -385,6 +393,26 @@ mod tests {
         assert_eq!(log[point + 1], "input:mouseMoved");
         assert_eq!(log[point + 3], "input:mouseReleased");
         assert!(log[point + 4].contains(".ripple()"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_install_still_turns_the_overlay_on() {
+        let worlds = AtomicUsize::new(0);
+        // The tab swaps documents under the first install, as a tab still loading does.
+        let f = Arc::new(Fake::new(move |_, m, p| {
+            if m == "Page.createIsolatedWorld" && worlds.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error::Other("Cannot find context".into()));
+            }
+            answer(m, p)
+        }));
+        let b = CdpBrowser::attach(f.clone(), Some("T")).await.unwrap();
+        b.set_overlay(true).await.unwrap();
+        b.act(&Action::Click {
+            target: Locator::role("button", "Go").into(),
+        })
+        .await
+        .unwrap();
+        assert!(overlay_log(&f).iter().any(|l| l.contains(".point(")));
     }
 
     #[tokio::test]
