@@ -1,0 +1,17 @@
+{
+  "name": "druzhe",
+  "version": "0.1.0",
+  "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
+  "mcpServers": {
+    "druzhe": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "druzhe@0.1.0",
+        "mcp"
+      ]
+    }
+  },
+  "contextFileName": "DRUZHE.md"
+}

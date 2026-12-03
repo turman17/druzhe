@@ -1,0 +1,33 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "druzhe",
+  "version": "0.1.0",
+  "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
+  "author": {
+    "name": "Turman",
+    "url": "https://github.com/turman17"
+  },
+  "homepage": "https://github.com/turman17/browser-agent",
+  "repository": "https://github.com/turman17/browser-agent",
+  "license": "Apache-2.0",
+  "keywords": [
+    "browser",
+    "chrome",
+    "automation",
+    "mcp",
+    "agent"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Druzhe",
+        "shortDescription": "Your browser, your approval",
+        "longDescription": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
+        "developerName": "Turman",
+        "websiteURL": "https://github.com/turman17/browser-agent",
+        "composerIcon": "./logo.png",
+        "logo": "./logo.png"
+      }
+    }
+  }
+}

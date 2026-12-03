@@ -1,11 +1,15 @@
 {
   "name": "druzhe",
-  "owner": { "name": "Turman" },
+  "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
+  "owner": {
+    "name": "Turman",
+    "url": "https://github.com/turman17"
+  },
   "plugins": [
     {
       "name": "druzhe",
-      "source": "./",
-      "description": "Browser agent for your own logged-in Chrome (needs the druzhe binary: brew install turman17/druzhe/druzhe)."
+      "source": "./plugins/druzhe",
+      "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval."
     }
   ]
 }

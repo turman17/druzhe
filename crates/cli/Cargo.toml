@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+repository = "https://github.com/turman17/browser-agent"
+homepage = "https://github.com/turman17/browser-agent"
+
+# `publish = false` hides the package from dist; the release is binaries only.
+[package.metadata.dist]
+dist = true
 
 [[bin]]
 name = "druzhe"

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "druzhe",
+  "version": "0.1.0",
+  "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
+  "author": {
+    "name": "Turman",
+    "url": "https://github.com/turman17"
+  },
+  "homepage": "https://github.com/turman17/browser-agent",
+  "repository": "https://github.com/turman17/browser-agent",
+  "license": "Apache-2.0",
+  "keywords": [
+    "browser",
+    "chrome",
+    "automation",
+    "mcp",
+    "agent"
+  ],
+  "displayName": "Druzhe",
+  "logo": "./logo.png",
+  "suggestedPrompts": [
+    "Open my dashboard in Chrome and summarize what is new."
+  ]
+}

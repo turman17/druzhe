@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "druzhe": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "druzhe@0.1.0",
+        "mcp"
+      ]
+    }
+  }
+}

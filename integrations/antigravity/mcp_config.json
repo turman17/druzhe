@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "druzhe": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "druzhe@0.1.0",
+        "mcp"
+      ]
+    }
+  }
+}

@@ -33,6 +33,7 @@ for d in extension webui; do
   [ -d "$d/node_modules" ] || [ ! -f "$d/package-lock.json" ] || npm --prefix "$d" ci --silent >/dev/null
   run npm --prefix "$d" test --silent
 done
+[ -f tools/gen_manifests.js ] && run node tools/gen_manifests.js --check
 [ -f Package.swift ] && run swift test
 [ -f pubspec.yaml ] && { run dart analyze; [ -d test ] && run flutter test; }
 
