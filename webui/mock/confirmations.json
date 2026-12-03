@@ -15,7 +15,42 @@
         }
       }
     },
-    "unresolved": []
+    "unresolved": [],
+    "sending": {
+      "method": "POST",
+      "url": "https://boards.greenhouse.io/acme/jobs/4012/applications",
+      "fields": [
+        {
+          "name": "first_name",
+          "value": "{{profile.first_name}}"
+        },
+        {
+          "name": "last_name",
+          "value": "{{profile.last_name}}"
+        },
+        {
+          "name": "email",
+          "value": "{{profile.email}}"
+        },
+        {
+          "name": "resume",
+          "value": "cv.pdf (file)"
+        },
+        {
+          "name": "cover_letter",
+          "value": "I build and run the platform that 40 product teams ship on. At Acme I would…"
+        },
+        {
+          "name": "source",
+          "value": "LinkedIn"
+        },
+        {
+          "name": "authenticity_token",
+          "value": "(hidden)"
+        }
+      ],
+      "truncated": true
+    }
   },
   {
     "id": "c-2",

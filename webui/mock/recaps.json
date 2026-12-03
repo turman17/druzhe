@@ -1,0 +1,30 @@
+[
+  {
+    "task_id": "flow:f-medium-publish",
+    "title": "Replayed medium publish draft: saved \"Weekly notes\" as a draft",
+    "steps": 6,
+    "wall_ms": 29000,
+    "tokens": 0,
+    "cost_usd": 0,
+    "flow": "medium publish draft",
+    "ended_at": 1764585029
+  },
+  {
+    "task_id": "act:mcp-12",
+    "title": "Published \"Notes on CDP auto-attach\" to Medium",
+    "steps": 14,
+    "wall_ms": 380000,
+    "flow": "medium publish draft",
+    "gif": "recordings/mcp-12.gif",
+    "ended_at": 1764500780
+  },
+  {
+    "task_id": "run:r-4a9e77",
+    "title": "Stopped applying to Staff Engineer at Globex: the CAPTCHA was not solved",
+    "steps": 14,
+    "wall_ms": 390000,
+    "tokens": 63444,
+    "cost_usd": 0.191,
+    "ended_at": 1764417990
+  }
+]

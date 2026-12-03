@@ -1,4 +1,4 @@
-/* API client for the `bagent ui` server (contract: webui/API.md). One module for REST + SSE.
+/* API client for the `druzhe ui` server (contract: webui/API.md). One module for REST + SSE.
    Auth: token from the URL fragment (#token=...), sent only as `Authorization: Bearer`.
    Mock mode swaps `fetch` for the in-memory backend in mock.js; everything else is shared. */
 (function (root, factory) {
@@ -101,7 +101,7 @@
       try {
         r = await doFetch(base + path, init);
       } catch (e) {
-        throw new ApiError(0, 'dashboard server offline — run `bagent ui`');
+        throw new ApiError(0, 'dashboard server offline — run `druzhe ui`');
       }
       const text = await r.text();
       let json = null;
@@ -192,6 +192,9 @@
       exportFlow: (id) => request('GET', `/api/flows/${seg(id)}/export`),
       importFlow: (flow) => request('POST', '/api/flows/import', flow),
       runFlow: (id, vars) => request('POST', `/api/flows/${seg(id)}/run`, { vars }),
+      // schedule: "hourly" | "daily HH:MM" | null (off); the daemon runs it with zero model calls.
+      setSchedule: (id, schedule) => request('PUT', `/api/flows/${seg(id)}/schedule`, { schedule }),
+      recaps: (limit) => request('GET', '/api/recaps' + query({ limit })),
       audit: (filter) => request('GET', '/api/audit' + query(filter)),
       usage: (days) => request('GET', '/api/usage' + query({ days })),
       settings: () => request('GET', '/api/settings'),

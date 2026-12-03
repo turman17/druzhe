@@ -90,7 +90,7 @@
     return (
       <Card title="Recent runs" pad={false}>
         <ErrorLine error={runs.error} onRetry={runs.reload} />
-        {runs.data && !runs.data.length && <Empty>no runs yet — try <code>bagent run "…"</code> or a flow</Empty>}
+        {runs.data && !runs.data.length && <Empty>no runs yet — try <code>druzhe run "…"</code> or a flow</Empty>}
         {runs.data && runs.data.length > 0 && (
           <div className="ba-table-wrap"><table className="ba-table">
             <thead><tr><th>Task</th><th>Mode</th><th>Status</th><th className="num">LLM calls</th><th className="num">$</th><th className="num">Started</th></tr></thead>

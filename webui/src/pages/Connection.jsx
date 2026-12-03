@@ -28,7 +28,7 @@
       return (
         <div className="ba-grid" style={{ gap: 8 }}>
           <Badge tone="warn">Not set up</Badge>
-          <CopyCommand cmd="bagent setup" toast={toast} />
+          <CopyCommand cmd="druzhe connect" toast={toast} />
           <div className="ba-hint">then load the extension</div>
         </div>
       );

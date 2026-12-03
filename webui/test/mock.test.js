@@ -129,3 +129,32 @@ test('attention: null by default, served when a fixture raises one', async () =>
   const api = createClient({ fetch: createMockFetch({ ...fixtures, attention: att }, { stepMs: 0 }) });
   assert.deepEqual(await api.attention(), att);
 });
+
+test('recaps: newest first; a finished flow run adds one with 0 tokens', async () => {
+  const api = client();
+  const list = await api.recaps();
+  assert.equal(list.length, fixtures.recaps.length);
+  for (const r of list) has(r, ['task_id', 'title', 'steps', 'wall_ms', 'ended_at']);
+  assert.ok(list.every((r, i) => !i || list[i - 1].ended_at >= r.ended_at));
+  await api.runFlow('f-substack-draft', {});
+  const [top] = await api.recaps();
+  assert.equal(top.tokens, 0);
+  assert.equal(top.flow, 'substack save draft');
+});
+
+test('flow schedules: set, clear, reject bad specs', async () => {
+  const api = client();
+  const s = await api.setSchedule('f-substack-draft', 'daily 09:00');
+  assert.equal(s.schedule, 'daily 09:00');
+  assert.equal((await api.flows()).find((f) => f.id === 'f-substack-draft').schedule, 'daily 09:00');
+  assert.equal((await api.flow('f-substack-draft')).schedule, 'daily 09:00');
+  await assert.rejects(api.setSchedule('f-substack-draft', 'weekly'), (e) => e.status === 400);
+  await assert.rejects(api.setSchedule('nope', 'hourly'), (e) => e.status === 404);
+  assert.equal((await api.setSchedule('f-substack-draft', null)).schedule, null);
+});
+
+test('a held click shows what it would send', async () => {
+  const c = (await client().confirmations()).find((x) => x.sending);
+  has(c.sending, ['method', 'url', 'fields', 'truncated']);
+  for (const f of c.sending.fields) has(f, ['name', 'value']);
+});

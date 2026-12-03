@@ -24,6 +24,7 @@ const JSX = [
   'ui/components.jsx',
   'pages/LiveRun.jsx',
   'pages/Confirmations.jsx',
+  'pages/Recaps.jsx',
   'pages/Flows.jsx',
   'pages/Audit.jsx',
   'pages/Usage.jsx',

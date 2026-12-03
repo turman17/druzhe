@@ -1,5 +1,5 @@
 /* ---- tokens/typography.css ---- */
-/* browser-agent — type tokens.
+/* Druzhe — type tokens.
    Display / headings : Archivo (narrow, label-plate character)
    UI body, tables    : system sans
    Numbers, URLs, refs, snapshot text, eyebrows : IBM Plex Mono
@@ -34,10 +34,11 @@
 }
 
 /* ---- tokens/colors.css ---- */
-/* browser-agent — color tokens.
-   Flight-recorder instrument panel: graphite canvas, layered surfaces, hairline borders and one
-   signal-orange accent (the colour of a black box). Dark is the default; light swaps the same names.
-   Semantic states are fixed: ok green, warn yellow, danger red, off grey. Tiers have their own four. */
+/* Druzhe — color tokens.
+   Instrument panel: graphite canvas, layered surfaces, hairline borders and one deep-teal accent
+   (the brand, design/tokens.css). Amber means "needs you" (approvals, human checks), so warn is
+   amber. Dark is the default; light swaps the same names. Semantic states are fixed: ok green,
+   warn amber, danger red, off grey. Tiers have their own four. */
 
 :root, :root[data-theme="dark"] {
   color-scheme: dark;
@@ -51,7 +52,7 @@
   --border-faint:    rgba(255,255,255,0.06);
   --border-hairline: rgba(255,255,255,0.10);
   --border-strong:   rgba(255,255,255,0.17);
-  --border-accent:   rgba(255,122,26,0.55);
+  --border-accent:   rgba(45,212,191,0.55);
 
   --text-hi:        #EEF0F3;
   --text-mid:       #A3AAB5;
@@ -59,22 +60,23 @@
   --text-faint:     #474E59;
   --text-on-accent: #0C0D10;
 
-  --signal-500: #FF7A1A;
-  --signal-400: #FF9445;
-  --signal-600: #E5650A;
-  --signal-dim:  rgba(255,122,26,0.14);
-  --signal-glow: rgba(255,122,26,0.32);
+  /* Teal on dark: 400 for text and fills (dark text on top), 300 hover, 500 press. */
+  --teal-500: #2DD4BF;
+  --teal-400: #5EEAD4;
+  --teal-600: #14B8A6;
+  --teal-dim:  rgba(45,212,191,0.14);
+  --teal-glow: rgba(45,212,191,0.32);
 
   --green-500:  #3FCF8E;  --green-dim:  rgba(63,207,142,0.14);
-  --yellow-500: #E9C43B;  --yellow-dim: rgba(233,196,59,0.15);
+  --amber-500:  #FBBF24;  --amber-dim:  rgba(251,191,36,0.15);
   --red-500:    #F2555A;  --red-dim:    rgba(242,85,90,0.15);
   --grey-500:   #5E6776;  --grey-dim:   rgba(94,103,118,0.18);
 
   /* Execution tiers, cheapest first (core::Tier). */
   --tier-replay: #3FCF8E;
   --tier-cheap:  #6FB7FF;
-  --tier-top:    #FF7A1A;
-  --tier-vision: #E07BE0;
+  --tier-top:    #A78BFA;
+  --tier-vision: #F472B6;
 
   --grid-line: rgba(255,255,255,0.025);
   --scrim: rgba(4,5,7,0.66);
@@ -93,7 +95,7 @@
   --border-faint:    rgba(12,13,16,0.07);
   --border-hairline: rgba(12,13,16,0.12);
   --border-strong:   rgba(12,13,16,0.22);
-  --border-accent:   rgba(214,92,0,0.55);
+  --border-accent:   rgba(15,118,110,0.55);
 
   --text-hi:        #15171B;
   --text-mid:       #4A515C;
@@ -101,21 +103,22 @@
   --text-faint:     #A4AAB3;
   --text-on-accent: #FFFFFF;
 
-  --signal-500: #D65C00;
-  --signal-400: #EB6A08;
-  --signal-600: #B34C00;
-  --signal-dim:  rgba(214,92,0,0.10);
-  --signal-glow: rgba(214,92,0,0.28);
+  /* Teal on light: the brand fill (white text on top), 700 hover, 900 press. */
+  --teal-500: #0F766E;
+  --teal-400: #115E59;
+  --teal-600: #0B2F2C;
+  --teal-dim:  rgba(15,118,110,0.10);
+  --teal-glow: rgba(15,118,110,0.28);
 
   --green-500:  #138A55;  --green-dim:  rgba(19,138,85,0.11);
-  --yellow-500: #9A7400;  --yellow-dim: rgba(154,116,0,0.12);
+  --amber-500:  #B45309;  --amber-dim:  rgba(217,119,6,0.12);
   --red-500:    #C8303A;  --red-dim:    rgba(200,48,58,0.10);
   --grey-500:   #7A828E;  --grey-dim:   rgba(122,130,142,0.14);
 
   --tier-replay: #138A55;
   --tier-cheap:  #1F6FC2;
-  --tier-top:    #D65C00;
-  --tier-vision: #A23EA8;
+  --tier-top:    #6D28D9;
+  --tier-vision: #BE185D;
 
   --grid-line: rgba(12,13,16,0.05);
   --scrim: rgba(20,22,26,0.36);
@@ -123,17 +126,17 @@
 }
 
 :root {
-  --accent:       var(--signal-500);
-  --accent-hover: var(--signal-400);
-  --accent-press: var(--signal-600);
+  --accent:       var(--teal-500);
+  --accent-hover: var(--teal-400);
+  --accent-press: var(--teal-600);
   --ok:     var(--green-500);
-  --warn:   var(--yellow-500);
+  --warn:   var(--amber-500);
   --danger: var(--red-500);
   --off:    var(--grey-500);
 }
 
 /* ---- tokens/spacing.css ---- */
-/* browser-agent — spacing, radius, layout. 4px base, tight mechanical radii. */
+/* Druzhe — spacing, radius, layout. 4px base, tight mechanical radii. */
 :root {
   --space-1: 2px;  --space-2: 4px;  --space-3: 6px;  --space-4: 8px;
   --space-5: 12px; --space-6: 16px; --space-7: 20px; --space-8: 24px;
@@ -151,11 +154,11 @@
 }
 
 /* ---- tokens/effects.css ---- */
-/* browser-agent — elevation, focus, motion. Depth from layering + a 1px inset top highlight. */
+/* Druzhe — elevation, focus, motion. Depth from layering + a 1px inset top highlight. */
 :root {
   --elev-card: inset 0 1px 0 rgba(255,255,255,0.035), 0 1px 2px rgba(0,0,0,0.45);
   --elev-overlay: 0 0 0 1px var(--border-hairline), 0 24px 60px -16px rgba(0,0,0,0.7);
-  --glow-accent: 0 0 0 3px var(--signal-glow);
+  --glow-accent: 0 0 0 3px var(--teal-glow);
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-fast: 120ms;
@@ -168,7 +171,7 @@
 }
 
 @keyframes ba-pulse {
-  0%   { box-shadow: 0 0 0 0 var(--signal-glow); }
+  0%   { box-shadow: 0 0 0 0 var(--teal-glow); }
   70%  { box-shadow: 0 0 0 6px transparent; }
   100% { box-shadow: 0 0 0 0 transparent; }
 }
@@ -180,7 +183,7 @@
 @keyframes ba-spin { to { transform: rotate(360deg); } }
 
 /* ---- tokens/base.css ---- */
-/* browser-agent — element resets and shared component classes. */
+/* Druzhe — element resets and shared component classes. */
 *, *::before, *::after { box-sizing: border-box; }
 html, body { background: var(--bg-base); }
 body {
@@ -205,8 +208,8 @@ code { font-family: var(--font-mono); font-size: 0.92em; }
   font-family: var(--font-mono); font-size: var(--fs-micro); letter-spacing: var(--ls-wide);
   text-transform: uppercase; color: var(--text-lo);
 }
-::selection { background: var(--signal-dim); color: var(--text-hi); }
-:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-base), 0 0 0 4px var(--signal-glow); border-radius: var(--r-sm); }
+::selection { background: var(--teal-dim); color: var(--text-hi); }
+:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-base), 0 0 0 4px var(--teal-glow); border-radius: var(--r-sm); }
 *::-webkit-scrollbar { width: 9px; height: 9px; }
 *::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }
 *::-webkit-scrollbar-track { background: transparent; }
@@ -281,9 +284,9 @@ code { font-family: var(--font-mono); font-size: 0.92em; }
   background: var(--grey-dim); color: var(--text-mid);
 }
 .ba-badge[data-tone="ok"] { background: var(--green-dim); color: var(--green-500); }
-.ba-badge[data-tone="warn"] { background: var(--yellow-dim); color: var(--yellow-500); }
+.ba-badge[data-tone="warn"] { background: var(--amber-dim); color: var(--amber-500); }
 .ba-badge[data-tone="danger"] { background: var(--red-dim); color: var(--red-500); }
-.ba-badge[data-tone="accent"] { background: var(--signal-dim); color: var(--accent); }
+.ba-badge[data-tone="accent"] { background: var(--teal-dim); color: var(--accent); }
 .ba-badge[data-tone="outline"] { background: transparent; border-color: var(--border-hairline); }
 
 /* Status dot */
