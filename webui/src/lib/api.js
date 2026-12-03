@@ -196,7 +196,7 @@
       setSchedule: (id, schedule) => request('PUT', `/api/flows/${seg(id)}/schedule`, { schedule }),
       recaps: (limit) => request('GET', '/api/recaps' + query({ limit })),
       audit: (filter) => request('GET', '/api/audit' + query(filter)),
-      usage: (days) => request('GET', '/api/usage' + query({ days })),
+      overview: (period) => request('GET', '/api/overview' + query({ period })),
       settings: () => request('GET', '/api/settings'),
       saveSettings: (s) => request('PUT', '/api/settings', s),
       learned: () => request('GET', '/api/learned'),

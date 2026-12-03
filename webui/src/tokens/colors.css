@@ -42,6 +42,15 @@
   --tier-top:    #A78BFA;
   --tier-vision: #F472B6;
 
+  /* Agents in charts: fixed slot per agent (view.agentColor), validated as a set for CVD on surface-1. */
+  --agent-1: #3987E5;  /* Claude Code */
+  --agent-2: #D95926;  /* Codex */
+  --agent-3: #199E70;  /* Gemini CLI */
+  --agent-4: #9085E9;  /* Antigravity */
+  --agent-5: #D55181;  /* Cursor */
+  --agent-6: #8A929E;  /* Standalone */
+  --agent-other: #5E6776;
+
   --grid-line: rgba(255,255,255,0.025);
   --scrim: rgba(4,5,7,0.66);
   --bar-glass: rgba(12,13,16,0.82);
@@ -83,6 +92,14 @@
   --tier-cheap:  #1F6FC2;
   --tier-top:    #6D28D9;
   --tier-vision: #BE185D;
+
+  --agent-1: #2A78D6;
+  --agent-2: #EB6834;
+  --agent-3: #1BAF7A;
+  --agent-4: #6250D6;
+  --agent-5: #E87BA4;
+  --agent-6: #7A828E;
+  --agent-other: #A4AAB3;
 
   --grid-line: rgba(12,13,16,0.05);
   --scrim: rgba(20,22,26,0.36);

@@ -146,16 +146,6 @@ function Totals({ totals }) {
   );
 }
 
-// Two-part bar: replay share (green) vs LLM steps (tier-top). share is 0..1 or null.
-function ShareBar({ share, width }) {
-  return (
-    <div className="ba-meter" style={{ width: width || '100%' }} title={share == null ? 'no steps' : `${Math.round(share * 100)}% replay`}>
-      {share != null && <span style={{ width: `${share * 100}%`, background: 'var(--tier-replay)' }} />}
-      {share != null && <span style={{ width: `${(1 - share) * 100}%`, background: 'var(--tier-top)', opacity: 0.75 }} />}
-    </div>
-  );
-}
-
 // Fetch helper: {data, error, loading, reload, setData}. `fn` is re-run when deps change.
 function useAsync(fn, deps) {
   const [st, setSt] = React.useState({ data: null, error: null, loading: true });
@@ -186,5 +176,5 @@ function download(name, obj) {
 
 window.BA.ui = {
   cx, Button, Badge, Dot, StatusBadge, Tier, Card, Field, Input, Select, Seg, Modal, Empty, Loading, ErrorLine,
-  PageHead, Stat, Totals, ShareBar, useAsync, download,
+  PageHead, Stat, Totals, useAsync, download,
 };

@@ -1,5 +1,5 @@
-/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup,
-   and the coding agents Druzhe is connected to (the Welcome page's card). */
+/* Agents: the coding agents Druzhe is connected to (the Welcome page's card), and how the daemon
+   reaches Chrome (auto-connect or extension): status, tabs, extension setup. */
 (function () {
   const { Button, Badge, StatusBadge, Card, Field, Input, Seg, Empty, PageHead, useAgents, AgentsCard } = window.BA.ui;
   const { fmtAgo } = window.BA.view;
@@ -45,11 +45,11 @@
     return <Badge tone="danger">Disconnected</Badge>;
   }
 
-  function Connection({ api, live, toast }) {
+  function Agents({ api, live, toast }) {
     const c = live.connection;
     const [busy, setBusy] = React.useState(false);
     const agents = useAgents(api, toast, false);
-    if (!c) return <div className="ba-page"><PageHead title="Connection" /><Empty>no connection info yet</Empty><AgentsCard agents={agents} /></div>;
+    if (!c) return <div className="ba-page"><PageHead title="Agents" /><div className="ba-grid"><AgentsCard agents={agents} /><Card><Empty>no Chrome connection info yet</Empty></Card></div></div>;
     const setMode = async (mode) => {
       if (mode === c.mode) return;
       setBusy(true);
@@ -61,8 +61,8 @@
     };
     return (
       <div className="ba-page">
-        <PageHead title="Connection" sub="your own Chrome, with your logins; the daemon keeps one connection open">
-          <StatusBadge status={c.status} />
+        <PageHead title="Agents" sub="the agents that use Druzhe, and your own Chrome with your logins">
+          <span className="mono" style={{ fontSize: 'var(--fs-micro)', color: 'var(--text-lo)' }}>chrome</span><StatusBadge status={c.status} />
         </PageHead>
         <div className="ba-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', alignItems: 'start' }}>
           <AgentsCard agents={agents} />
@@ -103,5 +103,5 @@
     );
   }
 
-  window.BA.pages = Object.assign(window.BA.pages || {}, { Connection });
+  window.BA.pages = Object.assign(window.BA.pages || {}, { Agents });
 })();
