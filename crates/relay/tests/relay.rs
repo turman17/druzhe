@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bagent_cdp::CdpTransport;
 use bagent_core::Error;
+use bagent_core::relay::RelayMsg;
 use bagent_relay::{ExtRelay, RelayConfig};
 use serde_json::{Value, json};
 use tokio::io::{
@@ -789,4 +790,40 @@ async fn open_attention_is_sent_again_to_a_new_link() {
         (m["type"].as_str(), m["id"].as_u64()),
         (Some("attention"), Some(4))
     );
+}
+
+#[tokio::test]
+async fn side_panel_controls_come_in_and_run_steps_go_out() {
+    let relay = relay();
+    let mut controls = relay.controls();
+    let mut ext = connected(&relay).await;
+    ext.send(json!({"type": "takeover", "tab_id": 7, "on": true}))
+        .await;
+    ext.send(json!({"type": "stop"})).await;
+    for want in [
+        RelayMsg::Takeover {
+            tab_id: 7,
+            on: true,
+        },
+        RelayMsg::Stop,
+    ] {
+        let got = tokio::time::timeout(Duration::from_secs(5), controls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, want);
+    }
+
+    // Only run steps and recaps go out this way.
+    relay.notify(RelayMsg::Ping);
+    relay.notify(RelayMsg::RunStep {
+        task_id: "act:mcp-1".into(),
+        summary: "Clicking Publish".into(),
+        status: "ok".into(),
+        tab_id: Some(7),
+        ts_ms: 1,
+    });
+    let m = ext.recv_cmd().await.unwrap();
+    assert_eq!(m["type"], "run_step", "{m}");
+    assert_eq!(m["summary"], "Clicking Publish");
 }

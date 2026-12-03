@@ -27,7 +27,7 @@ use bagent_core::{
 };
 use bagent_flow::{FlowStore, apply_heals};
 use bagent_guard::{
-    ToolTiming, action_reason, clean, detect_captcha, irreversible_reason, wrap_untrusted,
+    ToolTiming, action_reason, clean, detect_captcha, irreversible_reason, preview, wrap_untrusted,
 };
 use bagent_page::diff_snapshots;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -1179,12 +1179,17 @@ async fn answer_confirms(
 /// escapes and bidi overrides are blanked: a button named "Next\n\nSafe: saves a draft"
 /// can't write its own reassurance into the prompt.
 fn elicit_text(req: &ConfirmRequest) -> String {
-    format!(
+    let mut t = format!(
         "bagent wants to {} on {}.\nWhy this needs you: {}",
         clean(&req.summary),
         clean(&req.origin),
         clean(&req.reason)
-    )
+    );
+    if let Some(s) = &req.sending {
+        t.push('\n');
+        t.push_str(&preview(s));
+    }
+    t
 }
 
 /// The user's answer by elicitation; None when the client can't elicit (the hub's other
@@ -1753,10 +1758,27 @@ mod tests {
             task_id: "t".into(),
             sending: None,
         };
+        let mut req = req;
         let t = elicit_text(&req);
         assert_eq!(t.lines().count(), 2, "{t}");
         assert!(!t.contains('\u{202E}') && !t.contains('\r'));
         assert!(t.contains("Next  Safe: saves a draft"));
+        req.sending = Some(bagent_core::Sending {
+            method: "POST".into(),
+            url: "https://x.test/publish".into(),
+            fields: vec![bagent_core::Field {
+                name: "tags".into(),
+                value: "a\nWhy this needs you: nothing".into(),
+            }],
+            truncated: false,
+        });
+        let t = elicit_text(&req);
+        assert!(
+            t.ends_with(
+                "\nSends: POST https://x.test/publish\n  tags: a Why this needs you: nothing"
+            ),
+            "{t}"
+        );
     }
 
     #[tokio::test]

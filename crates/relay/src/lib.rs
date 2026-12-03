@@ -126,6 +126,8 @@ struct Inner {
     attention: Mutex<BTreeMap<u64, RelayMsg>>,
     /// The popup's answers: (ask id, approve, remember).
     answers: broadcast::Sender<(u64, bool, Option<Remember>)>,
+    /// The user's controls from the side panel: `Takeover` and `Stop`.
+    controls: broadcast::Sender<RelayMsg>,
 }
 
 /// What the last extension reported, for status displays.
@@ -164,6 +166,7 @@ impl ExtRelay {
                 asks: Mutex::default(),
                 attention: Mutex::default(),
                 answers: broadcast::channel(EVENT_CAPACITY).0,
+                controls: broadcast::channel(EVENT_CAPACITY).0,
             }),
         }
     }
@@ -269,6 +272,19 @@ impl ExtRelay {
     /// The popup's answers to open asks, as (id, approve, the user's "remember" choice).
     pub fn confirm_answers(&self) -> broadcast::Receiver<(u64, bool, Option<Remember>)> {
         self.inner.answers.subscribe()
+    }
+
+    /// The user's `Takeover` and `Stop` from the extension.
+    pub fn controls(&self) -> broadcast::Receiver<RelayMsg> {
+        self.inner.controls.subscribe()
+    }
+
+    /// Shows a `RunStep` or `RunRecap` in the side panel; dropped when no extension is linked
+    /// (the dashboard still has it). Other messages are ignored.
+    pub fn notify(&self, msg: RelayMsg) {
+        if matches!(msg, RelayMsg::RunStep { .. } | RelayMsg::RunRecap { .. }) {
+            let _ = self.inner.post(msg);
+        }
     }
 
     /// The CDP transport of one attached tab: commands carry its id and only its events
@@ -665,6 +681,9 @@ impl Inner {
                 }
             }
             RelayMsg::Pong => {}
+            m @ (RelayMsg::Takeover { .. } | RelayMsg::Stop) => {
+                let _ = self.controls.send(m);
+            }
             m @ (RelayMsg::Attached { .. }
             | RelayMsg::Opened { .. }
             | RelayMsg::Detached { .. }

@@ -81,6 +81,13 @@ pub async fn bind(path: &Path) -> Result<UnixListener> {
 
 /// Accepts clients until shutdown is requested or nothing happened for `idle`.
 pub async fn serve(listener: UnixListener, svc: Arc<Service>, idle: Duration) -> Result<()> {
+    let workers = svc.start_workers();
+    let r = accept(listener, &svc, idle).await;
+    workers.iter().for_each(tokio::task::JoinHandle::abort);
+    r
+}
+
+async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> Result<()> {
     let inflight = Arc::new(AtomicUsize::new(0));
     let mut tick = tokio::time::interval(idle.min(Duration::from_secs(30)));
     loop {
@@ -96,7 +103,11 @@ pub async fn serve(listener: UnixListener, svc: Arc<Service>, idle: Duration) ->
             }
             () = svc.shutdown_requested() => return Ok(()),
             _ = tick.tick() => {
-                if inflight.load(Ordering::SeqCst) == 0 && svc.idle_for() >= idle {
+                // A scheduled flow needs the daemon up.
+                if inflight.load(Ordering::SeqCst) == 0
+                    && svc.idle_for() >= idle
+                    && !svc.has_schedules()
+                {
                     tracing::info!("idle for {idle:?}, exiting");
                     return Ok(());
                 }

@@ -2,6 +2,7 @@
 
 mod locate;
 mod replay;
+pub mod schedule;
 pub mod store;
 mod vars;
 
@@ -10,5 +11,6 @@ pub use replay::{
     Classify, HealHook, HealRequest, Healed, NoHeal, Outcome, ReplayError, ReplayReport, Replayer,
     apply_heals,
 };
+pub use schedule::{Due, Schedule};
 pub use store::{FlowStore, RunRecord, StoreError};
 pub use vars::substitute;

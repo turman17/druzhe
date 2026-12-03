@@ -1,6 +1,7 @@
 //! browser-agent daemon and CLI. `Service` is the daemon state and request handler that the
 //! socket server (and the MCP server and dashboard) call.
 
+pub mod activity;
 pub mod api;
 pub mod bench;
 pub mod bridge;

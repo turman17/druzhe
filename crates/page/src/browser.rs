@@ -261,6 +261,11 @@ impl CdpBrowser {
         Ok(())
     }
 
+    /// Presses of the overlay dock's Stop on this page, from now on.
+    pub fn dock_stops(&self) -> overlay::DockStops {
+        overlay::DockStops::new(self.cdp.as_ref(), self.top.as_deref())
+    }
+
     /// Shows (`Some`) or ends (`None`) the overlay's "waiting for you" state; a no-op without the
     /// overlay.
     pub async fn overlay_waiting(&self, caption: Option<&str>) {
@@ -912,7 +917,7 @@ mod tests {
 
     #[async_trait]
     impl Hold for Deny {
-        async fn approve(&self, _: &str, _: &str) -> Result<bagent_core::Decision> {
+        async fn approve(&self, _: &bagent_core::Sending) -> Result<bagent_core::Decision> {
             Ok(bagent_core::Decision::Deny)
         }
     }

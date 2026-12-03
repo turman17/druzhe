@@ -138,9 +138,10 @@ fn mock(name: &str) -> Value {
 
 /// Same object keys as the mock, recursively (first element of arrays). Optional keys and
 /// opaque values (core `action`/`flow`, the `var_defaults` map) are skipped; nulls match anything.
-/// `learned` (a confirmation's learned-approval line) is new and may be missing from the mock.
+/// `learned` (a confirmation's learned-approval line) and a flow's `schedule` are new and may
+/// be missing from the mock.
 fn same_shape(actual: &Value, mock: &Value, at: &str) {
-    const OPTIONAL: [&str; 3] = ["error", "restart_required", "learned"];
+    const OPTIONAL: [&str; 4] = ["error", "restart_required", "learned", "schedule"];
     const OPAQUE: [&str; 3] = ["action", "flow", "var_defaults"];
     match (actual, mock) {
         (Value::Object(a), Value::Object(m)) => {
@@ -482,6 +483,85 @@ async fn attention_is_served_and_streamed_until_resolved() {
     assert!(waiting.await.unwrap());
     events.collect_until(&["attention_resolved"]).await;
     assert_eq!(get_ok(&e.app, "/api/attention").await, Value::Null);
+}
+
+#[tokio::test]
+async fn schedules_recaps_steps_and_stop() {
+    let e = env("ui-schedule").await;
+    let events = send_raw_stream(&e.app).await;
+    call(
+        &e.app,
+        "POST",
+        "/api/flows/import",
+        Some(json!(flow("fill", false))),
+    )
+    .await;
+    assert_eq!(
+        get_ok(&e.app, "/api/flows").await[0]["schedule"],
+        Value::Null
+    );
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        "/api/flows/id-fill/schedule",
+        Some(json!({"schedule": "daily 25:00"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        "/api/flows/id-fill/schedule",
+        Some(json!({"schedule": "Daily 09:30"})),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["schedule"]),
+        (StatusCode::OK, &json!("daily 09:30")),
+        "{v}"
+    );
+    assert_eq!(
+        get_ok(&e.app, "/api/flows").await[0]["schedule"],
+        "daily 09:30"
+    );
+    let file = std::fs::read_to_string(e.ui.svc.schedules_file()).unwrap();
+    assert!(
+        file.contains("[fill]") && file.contains("daily 09:30"),
+        "{file}"
+    );
+    call(
+        &e.app,
+        "PUT",
+        "/api/flows/id-fill/schedule",
+        Some(json!({"schedule": null})),
+    )
+    .await;
+    assert_eq!(
+        get_ok(&e.app, "/api/flows").await[0]["schedule"],
+        Value::Null
+    );
+
+    // A run streams its steps and leaves a recap.
+    let (_, v) = call(
+        &e.app,
+        "POST",
+        "/api/flows/id-fill/run",
+        Some(json!({"vars": {"q": "a"}})),
+    )
+    .await;
+    let run_id = v["run_id"].as_str().unwrap().to_string();
+    wait_for(&e.app, &format!("/api/runs/{run_id}"), |v| {
+        v["status"] == "done"
+    })
+    .await;
+    events.collect_until(&["run_step", "run_recap"]).await;
+    let r = get_ok(&e.app, "/api/recaps").await;
+    assert_eq!(r["recaps"][0]["flow"], "fill", "{r}");
+
+    let (s, v) = call(&e.app, "POST", "/api/stop", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"stopped": true})));
+    let r = e.ui.svc.handle(press_tab("x")).await;
+    assert!(r.error.as_deref().unwrap().contains("stopped"), "{r:?}");
 }
 
 fn summary_mock() -> Value {

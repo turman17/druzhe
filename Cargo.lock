@@ -282,6 +282,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -320,11 +321,13 @@ dependencies = [
  "async-trait",
  "bagent-cdp",
  "bagent-core",
+ "base64 0.22.1",
  "futures-util",
  "serde",
  "serde_json",
  "similar",
  "tokio",
+ "url",
 ]
 
 [[package]]

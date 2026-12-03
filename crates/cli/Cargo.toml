@@ -7,6 +7,11 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
+name = "druzhe"
+path = "src/bin/druzhe.rs"
+
+# The old name, kept working as an alias.
+[[bin]]
 name = "bagent"
 path = "src/main.rs"
 

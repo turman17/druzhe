@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bagent_core::relay::{RelayMsg, Remember};
 use bagent_core::{Confirm, ConfirmRequest, Decision, Result};
-use bagent_guard::clean;
+use bagent_guard::{clean, clean_sending};
 use bagent_relay::ExtRelay;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -227,7 +227,7 @@ fn ask_msg(id: u64, req: &ConfirmRequest, expires_at: u64) -> RelayMsg {
         },
         keys: profile_keys(&req.action),
         expires_at,
-        sending: None,
+        sending: req.sending.as_ref().map(clean_sending),
     }
 }
 
@@ -282,6 +282,28 @@ mod tests {
             task_id: "act".into(),
             sending: None,
         }
+    }
+
+    #[test]
+    fn the_popup_question_carries_what_will_be_sent_cleaned() {
+        let mut r = req();
+        r.sending = Some(bagent_core::Sending {
+            method: "POST".into(),
+            url: "https://x.test/p".into(),
+            fields: vec![bagent_core::Field {
+                name: "title".into(),
+                value: "a\u{202E}b".into(),
+            }],
+            truncated: false,
+        });
+        let RelayMsg::ConfirmAsk { sending, .. } = ask_msg(1, &r, 0) else {
+            unreachable!()
+        };
+        let s = sending.unwrap();
+        assert_eq!(
+            (s.url.as_str(), s.fields[0].value.as_str()),
+            ("https://x.test/p", "a b")
+        );
     }
 
     #[test]

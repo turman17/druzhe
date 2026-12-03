@@ -1,7 +1,9 @@
 //! `bagent setup`: registers `bagent` as Chrome's native messaging host for the extension.
 //! It writes a wrapper script into the data dir and `com.druzhe.bridge.json` (pointing at it)
-//! into each browser's `NativeMessagingHosts` dir. macOS and Linux only.
+//! into each browser's `NativeMessagingHosts` dir. macOS and Linux only. `druzhe connect`
+//! does that and registers the MCP server with each installed host app, asking for each.
 
+use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -57,28 +59,119 @@ impl BrowserKind {
     }
 }
 
-/// An MCP host app that `setup --host` registers bagent with.
+/// An MCP host app that `setup --host` and `connect` register the MCP server with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Host {
     Claude,
     Codex,
     Gemini,
+    /// Google Antigravity's CLI.
+    Agy,
 }
 
-/// The host's own command that adds `<exe> mcp` as the user-wide `bagent` MCP server.
-pub fn host_add_command(host: Host, exe: &Path) -> Vec<String> {
+pub const HOSTS: [Host; 4] = [Host::Claude, Host::Codex, Host::Gemini, Host::Agy];
+
+/// The MCP server name `druzhe connect` registers.
+pub const MCP_NAME: &str = "druzhe";
+
+impl Host {
+    /// Its command on PATH.
+    pub fn program(self) -> &'static str {
+        match self {
+            Host::Claude => "claude",
+            Host::Codex => "codex",
+            Host::Gemini => "gemini",
+            Host::Agy => "agy",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Host::Claude => "Claude Code",
+            Host::Codex => "Codex",
+            Host::Gemini => "Gemini CLI",
+            Host::Agy => "Antigravity (agy)",
+        }
+    }
+}
+
+/// The host's own command that adds `<exe> mcp` as the user-wide MCP server `name`.
+pub fn host_add_command(host: Host, exe: &Path, name: &str) -> Vec<String> {
     let exe = exe.to_string_lossy();
     let argv: &[&str] = match host {
         Host::Claude => &[
-            "claude", "mcp", "add", "--scope", "user", "bagent", "--", &exe, "mcp",
+            "claude", "mcp", "add", "--scope", "user", name, "--", &exe, "mcp",
         ],
-        // Codex keeps one user-wide config.
-        Host::Codex => &["codex", "mcp", "add", "bagent", "--", &exe, "mcp"],
-        Host::Gemini => &[
-            "gemini", "mcp", "add", "--scope", "user", "bagent", &exe, "mcp",
-        ],
+        // Codex and agy keep one user-wide config.
+        Host::Codex => &["codex", "mcp", "add", name, "--", &exe, "mcp"],
+        Host::Gemini => &["gemini", "mcp", "add", "--scope", "user", name, &exe, "mcp"],
+        Host::Agy => &["agy", "mcp", "add", name, "--", &exe, "mcp"],
     };
     argv.iter().map(|s| s.to_string()).collect()
+}
+
+/// True when `program` is an executable file in one of `path`'s dirs.
+pub fn on_path(program: &str, path: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path).any(|d| {
+        std::fs::metadata(d.join(program))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// What `connect` did with one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Registered {
+    NotInstalled,
+    Printed,
+    Skipped,
+    Done,
+    Failed(String),
+}
+
+/// Registers the MCP server with each of `installed` hosts, asking `y/N` on `out` and reading
+/// the answer from `input` for each (only `y`/`yes` registers; end of input skips). With
+/// `print`, writes each command and runs nothing. `run` runs a command, true on success.
+pub fn connect_hosts<R: BufRead, W: Write>(
+    installed: &[(Host, bool)],
+    exe: &Path,
+    print: bool,
+    mut input: R,
+    mut out: W,
+    mut run: impl FnMut(&[String]) -> Result<bool>,
+) -> Result<Vec<(Host, Registered)>> {
+    let mut done = Vec::new();
+    for &(host, present) in installed {
+        let argv = host_add_command(host, exe, MCP_NAME);
+        let line = shell_line(&argv);
+        let r = if !present {
+            writeln!(out, "{}: not installed, skipped", host.label())?;
+            Registered::NotInstalled
+        } else if print {
+            writeln!(out, "{line}")?;
+            Registered::Printed
+        } else {
+            write!(
+                out,
+                "Register Druzhe with {}?\n  {line}\n[y/N] ",
+                host.label()
+            )?;
+            out.flush()?;
+            let mut answer = String::new();
+            input.read_line(&mut answer)?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                writeln!(out, "skipped")?;
+                Registered::Skipped
+            } else {
+                match run(&argv) {
+                    Ok(true) => Registered::Done,
+                    Ok(false) => Registered::Failed(format!("`{line}` failed")),
+                    Err(e) => Registered::Failed(format!("{e:#}")),
+                }
+            }
+        };
+        done.push((host, r));
+    }
+    Ok(done)
 }
 
 /// `argv` as one line to paste into a shell.
@@ -335,18 +428,93 @@ mod tests {
 
     #[test]
     fn host_commands_register_the_absolute_binary() {
-        let exe = Path::new("/opt/my tools/bagent");
+        let exe = Path::new("/opt/my tools/druzhe");
+        let line = |h| shell_line(&host_add_command(h, exe, MCP_NAME));
         assert_eq!(
-            shell_line(&host_add_command(Host::Claude, exe)),
-            "claude mcp add --scope user bagent -- '/opt/my tools/bagent' mcp"
+            line(Host::Claude),
+            "claude mcp add --scope user druzhe -- '/opt/my tools/druzhe' mcp"
         );
         assert_eq!(
-            shell_line(&host_add_command(Host::Codex, exe)),
-            "codex mcp add bagent -- '/opt/my tools/bagent' mcp"
+            line(Host::Codex),
+            "codex mcp add druzhe -- '/opt/my tools/druzhe' mcp"
         );
         assert_eq!(
-            shell_line(&host_add_command(Host::Gemini, exe)),
-            "gemini mcp add --scope user bagent '/opt/my tools/bagent' mcp"
+            line(Host::Gemini),
+            "gemini mcp add --scope user druzhe '/opt/my tools/druzhe' mcp"
         );
+        assert_eq!(
+            line(Host::Agy),
+            "agy mcp add druzhe -- '/opt/my tools/druzhe' mcp"
+        );
+    }
+
+    #[test]
+    fn connect_asks_each_installed_host_and_runs_only_a_yes() {
+        let hosts = [
+            (Host::Claude, true),
+            (Host::Codex, false),
+            (Host::Gemini, true),
+            (Host::Agy, true),
+        ];
+        let mut ran = Vec::new();
+        let mut out = Vec::new();
+        let done = connect_hosts(
+            &hosts,
+            Path::new("/b/druzhe"),
+            false,
+            std::io::Cursor::new("y\nno\n"),
+            &mut out,
+            |argv| {
+                ran.push(argv[0].clone());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            done,
+            [
+                (Host::Claude, Registered::Done),
+                (Host::Codex, Registered::NotInstalled),
+                (Host::Gemini, Registered::Skipped),
+                // No answer left: skipped, never assumed.
+                (Host::Agy, Registered::Skipped),
+            ]
+        );
+        assert_eq!(ran, ["claude"]);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Register Druzhe with Claude Code?"), "{out}");
+        assert!(out.contains("Codex: not installed, skipped"), "{out}");
+    }
+
+    #[test]
+    fn connect_print_runs_nothing() {
+        let mut out = Vec::new();
+        let done = connect_hosts(
+            &[(Host::Agy, true)],
+            Path::new("/b/druzhe"),
+            true,
+            std::io::Cursor::new("y\n"),
+            &mut out,
+            |_| panic!("--print runs nothing"),
+        )
+        .unwrap();
+        assert_eq!(done, [(Host::Agy, Registered::Printed)]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "agy mcp add druzhe -- /b/druzhe mcp\n"
+        );
+    }
+
+    #[test]
+    fn finds_programs_on_path() {
+        let dir = temp_dir("setup-path");
+        let bin = dir.join("agy");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("codex"), "").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([Path::new("/nonexistent"), &dir]).unwrap();
+        assert!(on_path("agy", &path));
+        assert!(!on_path("codex", &path), "not executable");
+        assert!(!on_path("claude", &path));
     }
 }

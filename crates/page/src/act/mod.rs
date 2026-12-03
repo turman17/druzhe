@@ -12,6 +12,7 @@ mod hold;
 mod keys;
 mod locate;
 mod mouse;
+mod sending;
 mod wait;
 
 use std::collections::HashMap;

@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bagent_core::relay::Remember;
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Hold,
-    MAY_HAVE_RUN, Postcondition, Result, Snapshot, SnapshotOpts, Target,
+    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Field, Hold,
+    MAY_HAVE_RUN, Postcondition, Result, Sending, Snapshot, SnapshotOpts, Target,
 };
 use url::Url;
 
@@ -743,20 +743,51 @@ impl Hold for Asker<'_> {
         self.g
             .audit_line(self.origin, self.action, d.clone(), Some(why.clone()), true)
     }
-    async fn approve(&self, method: &str, url: &str) -> Result<Decision> {
+    async fn approve(&self, sending: &Sending) -> Result<Decision> {
+        let url = &sending.url;
         let host = Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(String::from))
             .unwrap_or_else(|| origin(url));
-        let reason = format!("this click sends {method} to {host}");
+        let reason = format!("this click sends {} to {host}", sending.method);
         let mut req = self
             .g
             .request(self.summary.clone(), self.origin, &reason, self.action);
         req.learned.clone_from(&self.learned);
+        req.sending = Some(readable(&self.g.guard.vault, sending));
         let (d, remember) = self.g.ask_remembering(&req).await?;
         self.g.remember(self.sig, remember);
         *lock(&self.asked) = Some((d, reason));
         Ok(d)
+    }
+}
+
+/// Longest field value a prompt shows, in characters.
+const SHOWN: usize = 120;
+
+/// `s` for the prompt: profile values masked as their placeholders (before shortening, so no
+/// part of one shows), long values shortened.
+fn readable(vault: &Vault, s: &Sending) -> Sending {
+    let fields = s
+        .fields
+        .iter()
+        .map(|f| Field {
+            name: shorten(&vault.mask(&f.name)),
+            value: shorten(&vault.mask(&f.value)),
+        })
+        .collect();
+    Sending {
+        method: s.method.clone(),
+        url: vault.mask(&s.url),
+        fields,
+        truncated: s.truncated,
+    }
+}
+
+fn shorten(s: &str) -> String {
+    match s.char_indices().nth(SHOWN) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
     }
 }
 
@@ -1071,8 +1102,23 @@ mod tests {
                 .and_then(|s| s.first())
             {
                 let (method, path) = first.split_once(' ').unwrap();
-                let url = format!("{}{path}", origin(&lock(&self.url)));
-                if hold.approve(method, &url).await? == Decision::Deny {
+                // What a page would send: a profile value and a long note.
+                let s = Sending {
+                    method: method.into(),
+                    url: format!("{}{path}", origin(&lock(&self.url))),
+                    fields: vec![
+                        Field {
+                            name: "from".into(),
+                            value: "me@x.test".into(),
+                        },
+                        Field {
+                            name: "note".into(),
+                            value: "n".repeat(200),
+                        },
+                    ],
+                    truncated: false,
+                };
+                if hold.approve(&s).await? == Decision::Deny {
                     lock(&self.acts).push(a.clone());
                     return Err(Error::Denied(format!("user denied {first}")));
                 }
@@ -1654,6 +1700,13 @@ mod tests {
         assert_eq!(req.reason, "this click sends POST to shop.test");
         assert_eq!(req.summary, r#"click button "Delete order""#);
         assert_eq!(req.learned.as_deref(), Some(FIRST_TIME));
+        let s = req.sending.unwrap();
+        assert_eq!(
+            (s.method.as_str(), s.url.as_str()),
+            ("POST", "https://shop.test/orders/1/delete")
+        );
+        assert_eq!(s.fields[0].value, "{{profile.email}}");
+        assert_eq!(s.fields[1].value, format!("{}…", "n".repeat(SHOWN)));
         assert_eq!(lines(&e.audit).last().unwrap()["decision"], "approved");
         // Learned as sending data: asked first from now on.
         e.g.act(&click(Locator::css("#delete"))).await.unwrap();

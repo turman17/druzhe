@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bagent_cdp::{CdpTransport, Chrome, WsTransport, find_chrome, wait_for_event};
-use bagent_core::{Action, Browser, Decision, Error, Hold, Locator, Result};
+use bagent_core::{Action, Browser, Decision, Error, Hold, Locator, Result, Sending};
 use bagent_page::CdpBrowser;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -61,12 +61,12 @@ async fn serve(posts: Arc<Mutex<Vec<String>>>) -> u16 {
 }
 
 /// Answers `d`, logging what it was asked about.
-struct Answer(Decision, Mutex<Vec<String>>);
+struct Answer(Decision, Mutex<Vec<Sending>>);
 
 #[async_trait]
 impl Hold for Answer {
-    async fn approve(&self, method: &str, url: &str) -> Result<Decision> {
-        self.1.lock().unwrap().push(format!("{method} {url}"));
+    async fn approve(&self, s: &Sending) -> Result<Decision> {
+        self.1.lock().unwrap().push(s.clone());
         Ok(self.0)
     }
 }
@@ -137,6 +137,21 @@ impl Env {
             hold.1.lock().unwrap().is_empty(),
             "opening the preview sent nothing"
         );
+        for tag in ["held", "rust"] {
+            self.b
+                .act(&Action::Fill {
+                    target: Locator::css("#tag-input").into(),
+                    value: tag.into(),
+                })
+                .await
+                .unwrap();
+            self.b
+                .act(&Action::Press {
+                    key: "Enter".into(),
+                })
+                .await
+                .unwrap();
+        }
     }
 }
 
@@ -155,7 +170,22 @@ async fn publish_now_asks_and_a_deny_sends_nothing() {
         "{err:?}"
     );
     let asked = hold.1.lock().unwrap().clone();
-    assert_eq!(asked, [format!("POST {}/editor/publish", e.base)]);
+    assert_eq!(asked.len(), 1);
+    let s = &asked[0];
+    assert_eq!(
+        (s.method.as_str(), s.url.as_str()),
+        ("POST", format!("{}/editor/publish", e.base).as_str())
+    );
+    // The preview lists the story the page would send.
+    let field = |n: &str| {
+        s.fields
+            .iter()
+            .find(|f| f.name == n)
+            .map(|f| f.value.as_str())
+    };
+    assert_eq!(field("title"), Some("Held"));
+    assert_eq!(field("tags"), Some("held, rust"));
+    assert!(!s.truncated);
     // The page went on (its own redirect), but the story never reached the server.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(e.posts.lock().unwrap().is_empty(), "{:?}", e.posts);
