@@ -19,7 +19,8 @@ pub fn clean(s: &str) -> String {
         .collect()
 }
 
-/// The confirmation text every channel shows, cleaned of page-controlled escapes.
+/// The confirmation text the terminal and native dialog show, cleaned of page-controlled
+/// escapes. Only the user sees these, so the preview shows their own values.
 pub(crate) fn message(req: &ConfirmRequest) -> String {
     let mut m = format!(
         "{TITLE} needs your confirmation\n\nAction: {}\nSite: {}\nReason: {}",
@@ -27,7 +28,7 @@ pub(crate) fn message(req: &ConfirmRequest) -> String {
         clean(&req.origin),
         clean(&req.reason)
     );
-    if let Some(s) = &req.sending {
+    if let Some(s) = req.shown() {
         m.push('\n');
         m.push_str(&preview(s));
     }
@@ -270,6 +271,7 @@ mod tests {
             run_id: Some("run-1".into()),
             task_id: "flow:apply".into(),
             sending: None,
+            revealed: None,
         }
     }
 
@@ -338,6 +340,15 @@ mod tests {
                  tags: rust, web\n  (more not shown)"
             ),
             "{m}"
+        );
+        // The native dialog and terminal are the user's own: they show the revealed preview.
+        let mut shown = r.sending.clone().unwrap();
+        shown.fields[1].value = "me@x.test".into();
+        r.revealed = Some(bagent_core::Revealed(shown));
+        assert!(
+            message(&r).contains("\n  tags: me@x.test\n"),
+            "{}",
+            message(&r)
         );
     }
 

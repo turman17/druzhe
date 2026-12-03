@@ -144,13 +144,27 @@ impl Vault {
     /// [`MASK_ANYWHERE`] chars is masked only where it is not part of a longer word or
     /// number (a 3-digit CVV must not eat ref `e123`).
     pub fn mask(&self, s: &str) -> String {
-        if self.masks.is_empty() {
+        self.mask_keys(s, |_| true)
+    }
+
+    /// [`Self::mask`] for a prompt only the user sees, about data going to `origin`: a value
+    /// shows as itself unless its key is bound to other sites ([`Self::bound_to`]).
+    pub fn reveal(&self, s: &str, origin: &str) -> String {
+        self.mask_keys(s, |k| {
+            matches!(self.entry(k), Ok((_, Some(_)))) && !self.bound_to(k, origin)
+        })
+    }
+
+    /// Masks the values of the keys `masked` picks.
+    fn mask_keys(&self, s: &str, masked: impl Fn(&str) -> bool) -> String {
+        let masks: Vec<_> = self.masks.iter().filter(|(_, k)| masked(k)).collect();
+        if masks.is_empty() {
             return s.to_string();
         }
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
         'scan: while !rest.is_empty() {
-            for (v, k) in &self.masks {
+            for (v, k) in &masks {
                 if rest.starts_with(v.as_str())
                     && (v.chars().count() >= MASK_ANYWHERE || {
                         let before = out.chars().next_back();

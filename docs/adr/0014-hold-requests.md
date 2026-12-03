@@ -38,6 +38,17 @@ for the second visit.
   and replay approvals, which behave as before.
 - A held click that sent nothing is learned as `ui_only` by 0013's effects memory. An approved one
   is learned as `commits`, so it is asked first next time.
+- The prompt previews what the request sends (`ConfirmRequest.sending`: method, URL, fields;
+  password/token-like fields `(hidden)`, long values shortened). Profile values in it are masked
+  as `{{profile.key}}`, which is what MCP elicitation, the audit log, tracing and anything
+  returned to the host get (amended 2026-12-03). The user approving needs the real values, so
+  the guard also fills `ConfirmRequest.revealed`, built from the same request with only keys
+  bound to other sites masked (`Vault::reveal`: a key with `origins` shows only when bound to
+  the request's origin). It is never serialized and its `Debug` is redacted; the extension
+  popup, the dashboard, the native dialog and the terminal read it through
+  `ConfirmRequest::shown`. Carrying it beside the masked copy, rather than resolving
+  placeholders in each channel, keeps the vault in the guard and cannot un-mask a placeholder
+  cut by shortening.
 - Extension relay: the extension passes any CDP method, so `Fetch` works through `chrome.debugger`.
 
 ## Consequences

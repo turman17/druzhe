@@ -227,7 +227,8 @@ fn ask_msg(id: u64, req: &ConfirmRequest, expires_at: u64) -> RelayMsg {
         },
         keys: profile_keys(&req.action),
         expires_at,
-        sending: req.sending.as_ref().map(clean_sending),
+        // Only the user sees the popup: their own values show (ADR 0014).
+        sending: req.shown().map(clean_sending),
     }
 }
 
@@ -281,6 +282,7 @@ mod tests {
             run_id: None,
             task_id: "act".into(),
             sending: None,
+            revealed: None,
         }
     }
 
@@ -304,6 +306,26 @@ mod tests {
             (s.url.as_str(), s.fields[0].value.as_str()),
             ("https://x.test/p", "a b")
         );
+    }
+
+    #[test]
+    fn the_popup_question_shows_the_real_values() {
+        let field = |v: &str| bagent_core::Sending {
+            method: "POST".into(),
+            url: "https://x.test/p".into(),
+            fields: vec![bagent_core::Field {
+                name: "from".into(),
+                value: v.into(),
+            }],
+            truncated: false,
+        };
+        let mut r = req();
+        r.sending = Some(field("{{profile.email}}"));
+        r.revealed = Some(bagent_core::Revealed(field("me@x.test")));
+        let RelayMsg::ConfirmAsk { sending, .. } = ask_msg(1, &r, 0) else {
+            unreachable!()
+        };
+        assert_eq!(sending.unwrap().fields[0].value, "me@x.test");
     }
 
     #[test]

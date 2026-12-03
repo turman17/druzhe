@@ -222,14 +222,15 @@ pub fn unresolved(action: &Action) -> Vec<String> {
     out
 }
 
-/// A pending confirmation as the dashboard shows it (`Confirmation` in webui/API.md).
+/// A pending confirmation as the dashboard shows it (`Confirmation` in webui/API.md). The
+/// dashboard is the user's own, so `sending` shows their values.
 pub fn confirmation_view(
     id: &str,
     run_id: Option<&str>,
     req: &ConfirmRequest,
     created_at: u64,
 ) -> Value {
-    json!({
+    let mut v = json!({
         "id": id,
         "run_id": run_id,
         "created_at": created_at,
@@ -239,7 +240,11 @@ pub fn confirmation_view(
         "learned": req.learned,
         "action": req.action,
         "unresolved": unresolved(&req.action),
-    })
+    });
+    if let Some(s) = req.shown() {
+        v["sending"] = json!(s);
+    }
+    v
 }
 
 #[derive(Debug, Default)]
@@ -648,6 +653,7 @@ mod tests {
             run_id: run_id.map(String::from),
             task_id: task_id.into(),
             sending: None,
+            revealed: None,
         }
     }
 
@@ -713,6 +719,22 @@ mod tests {
         );
         assert_eq!(v["unresolved"], json!(["profile.email", "profile.name"]));
         assert_eq!(v["created_at"], 42);
+        assert!(v.get("sending").is_none());
+        // The dashboard is the user's own: it shows the revealed preview.
+        let mut req = req;
+        let s = |v: &str| bagent_core::Sending {
+            method: "POST".into(),
+            url: "https://shop.test/p".into(),
+            fields: vec![bagent_core::Field {
+                name: "from".into(),
+                value: v.into(),
+            }],
+            truncated: false,
+        };
+        req.sending = Some(s("{{profile.email}}"));
+        req.revealed = Some(bagent_core::Revealed(s("me@x.test")));
+        let v = confirmation_view("c-1", None, &req, 42);
+        assert_eq!(v["sending"]["fields"][0]["value"], "me@x.test");
     }
 
     #[test]

@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use bagent_core::relay::Remember;
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Field, Hold,
-    MAY_HAVE_RUN, Postcondition, Result, Sending, Snapshot, SnapshotOpts, Target,
+    MAY_HAVE_RUN, Postcondition, Result, Revealed, Sending, Snapshot, SnapshotOpts, Target,
 };
 use url::Url;
 
@@ -734,6 +734,7 @@ impl Guarded {
             run_id: self.run_id.clone(),
             task_id: self.task_id.clone(),
             sending: None,
+            revealed: None,
         }
     }
 }
@@ -776,7 +777,10 @@ impl Hold for Asker<'_> {
             .g
             .request(self.summary.clone(), self.origin, &reason, self.action);
         req.learned.clone_from(&self.learned);
-        req.sending = Some(readable(&self.g.guard.vault, sending));
+        let vault = &self.g.guard.vault;
+        req.sending = Some(readable(sending, |s| vault.mask(s)));
+        let to = origin(url);
+        req.revealed = Some(Revealed(readable(sending, |s| vault.reveal(s, &to))));
         let (d, remember) = self.g.ask_remembering(&req).await?;
         self.g.remember(self.sig, remember);
         *lock(&self.asked) = Some((d, reason));
@@ -795,20 +799,20 @@ fn held_noun(action: &Action) -> &'static str {
 /// Longest field value a prompt shows, in characters.
 const SHOWN: usize = 120;
 
-/// `s` for the prompt: profile values masked as their placeholders (before shortening, so no
-/// part of one shows), long values shortened.
-fn readable(vault: &Vault, s: &Sending) -> Sending {
+/// `s` for the prompt: profile values masked by `mask` (before shortening, so no part of a
+/// masked one shows), long values shortened.
+fn readable(s: &Sending, mask: impl Fn(&str) -> String) -> Sending {
     let fields = s
         .fields
         .iter()
         .map(|f| Field {
-            name: shorten(&vault.mask(&f.name)),
-            value: shorten(&vault.mask(&f.value)),
+            name: shorten(&mask(&f.name)),
+            value: shorten(&mask(&f.value)),
         })
         .collect();
     Sending {
         method: s.method.clone(),
-        url: vault.mask(&s.url),
+        url: mask(&s.url),
         fields,
         truncated: s.truncated,
     }
@@ -1141,6 +1145,10 @@ mod tests {
                         Field {
                             name: "note".into(),
                             value: "n".repeat(200),
+                        },
+                        Field {
+                            name: "card".into(),
+                            value: "4242".into(),
                         },
                     ],
                     truncated: false,
@@ -1727,13 +1735,22 @@ mod tests {
         assert_eq!(req.reason, "this click sends POST to shop.test");
         assert_eq!(req.summary, r#"click button "Delete order""#);
         assert_eq!(req.learned.as_deref(), Some(FIRST_TIME));
-        let s = req.sending.unwrap();
+        let s = req.sending.clone().unwrap();
         assert_eq!(
             (s.method.as_str(), s.url.as_str()),
             ("POST", "https://shop.test/orders/1/delete")
         );
         assert_eq!(s.fields[0].value, "{{profile.email}}");
         assert_eq!(s.fields[1].value, format!("{}…", "n".repeat(SHOWN)));
+        // The user sees their own email; a key bound to another site stays a placeholder.
+        let shown = &req.revealed.as_ref().unwrap().0;
+        assert_eq!(shown.fields[0].value, "me@x.test");
+        assert_eq!(shown.fields[1].value, format!("{}…", "n".repeat(SHOWN)));
+        assert_eq!(shown.fields[2].value, "{{profile.card}}");
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("me@x.test") && !format!("{req:?}").contains("me@x.test"));
+        let audit = std::fs::read_to_string(&e.audit).unwrap();
+        assert!(!audit.contains("me@x.test"), "{audit}");
         assert_eq!(lines(&e.audit).last().unwrap()["decision"], "approved");
         // Learned as sending data: asked first from now on.
         e.g.act(&click(Locator::css("#delete"))).await.unwrap();
@@ -1865,6 +1882,7 @@ mod tests {
             run_id: None,
             task_id: String::new(),
             sending: None,
+            revealed: None,
         };
         assert_eq!(
             Confirm::confirm(&e.g, &req).await.unwrap(),
@@ -1898,6 +1916,7 @@ mod tests {
             run_id: None,
             task_id: String::new(),
             sending: None,
+            revealed: None,
         };
         assert_eq!(Confirm::confirm(&e.g, &req).await.unwrap(), Decision::Deny);
         assert!(e.g.user_denied());
@@ -2278,6 +2297,7 @@ mod tests {
             run_id: None,
             task_id: String::new(),
             sending: None,
+            revealed: None,
         };
         // The preview button: approved from memory, not asked, and allowed when it runs.
         assert_eq!(g.confirm(&step(&publish)).await.unwrap(), Decision::Approve);
