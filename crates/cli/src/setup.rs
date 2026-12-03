@@ -17,9 +17,36 @@ pub const EXTENSION_ID: &str = "llhfaccpifdocjgmhfhknfocfcjblnch";
 /// Environment the wrapper passes on, so an isolated setup (e2e, demos) stays isolated.
 pub const EXPORTED_VARS: [&str; 3] = ["BAGENT_CONFIG_DIR", "BAGENT_DATA_DIR", "BAGENT_RUNTIME_DIR"];
 
-/// `chrome-extension://<id>/`, as Chrome passes it to the host and lists it in the manifest.
-pub fn origin() -> String {
-    format!("chrome-extension://{EXTENSION_ID}/")
+/// Names the Chrome Web Store build's id, which differs from the unpacked one (the store signs
+/// with its own key). Read at run time, else at build time; unset until the store assigns it
+/// (docs/store-listing.md). The wrapper passes it on, so the bridge accepts what setup allowed.
+pub const STORE_ID_VAR: &str = "DRUZHE_STORE_EXTENSION_ID";
+
+/// The Web Store build's id, if known.
+pub fn store_id() -> Result<Option<String>> {
+    let id = std::env::var(STORE_ID_VAR)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| option_env!("DRUZHE_STORE_EXTENSION_ID").map(String::from));
+    match id {
+        Some(id) if !is_extension_id(&id) => {
+            bail!("{STORE_ID_VAR}={id:?} is not an extension id (32 letters a-p)")
+        }
+        id => Ok(id),
+    }
+}
+
+fn is_extension_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+/// `chrome-extension://<id>/` for the unpacked build and, when known, the store build, as
+/// Chrome passes it to the host and lists it in the manifest.
+pub fn origins(store: Option<&str>) -> Vec<String> {
+    std::iter::once(EXTENSION_ID)
+        .chain(store)
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -71,8 +98,10 @@ pub enum Host {
 
 pub const HOSTS: [Host; 4] = [Host::Claude, Host::Codex, Host::Gemini, Host::Agy];
 
-/// The MCP server name `druzhe connect` registers.
+/// The MCP server name `druzhe connect` and `setup --host` register.
 pub const MCP_NAME: &str = "druzhe";
+/// The name `setup --host` registered before; an entry under it would list the server twice.
+pub const OLD_MCP_NAME: &str = "bagent";
 
 impl Host {
     /// Its command on PATH.
@@ -108,6 +137,28 @@ pub fn host_add_command(host: Host, exe: &Path, name: &str) -> Vec<String> {
         Host::Agy => &["agy", "mcp", "add", name, "--", &exe, "mcp"],
     };
     argv.iter().map(|s| s.to_string()).collect()
+}
+
+/// The host's own command that removes the user-wide MCP server `name`.
+pub fn host_remove_command(host: Host, name: &str) -> Vec<String> {
+    let argv: &[&str] = match host {
+        Host::Claude => &["claude", "mcp", "remove", "--scope", "user", name],
+        Host::Codex => &["codex", "mcp", "remove", name],
+        Host::Gemini => &["gemini", "mcp", "remove", "--scope", "user", name],
+        Host::Agy => &["agy", "mcp", "remove", name],
+    };
+    argv.iter().map(|s| s.to_string()).collect()
+}
+
+/// Tells the user how to drop an entry under the old name. Their config is theirs: it is
+/// never edited for them.
+pub fn old_name_note(host: Host) -> String {
+    format!(
+        "If {} still lists `{OLD_MCP_NAME}` (registered by an older setup), remove it so Druzhe \
+         is not listed twice:\n  {}",
+        host.label(),
+        shell_line(&host_remove_command(host, OLD_MCP_NAME))
+    )
 }
 
 /// True when `program` is an executable file in one of `path`'s dirs.
@@ -263,7 +314,7 @@ fn wrapper_script(exe: &Path, exports: &[(String, String)]) -> String {
 }
 
 /// Writes the wrapper (running `exe` with `exports`) and the host manifests; returns every
-/// file written.
+/// file written. A `STORE_ID_VAR` export also allows the store build's origin.
 pub fn install(
     home: &Path,
     data_dir: &Path,
@@ -282,7 +333,12 @@ pub fn install(
         "description": "Druzhe browser agent (bagent)",
         "path": wrapper,
         "type": "stdio",
-        "allowed_origins": [origin()],
+        "allowed_origins": origins(
+            exports
+                .iter()
+                .find(|(k, _)| k == STORE_ID_VAR)
+                .map(|(_, v)| v.as_str())
+        ),
     });
     let body = serde_json::to_string_pretty(&manifest)? + "\n";
     let mut written = vec![wrapper];
@@ -386,6 +442,34 @@ mod tests {
     }
 
     #[test]
+    fn a_store_id_is_allowed_next_to_the_unpacked_one_and_passed_to_the_bridge() {
+        let home = temp_dir("setup-store");
+        let data = home.join("data");
+        let store = "abcdefghijklmnopabcdefghijklmnop";
+        let exports = vec![(STORE_ID_VAR.to_string(), store.to_string())];
+        let opts = Options {
+            user_data_dir: Some(home.join("profile")),
+            ..Options::default()
+        };
+        let written = install(&home, &data, Path::new("/bin/bagent"), &exports, &opts).unwrap();
+        let m = read_json(&written[1]);
+        assert_eq!(
+            m["allowed_origins"],
+            json!([
+                "chrome-extension://llhfaccpifdocjgmhfhknfocfcjblnch/",
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+            ])
+        );
+        let script = std::fs::read_to_string(&written[0]).unwrap();
+        assert!(
+            script.contains(&format!("export {STORE_ID_VAR}='{store}'\n")),
+            "{script}"
+        );
+        assert!(is_extension_id(store));
+        assert!(!is_extension_id("abcdefghijklmnopabcdefghijklmnoz"));
+    }
+
+    #[test]
     fn user_data_dir_gets_its_own_hosts_dir() {
         let home = temp_dir("setup-udd");
         let profile = home.join("cft-profile");
@@ -445,6 +529,23 @@ mod tests {
         assert_eq!(
             line(Host::Agy),
             "agy mcp add druzhe -- '/opt/my tools/druzhe' mcp"
+        );
+    }
+
+    #[test]
+    fn the_old_name_note_gives_each_host_its_remove_command() {
+        let n = old_name_note(Host::Claude);
+        assert!(
+            n.ends_with("\n  claude mcp remove --scope user bagent"),
+            "{n}"
+        );
+        assert_eq!(
+            shell_line(&host_remove_command(Host::Codex, OLD_MCP_NAME)),
+            "codex mcp remove bagent"
+        );
+        assert_eq!(
+            shell_line(&host_remove_command(Host::Gemini, OLD_MCP_NAME)),
+            "gemini mcp remove --scope user bagent"
         );
     }
 

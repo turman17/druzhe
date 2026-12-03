@@ -65,5 +65,8 @@ Pages site or the raw file on GitHub).
 1. Register at the Chrome Web Store developer dashboard (one-time fee) with the owner's account.
 2. New item → upload the zip from `pack.sh`.
 3. Fill the fields above, upload the images, set the privacy policy URL, answer the data use form.
-4. Submit for review. Once it has an id, add `chrome-extension://<store id>/` to the native host
-   manifest's `allowed_origins` next to the unpacked id, so both builds can reach the bridge.
+4. Submit for review. Once it has an id, set `DRUZHE_STORE_EXTENSION_ID=<store id>` when building
+   release binaries (read at build time), or when running `druzhe connect`/`druzhe setup` (read at
+   run time). Setup then lists `chrome-extension://<store id>/` in the native host manifest's
+   `allowed_origins` next to the unpacked id, and the wrapper passes the id on to the bridge, so
+   both builds can reach it. Then pin it as the default in `crates/cli/src/setup.rs`.
