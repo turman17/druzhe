@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Stand-in for the side panel at the hold: the extension's real ui.css and the approval card's
+     markup (extension/src/dom.ts), filled with the placeholder run's held publish. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Druzhe</title>
+    <link rel="stylesheet" href="/_ext/ui.css" />
+    <style>
+      body { min-height: 100vh; display: flex; flex-direction: column; }
+      main { flex: 1; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img src="/_ext/img/mark.svg" width="20" height="20" alt="" />
+      <span class="wordmark">Druzhe</span>
+      <span class="pill" data-tone="warn">Needs you</span>
+    </header>
+    <main>
+      <h1>Needs approval</h1>
+      <p class="summary">Publish the story “A weekend at the lake”</p>
+      <dl>
+        <div class="row"><dt>Origin</dt><dd>127.0.0.1</dd></div>
+        <div class="row"><dt>Why</dt><dd>Publishes to a public page</dd></div>
+      </dl>
+      <section class="sending" id="preview" aria-label="What will be sent">
+        <h2>Will send</h2>
+        <p class="target">POST 127.0.0.1/editor/publish</p>
+        <dl class="fields">
+          <div class="row"><dt>title</dt><dd>A weekend at the lake</dd></div>
+          <div class="row"><dt>tags</dt><dd>travel, cabins</dd></div>
+          <div class="row"><dt>body</dt><dd>Two nights in a pine cabin, a canoe at dawn…</dd></div>
+        </dl>
+      </section>
+      <div class="actions"><button class="secondary" id="deny">Deny</button><button class="primary" id="approve">Approve</button></div>
+      <p class="note">Enter denies · ⌘/Ctrl+Enter approves</p>
+    </main>
+  </body>
+</html>
