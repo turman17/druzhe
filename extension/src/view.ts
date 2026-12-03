@@ -1,9 +1,12 @@
-// Pure popup model: PopupState in, what to show out. popup.ts only turns this into DOM.
+// Pure popup and side panel models: PopupState in, what to show out. popup.ts and sidepanel.ts
+// only turn these into DOM.
 
 import type { Approval } from "./approvals";
 import type { Attention } from "./attention";
 import type { ConnStatus } from "./connection";
+import type { Sending } from "./protocol";
 import type { Owner } from "./router";
+import { duration, type Recap, type Run } from "./runs";
 
 /** A tab Druzhe may use: opened by the agent or attached by the user. */
 export interface UsableTab {
@@ -13,7 +16,7 @@ export interface UsableTab {
   owner: Owner;
 }
 
-/** What the service worker tells the popup. */
+/** What the service worker tells the popup and the side panel. */
 export interface PopupState {
   status: ConnStatus;
   version: string;
@@ -32,6 +35,12 @@ export interface PopupState {
   approvals: Approval[];
   /** Human checks waiting for the user, oldest first. */
   attention: Attention[];
+  /** The task the daemon is running, if it reported one. */
+  run?: Run;
+  /** The last finished task. */
+  recap?: Recap;
+  /** Tabs the user is driving; the daemon is paused on them. */
+  takeover: number[];
 }
 
 export type Tone = "ok" | "warn" | "danger" | "signal" | "neutral";
@@ -40,7 +49,7 @@ export type Body =
   | { kind: "connecting" }
   | { kind: "setup"; command: string; reason?: string }
   | { kind: "offline"; command: string; lastSeen?: string }
-  | { kind: "connected"; rows: [string, string][]; tabs: TabRow[]; anyTab: boolean; canAttach: boolean }
+  | { kind: "connected"; rows: [string, string][]; caption?: string }
   | { kind: "attention"; id: number; site: string; message: string; tabId: number | null }
   | {
       kind: "approval";
@@ -53,9 +62,18 @@ export type Body =
       site: string;
       /** "1 of N" when more than one waits. */
       position?: string;
+      sending?: SendingView;
       /** Deny is focused, so a stray Enter never approves. */
       focus: "deny";
     };
+
+/** The held request: `POST x.test/editor/publish` and its fields. Page data: render as text only. */
+export interface SendingView {
+  target: string;
+  fields: [string, string][];
+  /** More fields or body than shown. */
+  more: boolean;
+}
 
 export interface TabRow {
   id: number;
@@ -75,8 +93,7 @@ export interface ViewModel {
   version: string;
 }
 
-/** `currentTabId` is the active tab in the popup's window, if any. */
-export function view(s: PopupState, currentTabId?: number): ViewModel {
+export function view(s: PopupState): ViewModel {
   const base = { version: s.version, ...(s.dashboardUrl !== undefined && { dashboardUrl: s.dashboardUrl }) };
   switch (s.status) {
     case "connecting":
@@ -112,6 +129,7 @@ export function view(s: PopupState, currentTabId?: number): ViewModel {
             keys: first.keys,
             site: origin(first.origin),
             ...(n > 1 && { position: `1 of ${n}` }),
+            ...(first.sending !== undefined && { sending: sendingView(first.sending) }),
             focus: "deny",
           },
         };
@@ -125,29 +143,154 @@ export function view(s: PopupState, currentTabId?: number): ViewModel {
           body: { kind: "attention", id: check.id, site: check.site, message: check.message, tabId: check.tabId },
         };
       }
-      const { attached } = s;
       return {
         ...base,
-        pill: attached > 0 ? { tone: "signal", label: "Attached" } : { tone: "ok", label: "Connected" },
-        announce: attached > 0 ? `Attached to ${attached} ${attached === 1 ? "tab" : "tabs"}` : "Connected",
+        ...live(s),
         body: {
           kind: "connected",
-          rows: [["Daemon", s.mode ?? "running"]],
-          tabs: s.tabs.map((t) => {
-            const title = t.title || t.url;
-            return {
-              id: t.id,
-              title,
-              host: origin(t.url),
-              badge: t.owner === "agent" ? "Agent" : "You",
-              remove: t.owner === "agent" ? `Close ${title}` : `Release ${title}`,
-            };
-          }),
-          anyTab: s.anyTab,
-          canAttach: currentTabId !== undefined && !s.tabs.some((t) => t.id === currentTabId),
+          rows: [
+            ["Daemon", s.mode ?? "running"],
+            ["Tabs", String(s.tabs.length)],
+          ],
+          ...(s.run !== undefined && { caption: caption(s.run) }),
         },
       };
     }
+  }
+}
+
+/** Pill and announcement when nothing waits for the user. */
+function live(s: PopupState): Pick<ViewModel, "pill" | "announce"> {
+  if (s.takeover.length > 0) return { pill: { tone: "warn", label: "You’re driving" }, announce: "You’re driving; Druzhe is paused" };
+  if (s.run !== undefined) {
+    return s.run.stopping
+      ? { pill: { tone: "neutral", label: "Stopping" }, announce: "Stopping" }
+      : { pill: { tone: "signal", label: "Working" }, announce: `Working: ${caption(s.run)}` };
+  }
+  const { attached } = s;
+  return attached > 0
+    ? { pill: { tone: "signal", label: "Attached" }, announce: `Attached to ${attached} ${attached === 1 ? "tab" : "tabs"}` }
+    : { pill: { tone: "ok", label: "Connected" }, announce: "Connected" };
+}
+
+function caption(run: Run): string {
+  return run.steps.at(-1)?.summary ?? "Starting";
+}
+
+export function sendingView(x: Sending): SendingView {
+  let target = x.url;
+  try {
+    const u = new URL(x.url);
+    target = u.host + u.pathname;
+  } catch {
+    // Not a URL: show it as sent.
+  }
+  return { target: `${x.method} ${target}`, fields: (x.fields ?? []).map((f) => [f.name, f.value]), more: x.truncated };
+}
+
+export type StepTone = "ok" | "warn" | "danger";
+
+export interface StepRow {
+  summary: string;
+  tone: StepTone;
+  /** Shown next to the step when it did not just work. */
+  status?: string;
+}
+
+export interface TakeoverRow {
+  tabId: number;
+  title: string;
+  /** The user is driving it. */
+  on: boolean;
+}
+
+export interface PanelModel {
+  pill: ViewModel["pill"];
+  announce: string;
+  version: string;
+  dashboardUrl?: string;
+  /** The dashboard's flows library. */
+  flowsUrl?: string;
+  /** Not connected, an approval or a human check: the popup's body, shown above the rest. */
+  alert?: Body;
+  /** Connected only from here on. */
+  run?: { caption: string; steps: StepRow[]; count: number; stopping: boolean };
+  takeover: TakeoverRow[];
+  recap?: { title: string; facts: [string, string][]; flow?: string; gif?: string };
+  tabs?: { rows: TabRow[]; anyTab: boolean; canAttach: boolean };
+}
+
+const STEP_TONE: Record<string, StepTone> = { ok: "ok", held: "warn", denied: "danger", failed: "danger" };
+
+/** `currentTabId` is the active tab in the panel's window, if any. */
+export function panelView(s: PopupState, currentTabId?: number): PanelModel {
+  const m = view(s);
+  const base = {
+    pill: m.pill,
+    announce: m.announce,
+    version: m.version,
+    ...(m.dashboardUrl !== undefined && { dashboardUrl: m.dashboardUrl, flowsUrl: flowsUrl(m.dashboardUrl) }),
+  };
+  if (s.status !== "connected") return { ...base, alert: m.body, takeover: [] };
+  const title = (id: number) => {
+    const t = s.tabs.find((x) => x.id === id);
+    return t ? t.title || t.url : "this tab";
+  };
+  // The run's tab, else the current tab if Druzhe may use it: the one the user would take over.
+  const target = s.run?.tabId ?? (s.tabs.some((t) => t.id === currentTabId) ? currentTabId : undefined);
+  const takeover: TakeoverRow[] = s.takeover.map((tabId) => ({ tabId, title: title(tabId), on: true }));
+  if (target != null && !s.takeover.includes(target)) takeover.push({ tabId: target, title: title(target), on: false });
+  return {
+    ...base,
+    ...(m.body.kind !== "connected" && { alert: m.body }),
+    ...(s.run !== undefined && {
+      run: {
+        caption: caption(s.run),
+        steps: s.run.steps.map((x) => {
+          const tone = STEP_TONE[x.status] ?? "warn";
+          return { summary: x.summary, tone, ...(x.status !== "ok" && { status: x.status }) };
+        }),
+        count: s.run.count,
+        stopping: s.run.stopping,
+      },
+    }),
+    takeover,
+    ...(s.recap !== undefined && { recap: recapView(s.recap) }),
+    tabs: {
+      rows: s.tabs.map((t) => {
+        const title = t.title || t.url;
+        return {
+          id: t.id,
+          title,
+          host: origin(t.url),
+          badge: t.owner === "agent" ? "Agent" : "You",
+          remove: t.owner === "agent" ? `Close ${title}` : `Release ${title}`,
+        };
+      }),
+      anyTab: s.anyTab,
+      canAttach: currentTabId !== undefined && !s.tabs.some((t) => t.id === currentTabId),
+    },
+  };
+}
+
+function recapView(r: Recap): NonNullable<PanelModel["recap"]> {
+  const facts: [string, string][] = [
+    ["Steps", String(r.steps)],
+    ["Time", duration(r.wallMs)],
+  ];
+  if (r.tokens !== undefined) facts.push(["Tokens", r.tokens.toLocaleString("en-US")]);
+  if (r.costUsd !== undefined) facts.push(["Cost", `$${r.costUsd.toFixed(2)}`]);
+  return { title: r.title, facts, ...(r.flow !== undefined && { flow: r.flow }), ...(r.gif !== undefined && { gif: r.gif }) };
+}
+
+/** The dashboard link with its flows page selected; the token stays in the hash. */
+function flowsUrl(dashboard: string): string | undefined {
+  try {
+    const u = new URL(dashboard);
+    u.searchParams.set("page", "flows");
+    return u.toString();
+  } catch {
+    return undefined;
   }
 }
 

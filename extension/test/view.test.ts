@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { Connection, type PortLike } from "../src/connection";
-import { view, type PopupState } from "../src/view";
+import type { Recap, Run } from "../src/runs";
+import { panelView, view, type PopupState } from "../src/view";
 
-const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 0, anyTab: false, approvals: [], attention: [] };
+const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 0, anyTab: false, approvals: [], attention: [], takeover: [] };
 const FORBIDDEN = "Access to the specified native messaging host is forbidden.";
 const NOT_FOUND = "Specified native messaging host not found.";
 
@@ -49,46 +50,31 @@ describe("view", () => {
     expect(view({ ...base, status: "offline" }).body).toEqual({ kind: "offline", command: "bagent ui" });
   });
 
-  it("shows the connected state with the daemon mode and an empty tab list", () => {
-    const m = view({ ...base, mode: "ui" }, 3);
+  it("shows the connected state with the daemon mode and the tab count", () => {
+    const m = view({ ...base, mode: "ui" });
     expect(m.pill).toEqual({ tone: "ok", label: "Connected" });
     expect(m.announce).toBe("Connected");
-    expect(m.body).toEqual({ kind: "connected", rows: [["Daemon", "ui"]], tabs: [], anyTab: false, canAttach: true });
+    expect(m.body).toEqual({ kind: "connected", rows: [["Daemon", "ui"], ["Tabs", "0"]] });
   });
 
-  it("can't attach without a current tab", () => {
-    expect(view(base)).toMatchObject({ body: { kind: "connected", canAttach: false } });
-  });
-
-  it("lists usable tabs with owner badges and what × does", () => {
-    const m = view(
-      {
-        ...base,
-        attached: 2,
-        tabs: [
-          { id: 20, owner: "agent", title: "Editor", url: "http://127.0.0.1:8000/editor" },
-          { id: 7, owner: "user", title: "", url: "about:blank" },
-        ],
-      },
-      7,
-    );
+  it("counts tabs attached through Any tab in the pill", () => {
+    const m = view({ ...base, attached: 1, anyTab: true });
     expect(m.pill).toEqual({ tone: "signal", label: "Attached" });
-    expect(m.announce).toBe("Attached to 2 tabs");
-    expect(m.body).toMatchObject({
-      kind: "connected",
-      tabs: [
-        { id: 20, title: "Editor", host: "127.0.0.1:8000", badge: "Agent", remove: "Close Editor" },
-        { id: 7, title: "about:blank", host: "about:blank", badge: "You", remove: "Release about:blank" },
-      ],
-      // The current tab is already listed.
-      canAttach: false,
-    });
+    expect(m.announce).toBe("Attached to 1 tab");
   });
 
-  it("counts tabs attached through Any tab and shows the switch on", () => {
-    const m = view({ ...base, attached: 1, anyTab: true }, 3);
-    expect(m.announce).toBe("Attached to 1 tab");
-    expect(m.body).toMatchObject({ kind: "connected", tabs: [], anyTab: true, canAttach: true });
+  it("shows the current step while a task runs, and Stopping after Stop", () => {
+    const run: Run = { taskId: "act:mcp-1", steps: [{ summary: 'click "Publish"', status: "ok", tabId: 7, ts: 1 }], count: 1, tabId: 7, stopping: false };
+    const m = view({ ...base, attached: 1, run });
+    expect(m.pill).toEqual({ tone: "signal", label: "Working" });
+    expect(m.announce).toBe('Working: click "Publish"');
+    expect(m.body).toMatchObject({ kind: "connected", caption: 'click "Publish"' });
+    expect(view({ ...base, run: { ...run, stopping: true } }).pill).toEqual({ tone: "neutral", label: "Stopping" });
+  });
+
+  it("says the user is driving over a running task", () => {
+    const run: Run = { taskId: "t", steps: [], count: 0, tabId: null, stopping: false };
+    expect(view({ ...base, run, takeover: [7] }).pill).toEqual({ tone: "warn", label: "You’re driving" });
   });
 
   it("links the dashboard only when the welcome had a url", () => {
@@ -97,5 +83,105 @@ describe("view", () => {
       "http://127.0.0.1:3100/#token=t",
     );
     expect(view(base).version).toBe("0.2.0");
+  });
+});
+
+describe("panelView", () => {
+  const tabs: PopupState["tabs"] = [
+    { id: 20, owner: "agent", title: "Editor", url: "http://127.0.0.1:8000/editor" },
+    { id: 7, owner: "user", title: "", url: "about:blank" },
+  ];
+
+  it("shows only the status card while not connected", () => {
+    const m = panelView({ ...base, status: "offline", tabs }, 7);
+    expect(m.alert).toEqual({ kind: "offline", command: "bagent ui" });
+    expect(m.tabs).toBeUndefined();
+    expect(m.takeover).toEqual([]);
+  });
+
+  it("lists usable tabs with owner badges and what × does", () => {
+    const m = panelView({ ...base, attached: 2, tabs }, 7);
+    expect(m.alert).toBeUndefined();
+    expect(m.tabs).toEqual({
+      rows: [
+        { id: 20, title: "Editor", host: "127.0.0.1:8000", badge: "Agent", remove: "Close Editor" },
+        { id: 7, title: "about:blank", host: "about:blank", badge: "You", remove: "Release about:blank" },
+      ],
+      anyTab: false,
+      // The current tab is already listed.
+      canAttach: false,
+    });
+  });
+
+  it("can attach a current tab that is not listed, not without one", () => {
+    expect(panelView(base, 3).tabs).toMatchObject({ canAttach: true });
+    expect(panelView(base).tabs).toMatchObject({ canAttach: false });
+  });
+
+  it("shows the run's steps with a tone and status for the ones that did not just work", () => {
+    const run: Run = {
+      taskId: "t",
+      steps: [
+        { summary: "open editor", status: "ok", tabId: 20, ts: 1 },
+        { summary: 'click "Publish"', status: "held", tabId: 20, ts: 2 },
+        { summary: 'click "Delete"', status: "denied", tabId: 20, ts: 3 },
+      ],
+      count: 33,
+      tabId: 20,
+      stopping: false,
+    };
+    const m = panelView({ ...base, tabs, run }, 7);
+    expect(m.run).toEqual({
+      caption: 'click "Delete"',
+      steps: [
+        { summary: "open editor", tone: "ok" },
+        { summary: 'click "Publish"', tone: "warn", status: "held" },
+        { summary: 'click "Delete"', tone: "danger", status: "denied" },
+      ],
+      count: 33,
+      stopping: false,
+    });
+    // Take over offers the run's tab, not the current one.
+    expect(m.takeover).toEqual([{ tabId: 20, title: "Editor", on: false }]);
+  });
+
+  it("offers Take over on the current tab only when Druzhe may use it", () => {
+    expect(panelView({ ...base, tabs }, 7).takeover).toEqual([{ tabId: 7, title: "about:blank", on: false }]);
+    expect(panelView({ ...base, tabs }, 99).takeover).toEqual([]);
+  });
+
+  it("offers Hand back for driven tabs and does not repeat the target", () => {
+    const m = panelView({ ...base, tabs, takeover: [20, 5] }, 20);
+    expect(m.takeover).toEqual([
+      { tabId: 20, title: "Editor", on: true },
+      { tabId: 5, title: "this tab", on: true },
+    ]);
+  });
+
+  it("keeps an approval above the run", () => {
+    const run: Run = { taskId: "t", steps: [], count: 0, tabId: null, stopping: false };
+    const approval = { id: 4, summary: "click", origin: "https://x.test", reason: "r", keys: [], expiresAt: 1 };
+    const m = panelView({ ...base, run, approvals: [approval] });
+    expect(m.alert).toMatchObject({ kind: "approval", id: 4 });
+    expect(m.run).toMatchObject({ caption: "Starting" });
+  });
+
+  it("turns a recap into facts, leaving out what is unknown", () => {
+    const recap: Recap = { taskId: "t", title: "Drafted a story", steps: 5, wallMs: 65_000, tokens: 45_000, costUsd: 0.031, flow: "publish-story" };
+    expect(panelView({ ...base, recap }).recap).toEqual({
+      title: "Drafted a story",
+      facts: [["Steps", "5"], ["Time", "1 min 5 s"], ["Tokens", "45,000"], ["Cost", "$0.03"]],
+      flow: "publish-story",
+    });
+    expect(panelView({ ...base, recap: { taskId: "f", title: "Replayed apply", steps: 4, wallMs: 2_100 } }).recap).toEqual({
+      title: "Replayed apply",
+      facts: [["Steps", "4"], ["Time", "2 s"]],
+    });
+  });
+
+  it("links the flows page of the dashboard, keeping the token", () => {
+    const m = panelView({ ...base, dashboardUrl: "http://127.0.0.1:3100/#token=t" });
+    expect(m.flowsUrl).toBe("http://127.0.0.1:3100/?page=flows#token=t");
+    expect(panelView(base).flowsUrl).toBeUndefined();
   });
 });

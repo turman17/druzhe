@@ -1,7 +1,7 @@
 // Approvals the daemon asks for (confirm_ask). The popup is one of several places to answer; the
 // daemon takes the first answer and withdraws the rest with confirm_cancel.
 
-import type { RelayMsg } from "./protocol";
+import type { RelayMsg, Sending } from "./protocol";
 
 export interface Approval {
   id: number;
@@ -13,6 +13,8 @@ export interface Approval {
   keys: string[];
   /** Epoch ms after which the daemon counts it as denied. */
   expiresAt: number;
+  /** The held request, when the action sends one: page data, shown as text only. */
+  sending?: Sending;
 }
 
 export class Approvals {
@@ -30,7 +32,18 @@ export class Approvals {
 
   ask(m: Extract<RelayMsg, { type: "confirm_ask" }>): void {
     if (this.pending.some((p) => p.id === m.id)) return;
-    this.pending = [...this.pending, { id: m.id, summary: m.summary, origin: m.origin, reason: m.reason, keys: m.keys ?? [], expiresAt: m.expires_at }];
+    this.pending = [
+      ...this.pending,
+      {
+        id: m.id,
+        summary: m.summary,
+        origin: m.origin,
+        reason: m.reason,
+        keys: m.keys ?? [],
+        expiresAt: m.expires_at,
+        ...(m.sending !== undefined && { sending: m.sending }),
+      },
+    ];
     this.changed();
   }
 

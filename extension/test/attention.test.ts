@@ -49,7 +49,7 @@ describe("indicator with human checks", () => {
 });
 
 describe("view with a human check", () => {
-  const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 1, anyTab: false, approvals: [], attention: [] };
+  const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 1, anyTab: false, approvals: [], attention: [], takeover: [] };
   const check = { id: 3, kind: "captcha", tabId: 7, site: "shop.test", message: "Solve the check" };
 
   it("shows Needs you with the tab to go to", () => {
