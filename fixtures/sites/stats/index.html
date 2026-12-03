@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Topviews - Pageviews Analysis</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 0; color: #202122; background: #f8f9fa; }
+  header { background: #fff; border-bottom: 1px solid #c8ccd1; padding: .8rem 1.5rem; }
+  main { max-width: 900px; margin: 1.5rem auto; padding: 0 1rem; }
+  .controls { display: flex; gap: 1rem; flex-wrap: wrap; background: #fff; padding: 1rem; border: 1px solid #c8ccd1; }
+  .controls label { display: flex; flex-direction: column; font-size: .85rem; color: #54595d; }
+  .controls input, .controls select { font: inherit; padding: .3rem; }
+  table { width: 100%; border-collapse: collapse; background: #fff; margin-top: 1rem; }
+  th, td { padding: .45rem .7rem; border-bottom: 1px solid #eaecf0; text-align: left; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .loading { padding: 2rem; text-align: center; color: #54595d; background: #fff; margin-top: 1rem; border: 1px solid #c8ccd1; }
+</style></head>
+<body>
+<header><strong>Pageviews Analysis</strong> · Topviews</header>
+<main>
+  <div class="controls" aria-label="Query">
+    <label>Project <input value="en.wikipedia.org" readonly></label>
+    <label>Platform <select disabled><option>All</option></select></label>
+    <label>Date <input value="November 2026" readonly></label>
+    <label>Agent <select disabled><option>User</option></select></label>
+  </div>
+  <div class="loading" id="loading" role="status">Loading top pages… this can take a few seconds.</div>
+  <table id="table" hidden aria-label="Top pages">
+    <thead><tr><th class="num">Rank</th><th>Page</th><th class="num">Edits</th><th class="num">Pageviews</th></tr></thead>
+    <tbody></tbody></table>
+</main>
+<script>
+  // The data "arrives" 1.5 s after load, like an API call; a snapshot taken right away sees
+  // only the spinner. Sorted by pageviews; "Main Page" and Special: pages are excluded.
+  const ROWS = [
+    ['Winter Storm Elara', 312, 1284551], ['Leonid meteor shower', 41, 1102930],
+    ['Thanksgiving (United States)', 87, 987412], ['Black Friday (shopping)', 64, 954006],
+    ['Rust (programming language)', 29, 611873], ['Aurora', 18, 588240],
+    ['Mount Etna', 55, 540118], ['Cyber Monday', 22, 497305],
+    ['Lunar eclipse', 9, 455902], ['World Chess Championship 2026', 203, 431770],
+    ['Pumpkin pie', 7, 402611], ['Monarch butterfly', 12, 377045],
+    ['James Webb Space Telescope', 31, 352980], ['Glacier', 4, 318455],
+    ['Daylight saving time', 16, 301127], ['Tour de Ski', 47, 287664],
+    ['Avalanche', 11, 276030], ['Northern cardinal', 3, 254918],
+    ['Hot chocolate', 5, 239401], ['Polar vortex', 26, 228775],
+  ];
+  setTimeout(() => {
+    document.querySelector('#table tbody').innerHTML = ROWS.map(([page, edits, views], i) =>
+      `<tr><td class="num">${i + 1}</td><td><a href="#${encodeURIComponent(page)}">${page}</a></td>` +
+      `<td class="num">${edits.toLocaleString('en-US')}</td><td class="num">${views.toLocaleString('en-US')}</td></tr>`).join('');
+    document.getElementById('loading').hidden = true;
+    document.getElementById('table').hidden = false;
+  }, 1500);
+</script>
+</body></html>

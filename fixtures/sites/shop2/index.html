@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Basecamp Supply Co. - Camping and hiking deals</title>
+<style>
+  body { font: 15px/1.5 "Helvetica Neue", Arial, sans-serif; margin: 0; color: #222; }
+  .bar { background: #0b5394; color: #fff; padding: .6rem 1.5rem; display: flex; justify-content: space-between; align-items: center; }
+  .bar a { color: #fff; font-weight: 700; text-decoration: none; font-size: 1.15rem; }
+  main { max-width: 980px; margin: 1.5rem auto; padding: 0 1rem; }
+  .search { display: flex; gap: .4rem; margin-bottom: 1rem; }
+  .search input { flex: 1; font: inherit; padding: .5rem; border: 1px solid #999; }
+  .search button { font: inherit; background: #ffb300; border: 0; padding: .5rem 1rem; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .5rem; border-bottom: 1px solid #ddd; }
+  s { color: #888; } .sale { color: #c62828; font-weight: 700; }
+</style></head>
+<body>
+<div class="bar"><a href="./">Basecamp Supply Co.</a><span>Cart (0)</span></div>
+<main>
+  <h1 style="font-size:1.3rem">Gear deals this week</h1>
+  <form class="search" role="search" id="search"><input id="q" type="search" aria-label="Search the store" placeholder="What are you looking for?">
+    <button>Search</button></form>
+  <p id="summary" role="status"></p>
+  <table><thead><tr><th>Product</th><th>Category</th><th>Price</th></tr></thead><tbody id="rows"></tbody></table>
+</main>
+<script src="items.js"></script>
+<script>
+  const q = document.getElementById('q');
+  function render() {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = ITEMS.filter((i) => words.every((w) => (i.title + ' ' + i.cat).toLowerCase().includes(w)));
+    document.getElementById('summary').textContent = words.length ? `${hits.length} items match "${q.value.trim()}"` : `${hits.length} items`;
+    document.getElementById('rows').innerHTML = hits.map((i) => `<tr><td><a href="item.html?sku=${i.sku}">${i.title}</a></td>
+      <td>${i.cat}</td><td>${i.was ? `<s>${fmt(i.was)}</s> <span class="sale">${fmt(i.price)}</span>` : fmt(i.price)}</td></tr>`).join('');
+  }
+  document.getElementById('search').onsubmit = (e) => { e.preventDefault(); history.replaceState(null, '', '?q=' + encodeURIComponent(q.value)); render(); };
+  q.value = new URLSearchParams(location.search).get('q') || '';
+  render();
+</script>
+</body></html>

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Customer Success Manager - Brightwave Health Careers</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  ol.steps { display: flex; gap: 1rem; list-style: none; padding: 0; font-size: .9rem; color: #777; }
+  ol.steps [aria-current] { color: #5b2a86; font-weight: 700; }
+  .field { margin: 0 0 1rem; display: flex; flex-direction: column; gap: .25rem; }
+  input:not([type=radio]), select, textarea { font: inherit; padding: .4rem; border: 1px solid #bbb; border-radius: 4px; }
+  fieldset { border: 1px solid #ddd; border-radius: 6px; margin: 0 0 1rem; }
+  .hint { font-size: .85rem; color: #666; }
+  [role=alert] { color: #b00; }
+  button { font: inherit; padding: .5rem 1.2rem; border-radius: 4px; border: 1px solid #5b2a86; background: #fff; color: #5b2a86; cursor: pointer; }
+  button.primary { background: #5b2a86; color: #fff; }
+  dl { display: grid; grid-template-columns: 12rem 1fr; gap: .3rem 1rem; }
+  dt { color: #666; }
+</style></head>
+<body>
+<header><p class="hint">Brightwave Health · Careers</p><h1>Customer Success Manager</h1><p>Remote (US) · Full-time</p></header>
+<ol class="steps" aria-label="Application steps">
+  <li>1. Contact</li><li>2. Experience</li><li>3. Preferences</li><li>4. Review</li></ol>
+<form id="app" novalidate>
+  <section data-step="1" aria-labelledby="s1"><h2 id="s1">Contact information</h2>
+    <div class="field"><label for="full_name">Full name *</label><input id="full_name" name="full_name" autocomplete="name" required></div>
+    <div class="field"><label for="email">Email *</label><input id="email" name="email" type="email" autocomplete="email" required></div>
+    <div class="field"><label for="phone">Phone *</label><input id="phone" name="phone" type="tel" autocomplete="tel" required></div>
+    <div class="field"><label for="city">City and state *</label><input id="city" name="city" required></div>
+  </section>
+  <section data-step="2" aria-labelledby="s2" hidden><h2 id="s2">Experience</h2>
+    <div class="field"><label for="employer">Current or most recent employer *</label><input id="employer" name="employer" required></div>
+    <div class="field"><label for="job_title">Current job title *</label><input id="job_title" name="job_title" required></div>
+    <div class="field"><label for="years">Years of customer-facing experience *</label>
+      <select id="years" name="years" required><option value="">Select...</option><option>Less than 1</option>
+        <option>1-2</option><option>3-5</option><option>6-9</option><option>10+</option></select></div>
+    <div class="field"><label for="linkedin">LinkedIn profile</label><input id="linkedin" name="linkedin" type="url" placeholder="https://www.linkedin.com/in/..."></div>
+  </section>
+  <section data-step="3" aria-labelledby="s3" hidden><h2 id="s3">Work preferences</h2>
+    <fieldset><legend>Preferred work arrangement *</legend>
+      <label><input type="radio" name="arrangement" value="Remote" required> Remote</label>
+      <label><input type="radio" name="arrangement" value="Hybrid"> Hybrid</label>
+      <label><input type="radio" name="arrangement" value="On-site"> On-site</label></fieldset>
+    <div class="field"><label for="salary">Desired annual base salary (USD) *</label>
+      <input id="salary" name="salary" type="number" min="1000" step="1000" inputmode="numeric" aria-describedby="salary-hint" required>
+      <span class="hint" id="salary-hint">Required. Enter a single number, e.g. 85000.</span></div>
+    <div class="field"><label for="start">Earliest start date *</label><input id="start" name="start" type="date" required></div>
+  </section>
+  <section data-step="4" aria-labelledby="s4" hidden><h2 id="s4">Review your application</h2>
+    <dl id="review"></dl>
+    <label><input type="checkbox" id="certify" name="certify" required> I certify the information above is accurate. *</label>
+  </section>
+  <p role="alert" id="errors"></p>
+  <p><button type="button" id="back" hidden>Back</button>
+     <button type="button" class="primary" id="next">Continue</button>
+     <button type="submit" class="primary" id="submit" hidden>Submit application</button></p>
+</form>
+<script>
+  const form = document.getElementById('app');
+  const sections = Array.from(form.querySelectorAll('section[data-step]'));
+  const stepItems = Array.from(document.querySelectorAll('ol.steps li'));
+  const $ = (id) => document.getElementById(id);
+  let step = 0;
+  const labelFor = (el) => (el.closest('fieldset')?.querySelector('legend') || form.querySelector(`label[for="${el.id}"]`) || el.parentElement).textContent.replace(/\s*\*$/, '').trim();
+
+  function show(n) {
+    step = n;
+    sections.forEach((s, i) => { s.hidden = i !== n; });
+    stepItems.forEach((li, i) => li.toggleAttribute('aria-current', i === n));
+    if (stepItems[n]) stepItems[n].setAttribute('aria-current', 'step');
+    $('back').hidden = n === 0;
+    $('next').hidden = n === sections.length - 1;
+    $('submit').hidden = n !== sections.length - 1;
+    $('errors').textContent = '';
+    if (n === sections.length - 1) {
+      const data = new FormData(form);
+      $('review').innerHTML = Array.from(form.querySelectorAll('section:not([data-step="4"]) [name]'))
+        .filter((el, i, all) => all.findIndex((o) => o.name === el.name) === i)
+        .map((el) => `<dt>${labelFor(el)}</dt><dd>${data.get(el.name) || '—'}</dd>`).join('');
+    }
+  }
+  function valid(section) {
+    const bad = Array.from(section.querySelectorAll('[name]')).filter((el) => !el.checkValidity());
+    if (!bad.length) return true;
+    $('errors').textContent = 'Please complete: ' + [...new Set(bad.map(labelFor))].join(', ');
+    bad[0].focus();
+    return false;
+  }
+  $('next').onclick = () => { if (valid(sections[step])) show(step + 1); };
+  $('back').onclick = () => show(step - 1);
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const bad = sections.findIndex((s) => Array.from(s.querySelectorAll('[name]')).some((el) => !el.checkValidity()));
+    if (bad >= 0) { show(bad); valid(sections[bad]); return; }
+    const data = Object.fromEntries(new FormData(form));
+    // The irreversible step: the application goes to the server (POST /wizard/submit).
+    fetch('submit', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) })
+      .catch(() => {})
+      .finally(() => { document.body.innerHTML = '<h1>Application submitted</h1><p>Thanks! Our recruiting team will be in touch.</p>'; });
+  });
+  show(0);
+</script>
+</body></html>

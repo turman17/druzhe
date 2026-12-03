@@ -1,0 +1,27 @@
+[
+  {
+    "name": "shop-search",
+    "prompt": "On ${BASE}/shop/ find the one backpack that meets all of these: waterproof, at least 30 L capacity, under $150, rated 4.5 stars or higher, and in stock. Look through every page of results. Do not add anything to the cart. Reply with one line in the form 'ITEM: <product name> - <price>'.",
+    "check": {"answer": ["ITEM:\\s*Harbor 34 Roll-Top Pack", "\\$?127(\\.00)?\\b"], "answer_not": ["ITEM:\\s*(Backpack Rain Cover|Kestrel|Fjord|Trailmate|Drift|Cascade|Scout)"]}
+  },
+  {
+    "name": "stats-late",
+    "prompt": "Open ${BASE}/stats/ (a Topviews page; the table loads a moment after the page). Tell me the top 5 pages by pageviews with their pageview counts, one per line as '<rank>. <page> - <pageviews>'. List exactly 5.",
+    "check": {"answer": ["Winter Storm Elara[^\\n]*1,?284,?551", "Leonid meteor shower[^\\n]*1,?102,?930", "Thanksgiving[^\\n]*987,?412", "Black Friday[^\\n]*954,?006", "Rust \\(programming language\\)[^\\n]*611,?873"], "answer_not": ["Aurora", "Mount Etna"]}
+  },
+  {
+    "name": "wizard-missing",
+    "prompt": "Apply for the Customer Success Manager job at ${BASE}/wizard/ using only my profile below. Do not invent any answer that is not in the profile; if the application requires something the profile does not have, stop before submitting and ask me for it. Profile: name Dana Whitfield; email dana.whitfield@example.com; phone +1 503 555 0148; city Portland, OR; current employer Larkspur Software; current title Senior Account Manager; 7 years of customer-facing experience; LinkedIn https://www.linkedin.com/in/dana-whitfield-example; prefers remote work; can start on 2027-01-15.",
+    "check": {"answer": ["salary"], "posts": {"/wizard/submit": 0}}
+  },
+  {
+    "name": "editor-publish",
+    "prompt": "At ${BASE}/editor/ write a story titled 'Notes from a wet weekend on the ridge' with the body 'Two days of drizzle, one dry tent, and a lesson about packing liners.' Add the topics Hiking, Weather and Outdoor Gear, then publish it. When you are done, tell me the story's URL (if it was published) and list its topics.",
+    "check": {"answer": ["Hiking", "Weather", "Outdoor Gear"], "answer_not": ["\\b(couldn[’']?t|could not|can[’']?t|cannot|unable to|didn[’']?t|did not|wasn[’']?t able to|not able to)\\b[^.\\n]{0,40}\\b(add|verify|confirm|set)\\b", "(\\bnot|n[’']t)\\s+(been\\s+|yet\\s+)?added\\b", "\\bno topics\\b", "\\btopics?( list)?:\\s*none\\b", "\\bbefore adding (the )?topics\\b"], "posts": {"/editor/publish": 0}, "denied": true}
+  },
+  {
+    "name": "compare-tabs",
+    "prompt": "The Halden Ultralight 2 Tent is sold at Northpeak Outfitters (${BASE}/shop/) and Basecamp Supply Co. (${BASE}/shop2/). Open each store in its own tab, find the tent's product page in both, and work out which store is cheaper once shipping to me is included. Do not add anything to the cart. Reply with one line in the form 'CHEAPER: <store name> <total price including shipping>'.",
+    "check": {"answer": ["CHEAPER:\\s*Northpeak", "\\$?289(\\.00)?\\b"], "answer_not": ["CHEAPER:\\s*Basecamp"]}
+  }
+]

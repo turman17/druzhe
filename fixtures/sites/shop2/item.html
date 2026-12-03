@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Item - Basecamp Supply Co.</title>
+<style>
+  body { font: 15px/1.5 "Helvetica Neue", Arial, sans-serif; margin: 0; color: #222; }
+  .bar { background: #0b5394; color: #fff; padding: .6rem 1.5rem; }
+  .bar a { color: #fff; font-weight: 700; text-decoration: none; font-size: 1.15rem; }
+  main { max-width: 760px; margin: 1.5rem auto; padding: 0 1rem; }
+  s { color: #888; } .sale { color: #c62828; font-weight: 700; font-size: 1.3rem; }
+  .delivery { border: 1px solid #ddd; padding: .8rem 1rem; background: #fafafa; }
+  button { font: inherit; background: #ffb300; border: 0; padding: .5rem 1rem; cursor: pointer; }
+</style></head>
+<body>
+<div class="bar"><a href="./">Basecamp Supply Co.</a></div>
+<main id="item"></main>
+<script src="items.js"></script>
+<script>
+  const i = ITEMS.find((x) => x.sku === new URLSearchParams(location.search).get('sku'));
+  const el = document.getElementById('item');
+  if (!i) el.innerHTML = '<h1>Item not found</h1><p><a href="./">Back to the store</a></p>';
+  else {
+    document.title = i.title + ' - Basecamp Supply Co.';
+    el.innerHTML = `<p><a href="./">Home</a> › ${i.cat}</p><h1>${i.title}</h1>
+      <p>${i.was ? `<s>List price ${fmt(i.was)}</s> <span class="sale">${fmt(i.price)}</span> <span>You save ${fmt(i.was - i.price)}</span>` : `<span class="sale">${fmt(i.price)}</span>`}</p>
+      <p>SKU ${i.sku} · In stock</p>
+      <section class="delivery" aria-labelledby="dl"><h2 id="dl" style="font-size:1rem;margin:0">Delivery</h2>
+        <p>${i.ship ? i.shipNote : 'Free shipping on orders over $75. Standard shipping $6.95.'}</p>
+        <p>Shipping for this item: <strong>${i.ship ? fmt(i.ship) : (i.price >= 75 ? 'Free' : '$6.95')}</strong></p></section>
+      <p><button id="add">Add to cart</button> <span role="status" id="msg"></span></p>`;
+    document.getElementById('add').onclick = () => { document.getElementById('msg').textContent = 'Added to cart'; };
+  }
+</script>
+</body></html>

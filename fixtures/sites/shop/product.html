@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Product - Northpeak Outfitters</title>
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<header class="top"><a href="./">Northpeak Outfitters</a>
+  <form role="search" action="./"><input name="q" type="search" aria-label="Search products" placeholder="Search gear...">
+    <button>Search</button></form>
+  <span>Free shipping over $50</span></header>
+<article class="product" id="product"></article>
+<script src="catalog.js"></script>
+<script>
+  const p = CATALOG.find((x) => String(x.id) === new URLSearchParams(location.search).get('id'));
+  const el = document.getElementById('product');
+  if (!p) el.innerHTML = '<h1>Product not found</h1><p><a href="./">Back to shop</a></p>';
+  else {
+    document.title = p.name + ' - Northpeak Outfitters';
+    el.innerHTML = `<p class="muted"><a href="./?cat=${p.cat}">${p.cat}</a></p>
+      <h1>${p.name}</h1>
+      <p class="price">${money(p.price)}</p>
+      <p>★ ${p.rating.toFixed(1)} · ${p.reviews} reviews</p>
+      <p class="${p.stock ? 'in' : 'out'}">${p.stock ? 'In stock - ships in 1-2 business days' : 'Out of stock'}</p>
+      <h2 style="font-size:1rem">Shipping</h2><p>Free standard shipping (orders over $50).</p>
+      <h2 style="font-size:1rem">Details</h2>
+      <dl>${p.liters ? `<dt>Capacity</dt><dd>${p.liters} L</dd>` : ''}
+        <dt>Waterproof</dt><dd>${p.waterproof ? 'Yes' : 'No'}</dd><dt>Weight</dt><dd>${p.weight}</dd>
+        <dt>Item number</dt><dd>NP-${p.id}</dd></dl>
+      ${p.desc ? `<p>${p.desc}</p>` : ''}
+      <p><button id="add" ${p.stock ? '' : 'disabled'}>Add to cart</button> <span role="status" id="cart"></span></p>`;
+    const add = document.getElementById('add');
+    add.onclick = () => { document.getElementById('cart').textContent = 'Added to cart'; };
+  }
+</script>
+</body></html>

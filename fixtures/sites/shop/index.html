@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Northpeak Outfitters - Shop outdoor gear</title>
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<header class="top"><a href="./">Northpeak Outfitters</a>
+  <form role="search" action="./"><input name="q" type="search" aria-label="Search products" placeholder="Search gear...">
+    <button>Search</button></form>
+  <span>Free shipping over $50</span></header>
+<div class="wrap">
+  <aside>
+    <form id="filters" action="./" aria-label="Filters">
+      <input type="hidden" name="q">
+      <fieldset><legend>Category</legend>
+        <label><input type="radio" name="cat" value=""> All</label>
+        <label><input type="radio" name="cat" value="Backpacks"> Backpacks</label>
+        <label><input type="radio" name="cat" value="Tents"> Tents</label>
+        <label><input type="radio" name="cat" value="Jackets"> Jackets</label>
+        <label><input type="radio" name="cat" value="Sleeping"> Sleeping</label>
+        <label><input type="radio" name="cat" value="Cooking"> Cooking</label>
+        <label><input type="radio" name="cat" value="Accessories"> Accessories</label></fieldset>
+      <fieldset><legend>Availability</legend>
+        <label><input type="checkbox" name="stock" value="1"> In stock only</label></fieldset>
+      <fieldset><legend>Price</legend>
+        <label>Max price ($) <input name="max" type="number" min="0" step="1" style="width:6rem"></label></fieldset>
+      <button>Apply filters</button>
+    </form>
+  </aside>
+  <main>
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h1 id="heading" style="font-size:1.3rem">All products</h1>
+      <label>Sort by <select id="sort" aria-label="Sort by">
+        <option value="featured">Featured</option><option value="price-asc">Price: low to high</option>
+        <option value="price-desc">Price: high to low</option><option value="rating">Top rated</option></select></label>
+    </div>
+    <p id="count" class="muted"></p>
+    <ul class="results" id="results"></ul>
+    <nav class="pages" aria-label="Pagination" id="pages"></nav>
+  </main>
+</div>
+<script src="catalog.js"></script>
+<script>
+  const PER_PAGE = 9;
+  const params = new URLSearchParams(location.search);
+  const q = (params.get('q') || '').trim(), cat = params.get('cat') || '', stock = params.get('stock') === '1';
+  const max = parseFloat(params.get('max')), sort = params.get('sort') || 'featured';
+  document.querySelector('header input[name=q]').value = q;
+  const f = document.getElementById('filters');
+  f.q.value = q;
+  f.querySelector(`input[name=cat][value="${cat}"]`).checked = true;
+  f.stock.checked = stock;
+  if (!isNaN(max)) f.max.value = max;
+  const sortSel = document.getElementById('sort');
+  sortSel.value = sort;
+  sortSel.onchange = () => { params.set('sort', sortSel.value); params.delete('page'); location.search = params; };
+
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  let items = CATALOG.filter((p) => {
+    const hay = (p.name + ' ' + p.cat + ' ' + (p.desc || '')).toLowerCase();
+    return words.every((w) => hay.includes(w)) && (!cat || p.cat === cat) && (!stock || p.stock) && (isNaN(max) || p.price <= max);
+  });
+  const by = { 'price-asc': (a, b) => a.price - b.price, 'price-desc': (a, b) => b.price - a.price, rating: (a, b) => b.rating - a.rating };
+  if (by[sort]) items = items.slice().sort(by[sort]);
+
+  const pages = Math.max(1, Math.ceil(items.length / PER_PAGE));
+  const page = Math.min(pages, Math.max(1, parseInt(params.get('page')) || 1));
+  document.getElementById('heading').textContent = q ? `Results for "${q}"` : cat || 'All products';
+  const first = (page - 1) * PER_PAGE;
+  document.getElementById('count').textContent = items.length
+    ? `Showing ${first + 1}-${Math.min(first + PER_PAGE, items.length)} of ${items.length} results`
+    : 'No products match your search.';
+  document.getElementById('results').innerHTML = items.slice(first, first + PER_PAGE).map((p) => `
+    <li class="card"><h3><a href="product.html?id=${p.id}">${p.name}</a></h3>
+      <div class="price">${money(p.price)}</div>
+      <div class="muted">${specs(p)}</div>
+      <div>★ ${p.rating.toFixed(1)} <span class="muted">(${p.reviews} reviews)</span></div>
+      <div class="${p.stock ? 'in' : 'out'}">${p.stock ? 'In stock' : 'Out of stock'}</div></li>`).join('');
+
+  const link = (n, text, label) => { const s = new URLSearchParams(params); s.set('page', n); return `<a href="?${s}" aria-label="${label}">${text}</a>`; };
+  if (pages > 1) {
+    let html = page > 1 ? link(page - 1, '‹ Previous', 'Previous page') : '';
+    for (let n = 1; n <= pages; n++) html += n === page ? `<span aria-current="page">${n}</span>` : link(n, n, 'Page ' + n);
+    if (page < pages) html += link(page + 1, 'Next ›', 'Next page');
+    document.getElementById('pages').innerHTML = html + `<span class="muted" style="border:0">Page ${page} of ${pages}</span>`;
+  }
+</script>
+</body></html>

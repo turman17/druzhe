@@ -1,0 +1,37 @@
+// Northpeak Outfitters catalog, in "Featured" order. Static so every run sees the same pages.
+// Backpacks: exactly one (Harbor 34) is waterproof, >= 30 L, under $150, rated 4.5+ and in stock.
+const CATALOG = [
+  { id: 101, name: 'Ridgeline 28 Daypack', cat: 'Backpacks', price: 89, rating: 4.6, reviews: 412, liters: 28, waterproof: true, weight: '0.9 kg', stock: true },
+  { id: 102, name: 'Summit Pro 45 Backpack', cat: 'Backpacks', price: 179, rating: 4.8, reviews: 233, liters: 45, waterproof: true, weight: '1.6 kg', stock: true },
+  { id: 301, name: 'Halden Ultralight 2 Tent', cat: 'Tents', price: 289, rating: 4.7, reviews: 198, weight: '1.3 kg', stock: true, desc: 'Two-person, freestanding, 3-season tent with two doors and two vestibules.' },
+  { id: 103, name: 'Trailmate 32 Pack', cat: 'Backpacks', price: 109, rating: 4.3, reviews: 87, liters: 32, waterproof: true, weight: '1.1 kg', stock: true },
+  { id: 501, name: 'Backpack Rain Cover (30-50 L)', cat: 'Accessories', price: 24, rating: 4.7, reviews: 640, waterproof: true, weight: '0.1 kg', stock: true, desc: 'Fits packs from 30 to 50 L. Not a backpack.' },
+  { id: 104, name: 'Cascade 35 Hydration Pack', cat: 'Backpacks', price: 129, rating: 4.7, reviews: 301, liters: 35, waterproof: false, weight: '1.2 kg', stock: true },
+  { id: 105, name: 'Urban Commuter 22 Backpack', cat: 'Backpacks', price: 69, rating: 4.5, reviews: 958, liters: 22, waterproof: true, weight: '0.8 kg', stock: true },
+  { id: 106, name: 'Kestrel 30 Pack', cat: 'Backpacks', price: 139, rating: 4.6, reviews: 144, liters: 30, waterproof: true, weight: '1.0 kg', stock: false },
+  { id: 401, name: 'Stormline Rain Jacket', cat: 'Jackets', price: 149, rating: 4.6, reviews: 520, waterproof: true, weight: '0.4 kg', stock: true },
+  { id: 107, name: 'Alpine Ascent 50 Backpack', cat: 'Backpacks', price: 229, rating: 4.9, reviews: 76, liters: 50, waterproof: true, weight: '1.9 kg', stock: true },
+  { id: 108, name: 'Basin 18 Pack', cat: 'Backpacks', price: 49, rating: 4.2, reviews: 61, liters: 18, waterproof: false, weight: '0.5 kg', stock: true },
+  { id: 109, name: 'Drift 33 Travel Backpack', cat: 'Backpacks', price: 119, rating: 4.4, reviews: 389, liters: 33, waterproof: true, weight: '1.3 kg', stock: true },
+  { id: 502, name: 'Backpacking Stove Mini', cat: 'Cooking', price: 45, rating: 4.5, reviews: 702, weight: '0.08 kg', stock: true },
+  { id: 110, name: 'Talus 40 Trekking Backpack', cat: 'Backpacks', price: 159, rating: 4.7, reviews: 210, liters: 40, waterproof: true, weight: '1.5 kg', stock: true },
+  { id: 111, name: 'Meadow 25 Kids Backpack', cat: 'Backpacks', price: 59, rating: 4.6, reviews: 98, liters: 25, waterproof: false, weight: '0.6 kg', stock: true },
+  { id: 302, name: 'Pinecrest 4 Family Tent', cat: 'Tents', price: 349, rating: 4.4, reviews: 88, weight: '6.2 kg', stock: true },
+  { id: 112, name: 'Granite 38 Pack', cat: 'Backpacks', price: 154, rating: 4.5, reviews: 132, liters: 38, waterproof: true, weight: '1.4 kg', stock: true },
+  { id: 113, name: 'Scout 30 Daypack', cat: 'Backpacks', price: 99, rating: 4.5, reviews: 455, liters: 30, waterproof: false, weight: '0.9 kg', stock: true },
+  { id: 114, name: 'Ember 26 Laptop Backpack', cat: 'Backpacks', price: 89, rating: 4.7, reviews: 1204, liters: 26, waterproof: true, weight: '1.0 kg', stock: true },
+  { id: 115, name: 'Fjord 36 Waterproof Roll-Top Backpack', cat: 'Backpacks', price: 134, rating: 4.8, reviews: 167, liters: 36, waterproof: true, weight: '1.1 kg', stock: false },
+  { id: 402, name: 'Fleece Midlayer Quarter-Zip', cat: 'Jackets', price: 79, rating: 4.3, reviews: 310, weight: '0.4 kg', stock: true },
+  { id: 116, name: 'Pioneer 60 Expedition Backpack', cat: 'Backpacks', price: 289, rating: 4.6, reviews: 54, liters: 60, waterproof: true, weight: '2.3 kg', stock: true },
+  { id: 117, name: 'Canyon 31 Daypack', cat: 'Backpacks', price: 119, rating: 4.1, reviews: 39, liters: 31, waterproof: true, weight: '1.0 kg', stock: true },
+  { id: 118, name: 'Willow 20 Packable Backpack', cat: 'Backpacks', price: 39, rating: 4.3, reviews: 270, liters: 20, waterproof: false, weight: '0.2 kg', stock: true },
+  { id: 503, name: 'Backpacking Tent Footprint', cat: 'Tents', price: 35, rating: 4.2, reviews: 112, weight: '0.2 kg', stock: true },
+  { id: 119, name: 'Ridgeback 42 Duffel Backpack', cat: 'Backpacks', price: 139, rating: 4.4, reviews: 91, liters: 42, waterproof: true, weight: '1.4 kg', stock: true },
+  { id: 120, name: 'Harbor 34 Roll-Top Pack', cat: 'Backpacks', price: 127, rating: 4.7, reviews: 188, liters: 34, waterproof: true, weight: '1.1 kg', stock: true },
+  { id: 601, name: 'Down Sleeping Bag -5°C', cat: 'Sleeping', price: 269, rating: 4.8, reviews: 143, weight: '1.0 kg', stock: true },
+  { id: 121, name: 'Sprint 15 Running Vest', cat: 'Backpacks', price: 79, rating: 4.5, reviews: 203, liters: 15, waterproof: false, weight: '0.3 kg', stock: true },
+  { id: 122, name: 'Nomad 44 Travel Backpack', cat: 'Backpacks', price: 199, rating: 4.6, reviews: 412, liters: 44, waterproof: true, weight: '1.7 kg', stock: true },
+  { id: 602, name: 'Self-Inflating Sleeping Pad', cat: 'Sleeping', price: 89, rating: 4.4, reviews: 260, weight: '0.9 kg', stock: false },
+];
+const money = (n) => '$' + n.toFixed(2);
+const specs = (p) => [p.liters && p.liters + ' L', p.waterproof && 'Waterproof', p.weight].filter(Boolean).join(' · ');
