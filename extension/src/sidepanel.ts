@@ -1,7 +1,7 @@
 // Side panel: the live run with Stop and Take over, approvals with what will be sent, the last
 // recap, the tabs Druzhe may use and a way to the flows library. Renders panelView(state).
 
-import { $, Focus, Requests, approvalKeys, el, header, icon, row } from "./dom";
+import { $, Focus, Requests, approvalKeys, command, el, header, icon, row } from "./dom";
 import { panelView, type PanelModel, type PopupState, type TabRow } from "./view";
 
 const focus = new Focus();
@@ -51,7 +51,7 @@ function recap(r: NonNullable<PanelModel["recap"]>): HTMLElement {
     el("p", { className: "recap-title" }, r.title),
     el("dl", {}, ...r.facts.map(([k, v]) => row(k, v))),
     ...(r.flow !== undefined ? [el("p", { className: "note" }, icon("check"), `Saved as flow ${r.flow}`)] : []),
-    ...(r.gif !== undefined ? [el("p", { className: "note" }, `Recording: ${r.gif}`)] : []),
+    ...(r.gif !== undefined ? [el("p", { className: "note" }, "Saved GIF"), command(r.gif)] : []),
   );
 }
 

@@ -132,7 +132,7 @@ describe("Connection", () => {
     ports[1].drop(NOT_FOUND);
     vi.advanceTimersByTime(1000);
     expect(ports).toHaveLength(3);
-    // After `bagent setup` the next attempt finds the host.
+    // After `druzhe connect` the next attempt finds the host.
     ports[2].emit({ type: "host_status", daemon: true });
     expect(statuses).toEqual(["setup", "connected"]);
   });
