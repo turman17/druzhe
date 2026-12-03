@@ -1,0 +1,185 @@
+//! Held clicks (ADR 0014) against a real Chrome on the editor fixture (`fixtures/sites/editor`):
+//! a click runs at once and only the data it sends waits for the user.
+//! Run: `CHROME_PATH=... cargo test -p bagent-page --test hold_chrome -- --ignored`.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bagent_cdp::{CdpTransport, Chrome, WsTransport, find_chrome, wait_for_event};
+use bagent_core::{Action, Browser, Decision, Error, Hold, Locator, Result};
+use bagent_page::CdpBrowser;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn sites() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sites")
+}
+
+/// Serves `fixtures/sites` on 127.0.0.1; POSTs answer 200 `{}` and their paths are logged.
+async fn serve(posts: Arc<Mutex<Vec<String>>>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let posts = posts.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 16384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut words = req.split_whitespace();
+                let method = words.next().unwrap_or("GET");
+                let path = words.next().unwrap_or("/");
+                let file = path.split('?').next().unwrap().trim_start_matches('/');
+                let (status, body) = if method == "POST" {
+                    posts.lock().unwrap().push(file.to_string());
+                    ("200 OK", b"{}".to_vec())
+                } else {
+                    match std::fs::read(sites().join(file)) {
+                        Ok(b) if !file.contains("..") => ("200 OK", b),
+                        _ => ("404 Not Found", b"not found".to_vec()),
+                    }
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+    port
+}
+
+/// Answers `d`, logging what it was asked about.
+struct Answer(Decision, Mutex<Vec<String>>);
+
+#[async_trait]
+impl Hold for Answer {
+    async fn approve(&self, method: &str, url: &str) -> Result<Decision> {
+        self.1.lock().unwrap().push(format!("{method} {url}"));
+        Ok(self.0)
+    }
+}
+
+struct Env {
+    _chrome: Chrome,
+    b: CdpBrowser,
+    base: String,
+    posts: Arc<Mutex<Vec<String>>>,
+}
+
+async fn open() -> Env {
+    let posts = Arc::default();
+    let base = format!("http://127.0.0.1:{}", serve(Arc::clone(&posts)).await);
+    let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
+    let chrome = Chrome::launch(&bin, true).await.unwrap();
+    let t: Arc<dyn CdpTransport> = Arc::new(WsTransport::connect(chrome.ws_url()).await.unwrap());
+    let mut events = t.events();
+    t.send(
+        None,
+        "Target.setAutoAttach",
+        json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+    )
+    .await
+    .unwrap();
+    let attached = wait_for_event(&mut events, WAIT, |e| {
+        e.method == "Target.attachedToTarget" && e.params["targetInfo"]["type"] == "page"
+    })
+    .await
+    .unwrap();
+    let session = attached.params["sessionId"].as_str().unwrap();
+    let b = CdpBrowser::attach(t.clone(), Some(session)).await.unwrap();
+    Env {
+        _chrome: chrome,
+        b,
+        base,
+        posts,
+    }
+}
+
+fn click(css: &str) -> Action {
+    Action::Click {
+        target: Locator::css(css).into(),
+    }
+}
+
+impl Env {
+    /// A draft with the preview open: the first "Publish" only opens it, so it is not asked.
+    async fn preview(&self, hold: &Answer) {
+        self.b
+            .act(&Action::Navigate {
+                url: format!("{}/editor/index.html", self.base),
+            })
+            .await
+            .unwrap();
+        for (css, value) in [("#title", "Held"), ("#body", "Nothing leaves unasked.")] {
+            self.b
+                .act(&Action::Fill {
+                    target: Locator::css(css).into(),
+                    value: value.into(),
+                })
+                .await
+                .unwrap();
+        }
+        let out = self.b.act_holding(&click("#publish"), hold).await.unwrap();
+        assert!(out.is_some(), "a page without a service worker holds");
+        assert!(
+            hold.1.lock().unwrap().is_empty(),
+            "opening the preview sent nothing"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome"]
+async fn publish_now_asks_and_a_deny_sends_nothing() {
+    let e = open().await;
+    let hold = Answer(Decision::Deny, Mutex::default());
+    e.preview(&hold).await;
+    let err =
+        e.b.act_holding(&click("#publish-now"), &hold)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&err, Error::Denied(m) if m.contains("nothing was sent")),
+        "{err:?}"
+    );
+    let asked = hold.1.lock().unwrap().clone();
+    assert_eq!(asked, [format!("POST {}/editor/publish", e.base)]);
+    // The page went on (its own redirect), but the story never reached the server.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(e.posts.lock().unwrap().is_empty(), "{:?}", e.posts);
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome"]
+async fn publish_now_approved_sends_once() {
+    let e = open().await;
+    let hold = Answer(Decision::Approve, Mutex::default());
+    e.preview(&hold).await;
+    let out =
+        e.b.act_holding(&click("#publish-now"), &hold)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(hold.1.lock().unwrap().len(), 1);
+    assert_eq!(*e.posts.lock().unwrap(), ["editor/publish"]);
+    assert_eq!(out.effects.mutations, ["POST /editor/publish"]);
+    // Interception is off after the act: a later post goes out unasked.
+    e.b.act(&Action::Navigate {
+        url: format!("{}/editor/index.html", e.base),
+    })
+    .await
+    .unwrap();
+    assert_eq!(hold.1.lock().unwrap().len(), 1);
+}

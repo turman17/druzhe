@@ -11,8 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, Element, Flow, Postcondition, Snapshot, SnapshotOpts,
-    Target,
+    ActOutcome, Action, Browser, Confirm, Element, Flow, Hold, Postcondition, Snapshot,
+    SnapshotOpts, Target,
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
@@ -118,6 +118,18 @@ impl Browser for Counted {
         Ok(out)
     }
 
+    async fn act_holding(
+        &self,
+        action: &Action,
+        hold: &dyn Hold,
+    ) -> bagent_core::Result<Option<ActOutcome>> {
+        let out = self.inner.act_holding(action, hold).await?;
+        if out.as_ref().is_some_and(|o| o.navigated) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(out)
+    }
+
     async fn describe(&self, target: Option<&Target>) -> bagent_core::Result<Option<Element>> {
         self.inner.describe(target).await
     }
@@ -211,6 +223,17 @@ impl<H: TabHost> Browser for TabsBrowser<H> {
             navigated: true,
             note: None,
         })
+    }
+
+    async fn act_holding(
+        &self,
+        action: &Action,
+        hold: &dyn Hold,
+    ) -> bagent_core::Result<Option<ActOutcome>> {
+        match action {
+            Action::OpenTab { .. } | Action::SwitchTab { .. } | Action::CloseTab { .. } => Ok(None),
+            a => self.current().await?.act_holding(a, hold).await,
+        }
     }
 
     async fn describe(&self, target: Option<&Target>) -> bagent_core::Result<Option<Element>> {

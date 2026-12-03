@@ -243,6 +243,7 @@ mod tests {
             submits: false,
             in_form: false,
             search: false,
+            new_tab: false,
             origin: None,
             missing: vec![],
         }

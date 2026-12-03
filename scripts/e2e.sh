@@ -101,9 +101,9 @@ unset BAGENT_CONFIG_DIR BAGENT_DATA_DIR BAGENT_RUNTIME_DIR
 # ---- end bagent CLI scenarios ----------------------------------------------------------
 
 # ---- learned approvals (ADR 0013) --------------------------------------------------------
-# Publishing twice on the editor: the first time both "Publish" (opens a preview) and "Publish
-# now" (POSTs the story) ask; then the preview button is known to only change the page, and only
-# "Publish now" asks, saying what it sent. A stub dialog approves and logs each question.
+# Publishing twice on the editor: "Publish" (opens a preview) runs unasked because it sends
+# nothing (ADR 0014), and "Publish now" asks when it POSTs the story, both times; the second
+# time it says what it sent. A stub dialog approves and logs each question.
 l=$(mktemp -d /tmp/bgl.XXXXXX)
 mkdir -p "$l/c" "$l/d" "$l/r" "$l/bin"
 for d in osascript zenity; do
@@ -134,7 +134,7 @@ publish() { # one publish on a fresh editor tab; prints how many questions it to
 (
   export PATH="$l/bin:$PATH" BAGENT_CONFIG_DIR="$l/c" BAGENT_DATA_DIR="$l/d" BAGENT_RUNTIME_DIR="$l/r"
   first=$(publish); second=$(publish)
-  [ "$first" = 2 ] && [ "$second" = 1 ] || { echo "e2e.sh: learned approvals asked $first then $second times (want 2 then 1)" >&2; exit 1; }
+  [ "$first" = 1 ] && [ "$second" = 1 ] || { echo "e2e.sh: learned approvals asked $first then $second times (want 1 then 1)" >&2; exit 1; }
   "$bagent" --json learned list | grep -q '"kind":"commits"' || { echo "e2e.sh: Publish now was not learned as commits" >&2; exit 1; }
 )
 echo "→ learned approvals ok"

@@ -165,3 +165,38 @@ async fn wait_idle_on_a_never_quiet_page_continues_within_the_cap() {
     assert!(took <= Duration::from_millis(3500), "{took:?}");
     assert!(out.note.unwrap().contains("network still busy"));
 }
+
+#[tokio::test]
+#[ignore = "needs Chrome"]
+async fn a_long_ms_wait_ends_once_the_page_is_idle() {
+    let env = open().await;
+    env.go("ats/").await;
+    let t = Instant::now();
+    env.b
+        .act(&Action::Wait {
+            cond: WaitCond::Ms(6000),
+        })
+        .await
+        .unwrap();
+    let took = t.elapsed();
+    assert!(took < Duration::from_millis(2000), "{took:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome"]
+async fn a_long_ms_wait_on_a_busy_page_never_runs_longer_than_asked() {
+    let env = open().await;
+    env.go("busy/").await;
+    let t = Instant::now();
+    env.b
+        .act(&Action::Wait {
+            cond: WaitCond::Ms(2000),
+        })
+        .await
+        .unwrap();
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_millis(2600),
+        "{took:?}"
+    );
+}

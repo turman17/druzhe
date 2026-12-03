@@ -9,15 +9,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bagent_cdp::{CdpTransport, Event};
 use bagent_core::{
-    ActOutcome, Action, Browser, Effects, Element, Error, Locator, Postcondition, Result, Snapshot,
-    SnapshotOpts, Target, WaitCond,
+    ActOutcome, Action, Browser, Effects, Element, Error, Hold, Locator, Postcondition, Result,
+    Snapshot, SnapshotOpts, Target, WaitCond,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
-use crate::act::{self, ContextCache, Frames, Oopif};
+use crate::act::{self, ContextCache, Frames, Held, Holding, Oopif};
 use crate::effects;
 use crate::overlay::{self, Overlay};
 use crate::page::Page;
@@ -29,6 +29,8 @@ pub const READ_MAX_CHARS: usize = 20_000;
 /// Default limit for `Wait { Until }` and `Wait { Idle }`.
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const UNTIL_POLL: Duration = Duration::from_millis(100);
+/// Longest `Ms` wait that sleeps its full length; longer ones end when the page is idle.
+const SHORT_PAUSE_MS: u64 = 1000;
 
 const AUTO_ATTACH: &str = "Target.setAutoAttach";
 
@@ -365,8 +367,19 @@ impl CdpBrowser {
         cond: &WaitCond,
     ) -> Result<Option<String>> {
         match cond {
-            WaitCond::Ms(ms) => {
+            // A short pause is kept as asked (animations). A long one is a guess at how long the
+            // page takes, so it ends once the page is idle; it never runs longer than asked.
+            WaitCond::Ms(ms) if *ms <= SHORT_PAUSE_MS => {
                 sleep(Duration::from_millis(*ms)).await;
+                Ok(None)
+            }
+            WaitCond::Ms(ms) => {
+                act::wait_idle(
+                    self.cdp.as_ref(),
+                    self.top.as_deref(),
+                    Duration::from_millis(*ms),
+                )
+                .await?;
                 Ok(None)
             }
             WaitCond::Load => {
@@ -482,6 +495,98 @@ impl CdpBrowser {
         Ok(v.as_str().unwrap_or_default().to_string())
     }
 
+    /// `act`, holding what it sends for `hold` when given (`Browser::act_holding`).
+    /// `Ok(None)`: requests could not be intercepted, nothing ran.
+    async fn act_with(
+        &self,
+        action: &Action,
+        hold: Option<&dyn Hold>,
+    ) -> Result<Option<ActOutcome>> {
+        let mut st = self.state.lock().await;
+        let frames = self.frames(&mut st);
+        let cdp = self.cdp.as_ref();
+        let (frame_id, before) = act::top_frame(cdp, self.top.as_deref()).await?;
+        let mut events = cdp.events();
+        let mut requests = cdp.events();
+        let mut sessions = vec![frames.top.clone()];
+        sessions.extend(frames.oopifs.keys().cloned().map(Some));
+        let top = self.top.as_deref();
+        let mut holding = match hold {
+            Some(hold) => {
+                let paused = cdp.events();
+                let Ok(h) = Holding::start(self.cdp.clone(), sessions.clone()).await else {
+                    return Ok(None);
+                };
+                let mut paused = paused;
+                if let Err(e) = hold.starting() {
+                    h.finish(&mut paused).await?;
+                    return Err(e);
+                }
+                Some((h, paused, hold))
+            }
+            None => None,
+        };
+        // Requests the action sends are its observed effects.
+        cdp.send(top, "Network.enable", json!({})).await?;
+        let mut quiet = holding.as_ref().map(|(h, _, _)| h.quiet());
+        let work = async {
+            let r = self.run(&mut st, &frames, action).await;
+            if r.is_err() || matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
+                return r;
+            }
+            loop {
+                // The page acts on the user's answer (a held post, then a redirect): settle
+                // after it, and again if a question opened while settling.
+                if let Some(q) = &mut quiet {
+                    q.wait().await;
+                }
+                let r = act::settle(cdp, &mut events, top, &frame_id, &before).await;
+                let asked = match &mut quiet {
+                    Some(q) => q.wait().await,
+                    None => false,
+                };
+                if !asked {
+                    return r;
+                }
+            }
+        };
+        let work = async {
+            match &mut holding {
+                Some((h, paused, hold)) => h.run(*hold, paused, work).await,
+                None => work.await,
+            }
+        };
+        let (r, mutations) = effects::collect_while(&mut requests, &sessions, work).await;
+        let held = match holding {
+            Some((h, mut paused, _)) => Some(h.finish(&mut paused).await),
+            None => None,
+        };
+        let _ = cdp.send(top, "Network.disable", json!({})).await;
+        // Released whatever failed, settle included.
+        self.release(&frames).await;
+        match held {
+            Some(Err(e)) => return Err(e),
+            Some(Ok(Held::Denied(asked))) => {
+                return Err(Error::Denied(format!(
+                    "user denied {asked}: the click ran, nothing was sent"
+                )));
+            }
+            _ => {}
+        }
+        let note = r?;
+        let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
+        let navigated = after != before;
+        Ok(Some(ActOutcome {
+            effects: Effects {
+                mutations,
+                navigated,
+            },
+            url: self.url_now().await?,
+            navigated,
+            note,
+        }))
+    }
+
     async fn release(&self, frames: &Frames) {
         let mut sessions = vec![frames.top.as_deref()];
         sessions.extend(frames.oopifs.keys().map(|s| Some(s.as_str())));
@@ -498,40 +603,29 @@ impl Browser for CdpBrowser {
     }
 
     async fn act(&self, action: &Action) -> Result<ActOutcome> {
-        let mut st = self.state.lock().await;
-        let frames = self.frames(&mut st);
-        let cdp = self.cdp.as_ref();
-        let (frame_id, before) = act::top_frame(cdp, self.top.as_deref()).await?;
-        let mut events = cdp.events();
-        let mut requests = cdp.events();
-        let mut sessions = vec![frames.top.clone()];
-        sessions.extend(frames.oopifs.keys().cloned().map(Some));
-        let top = self.top.as_deref();
-        // Requests the action sends are its observed effects.
-        cdp.send(top, "Network.enable", json!({})).await?;
-        let work = async {
-            let r = self.run(&mut st, &frames, action).await;
-            if r.is_ok() && !matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
-                return act::settle(cdp, &mut events, top, &frame_id, &before).await;
-            }
-            r
-        };
-        let (r, mutations) = effects::collect_while(&mut requests, &sessions, work).await;
-        let _ = cdp.send(top, "Network.disable", json!({})).await;
-        // Released whatever failed, settle included.
-        self.release(&frames).await;
-        let note = r?;
-        let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
-        let navigated = after != before;
-        Ok(ActOutcome {
-            effects: Effects {
-                mutations,
-                navigated,
-            },
-            url: self.url_now().await?,
-            navigated,
-            note,
-        })
+        self.act_with(action, None)
+            .await?
+            .ok_or_else(|| Error::Other("the action did not run".into()))
+    }
+
+    /// Holds only clicks: a key press or typed newline that submits stays asked before. A
+    /// page under a service worker may send through it, out of this page's interception.
+    async fn act_holding(&self, action: &Action, hold: &dyn Hold) -> Result<Option<ActOutcome>> {
+        if !matches!(action, Action::Click { .. }) {
+            return Ok(None);
+        }
+        let sw = self
+            .cdp
+            .send(
+                self.top.as_deref(),
+                "Runtime.evaluate",
+                json!({"expression": "!!navigator.serviceWorker?.controller", "returnByValue": true}),
+            )
+            .await?;
+        if sw["result"]["value"].as_bool() != Some(false) {
+            return Ok(None);
+        }
+        self.act_with(action, Some(hold)).await
     }
 
     /// Resolves the target the way `act` will, then reads the live node.
@@ -770,7 +864,11 @@ mod tests {
     /// The extension relay: the tab root takes commands without a session id and rejects any
     /// other; one button (backend id 5) at quad (10..30, 10..20).
     fn relay_page() -> Arc<Fake> {
-        Arc::new(Fake::new(|s, m, p| {
+        Arc::new(Fake::new(relay))
+    }
+
+    fn relay(s: Option<&str>, m: &str, p: &serde_json::Value) -> Result<serde_json::Value> {
+        {
             if s.is_some() {
                 return Err(Error::Transport(format!("no such session for {m}")));
             }
@@ -796,7 +894,78 @@ mod tests {
                 "DOM.getNodeForLocation" => Ok(json!({"backendNodeId": 5})),
                 _ => Ok(json!({})),
             }
+        }
+    }
+
+    /// `relay_page`, with a service worker controlling the page or not.
+    fn relay_page_sw(sw: bool) -> Arc<Fake> {
+        Arc::new(Fake::new(move |s, m, p| {
+            if m == "Runtime.evaluate" && p["expression"] == "!!navigator.serviceWorker?.controller"
+            {
+                return Ok(json!({"result": {"value": sw}}));
+            }
+            relay(s, m, p)
         }))
+    }
+
+    struct Deny;
+
+    #[async_trait]
+    impl Hold for Deny {
+        async fn approve(&self, _: &str, _: &str) -> Result<bagent_core::Decision> {
+            Ok(bagent_core::Decision::Deny)
+        }
+    }
+
+    #[tokio::test]
+    async fn only_clicks_on_pages_without_a_service_worker_are_held() {
+        let f = relay_page_sw(true);
+        let b = CdpBrowser::attach(f.clone(), None).await.unwrap();
+        b.snapshot(&SnapshotOpts::default()).await.unwrap();
+        let press = Action::Press {
+            key: "Enter".into(),
+        };
+        assert!(b.act_holding(&press, &Deny).await.unwrap().is_none());
+        let click = Action::Click {
+            target: Ref(1).into(),
+        };
+        assert!(b.act_holding(&click, &Deny).await.unwrap().is_none());
+        assert!(f.calls("Input.dispatchKeyEvent").is_empty());
+        assert!(f.calls("Input.dispatchMouseEvent").is_empty());
+        assert!(f.calls("Fetch.enable").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_denied_click_runs_and_sends_nothing() {
+        let f = relay_page_sw(false);
+        let b = CdpBrowser::attach(f.clone(), None).await.unwrap();
+        b.snapshot(&SnapshotOpts::default()).await.unwrap();
+        let tx = f.events.clone();
+        let fk = f.clone();
+        tokio::spawn(async move {
+            while fk.calls("Input.dispatchMouseEvent").len() < 3 {
+                sleep(Duration::from_millis(2)).await;
+            }
+            let _ = tx.send(Event {
+                session_id: None,
+                method: "Fetch.requestPaused".into(),
+                params: json!({"requestId": "p1", "resourceType": "Fetch",
+                               "request": {"method": "POST", "url": "https://a.test/publish"}}),
+            });
+        });
+        let click = Action::Click {
+            target: Ref(1).into(),
+        };
+        let e = b.act_holding(&click, &Deny).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Denied(m) if m.contains("POST https://a.test/publish") && m.contains("nothing was sent")),
+            "{e:?}"
+        );
+        assert_eq!(f.calls("Input.dispatchMouseEvent").len(), 3);
+        assert_eq!(f.calls("Fetch.failRequest").len(), 1);
+        assert!(f.calls("Fetch.continueRequest").is_empty());
+        assert_eq!(f.calls("Fetch.disable").len(), 1);
+        assert_eq!(f.calls("Network.disable").len(), 1);
     }
 
     #[tokio::test]

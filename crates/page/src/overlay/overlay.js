@@ -5,8 +5,8 @@
   const KEY = '__bagentOverlay';
   if (globalThis[KEY]) return;
   // Glide time grows with distance so the eye can follow it, within these bounds.
-  const GLIDE_MIN = 250;
-  const GLIDE_MAX = 700;
+  const GLIDE_MIN = 120;
+  const GLIDE_MAX = 320;
   // After the last action the glow and caption fade and the cursor dims, so an idle tab looks
   // calm while still showing where Druzhe is.
   const IDLE_MS = 2000;
@@ -129,7 +129,7 @@
         s.glide = 0;
         return 0;
       }
-      const ms = Math.round(Math.min(GLIDE_MAX, Math.max(GLIDE_MIN, GLIDE_MIN + dist * 0.6)));
+      const ms = Math.round(Math.min(GLIDE_MAX, Math.max(GLIDE_MIN, GLIDE_MIN + dist * 0.25)));
       cursor.style.transitionDuration = `${ms}ms, 400ms`;
       cursor.classList.add('gliding');
       clearTimeout(s.glideEnd);

@@ -85,6 +85,7 @@ async fn initialize_list_tools_and_call() {
         [
             "act",
             "attach",
+            "batch",
             "flow_heal",
             "flow_list",
             "flow_run",
@@ -173,7 +174,8 @@ async fn snapshot_act_and_save_against_chrome() {
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
     // Over http: the guard refuses `data:` and other non-http(s) URLs.
     let page = serve_html(
-        "<title>t</title><form onsubmit='document.title=\"sent\";return false'>\
+        "<title>t</title><form onsubmit='fetch(\"/\",{method:\"POST\",body:\"n\"})\
+         .finally(()=>document.title=\"sent\");return false'>\
          <label>Name <input name=n></label><button>Submit</button></form>",
     )
     .await;
@@ -199,7 +201,7 @@ async fn snapshot_act_and_save_against_chrome() {
     assert_eq!(
         approver.asked.load(Ordering::SeqCst),
         1,
-        "submit asks the user"
+        "submit asks the user when it sends data"
     );
 
     let r = call(

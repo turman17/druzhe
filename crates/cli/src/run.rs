@@ -14,7 +14,7 @@ use bagent_agent::{
     Agent, AgentOpts, Metrics, Model, Router, RunReport, RunStatus, Screenshot, Task, unix_now,
 };
 use bagent_core::{
-    ActOutcome, Action, Browser, Postcondition, Snapshot, SnapshotOpts, Target, Tier,
+    ActOutcome, Action, Browser, Hold, Postcondition, Snapshot, SnapshotOpts, Target, Tier,
 };
 use bagent_guard::{OriginAllowlist, Vault, wrap_untrusted};
 use bagent_llm::{
@@ -297,14 +297,9 @@ struct MeteredBrowser {
     events: Option<Events>,
 }
 
-#[async_trait]
-impl Browser for MeteredBrowser {
-    async fn snapshot(&self, opts: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
-        self.inner.snapshot(opts).await
-    }
-
-    async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
-        let out = self.inner.act(action).await?;
+impl MeteredBrowser {
+    /// Streams the `step` event for an action that ran.
+    fn step(&self, action: &Action) {
         let event = {
             let mut m = lock(&self.meter);
             m.acts += 1;
@@ -337,6 +332,30 @@ impl Browser for MeteredBrowser {
         };
         if let Some(tx) = &self.events {
             let _ = tx.send(event);
+        }
+    }
+}
+
+#[async_trait]
+impl Browser for MeteredBrowser {
+    async fn snapshot(&self, opts: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
+        self.inner.snapshot(opts).await
+    }
+
+    async fn act(&self, action: &Action) -> bagent_core::Result<ActOutcome> {
+        let out = self.inner.act(action).await?;
+        self.step(action);
+        Ok(out)
+    }
+
+    async fn act_holding(
+        &self,
+        action: &Action,
+        hold: &dyn Hold,
+    ) -> bagent_core::Result<Option<ActOutcome>> {
+        let out = self.inner.act_holding(action, hold).await?;
+        if out.is_some() {
+            self.step(action);
         }
         Ok(out)
     }

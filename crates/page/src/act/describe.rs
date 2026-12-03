@@ -42,7 +42,9 @@ const FACTS: &str = r#"function() {
       if (missing.length >= 10) break;
     }
   }
-  return {tag: t, submits, in_form: !!form, search, text: String(raw).trim(), missing};
+  const target = submits ? (this.getAttribute('formtarget') || form.getAttribute('target') || '') : '';
+  const new_tab = !['', '_self', '_top', '_parent'].includes(target.toLowerCase());
+  return {tag: t, submits, in_form: !!form, search, new_tab, text: String(raw).trim(), missing};
 }"#;
 
 /// Follows focus into same-origin frames and shadow roots; an `<iframe>` it can't enter
@@ -125,6 +127,7 @@ pub async fn describe_node(
         submits: b("submits"),
         in_form: b("in_form"),
         search: b("search"),
+        new_tab: b("new_tab"),
         missing: f["missing"]
             .as_array()
             .map(|a| {

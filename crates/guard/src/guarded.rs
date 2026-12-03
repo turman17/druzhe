@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bagent_core::relay::Remember;
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, MAY_HAVE_RUN,
-    Postcondition, Result, Snapshot, SnapshotOpts, Target,
+    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Hold,
+    MAY_HAVE_RUN, Postcondition, Result, Snapshot, SnapshotOpts, Target,
 };
 use url::Url;
 
@@ -499,6 +499,47 @@ impl Guarded {
             Rule::Commits(last) => Some(format!("last time this sent {last}")),
             Rule::Unknown => classified(),
         };
+        // An unknown element the classifier flags runs at once; only the data it sends is
+        // asked about (ADR 0014), so a GET filter form runs and a POST is held. A submit
+        // into another tab stays asked first: that tab is out of this page's reach.
+        let hold = match (&ask, action, &rule) {
+            (Some(reason), Action::Click { .. }, Rule::Unknown)
+                if !replay_approved && !el.as_ref().is_some_and(|e| e.submits && e.new_tab) =>
+            {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
+        if let Some(classified) = hold {
+            let learned = self.learned_text(sig.as_ref(), &rule);
+            let asker = Asker {
+                g: self,
+                summary: summary(action, el.as_ref()),
+                origin: &page_origin,
+                action,
+                attempt: (
+                    decision.clone(),
+                    format!("{classified}; runs, and asks before it sends data"),
+                ),
+                sig: sig.as_ref(),
+                learned,
+                asked: Mutex::new(None),
+            };
+            if let Some(r) = self
+                .act_held(
+                    &asker,
+                    &page_origin,
+                    action,
+                    resolved.expose(),
+                    decision.clone(),
+                )
+                .await
+            {
+                return r;
+            }
+            // This browser can't hold requests; nothing ran: ask first.
+        }
+
         let mut gated = None;
         if replay_approved {
             decision = AuditDecision::Approved;
@@ -566,6 +607,68 @@ impl Guarded {
         }
     }
 
+    /// Runs a click whose data is held for `asker`; `None` when the browser can't hold
+    /// (nothing ran). `decision` is the profile-key approval so far.
+    async fn act_held(
+        &self,
+        asker: &Asker<'_>,
+        origin: &str,
+        action: &Action,
+        resolved: &Action,
+        decision: AuditDecision,
+    ) -> Option<Result<(ActOutcome, Option<String>)>> {
+        if let Err(e) = self.check_cancel() {
+            self.log(origin, action, AuditDecision::Blocked, Some(e.to_string()));
+            return Some(Err(e));
+        }
+        let why = &asker.attempt.1;
+        let out = match self.inner.act_holding(resolved, asker).await {
+            Ok(None) => return None,
+            Ok(Some(o)) => Ok(o),
+            Err(e) => Err(e),
+        };
+        let asked = lock(&asker.asked).take();
+        let gated = match &asked {
+            Some((Decision::Approve, reason)) => Some(reason.clone()),
+            _ => None,
+        };
+        Some(match (out, asked) {
+            (Err(_), Some((Decision::Deny, reason))) => {
+                self.log(origin, action, AuditDecision::Denied, Some(reason));
+                Err(Error::Denied(format!(
+                    "user denied: {}: the click ran, nothing was sent",
+                    wrap_untrusted("confirmation", &asker.summary)
+                )))
+            }
+            (Ok(o), _) => {
+                let (d, reason) = match &gated {
+                    Some(r) => (AuditDecision::Approved, r.clone()),
+                    None => (decision, format!("{why}; sent none")),
+                };
+                self.log(origin, action, d, Some(reason));
+                if let Some(sig) = asker.sig
+                    && let Err(e) = self.guard.effects.observe(sig, &o.effects)
+                {
+                    tracing::warn!("learned approvals: {e}");
+                }
+                Ok((o, gated))
+            }
+            (Err(e), _) => {
+                self.log(origin, action, decision, Some(format!("failed: {e}")));
+                match e {
+                    Error::Refused(_) => Err(e),
+                    // Approved data may have gone out: never retry it.
+                    e if gated.is_some() => Err(Error::Denied(format!(
+                        "{MAY_HAVE_RUN} ({}); check the page before doing anything else, do \
+                         not retry it",
+                        error_kind(&e)
+                    ))),
+                    e => Err(e),
+                }
+            }
+        })
+    }
+
     /// `e` with vault values replaced by their placeholders.
     fn mask_err(&self, e: Error) -> Error {
         let m = |s: String| self.guard.vault.mask(&s);
@@ -613,6 +716,46 @@ impl Guarded {
             run_id: self.run_id.clone(),
             task_id: self.task_id.clone(),
         }
+    }
+}
+
+/// Asks the user when a held click is about to send data, with the prompt the guard would
+/// have shown before it, its reason naming the request.
+struct Asker<'a> {
+    g: &'a Guarded,
+    summary: String,
+    origin: &'a str,
+    action: &'a Action,
+    /// The attempt's audit decision and reason.
+    attempt: (AuditDecision, String),
+    sig: Option<&'a Sig>,
+    learned: Option<String>,
+    /// The answer and its reason, once asked.
+    asked: Mutex<Option<(Decision, String)>>,
+}
+
+#[async_trait]
+impl Hold for Asker<'_> {
+    /// Nothing runs unaudited.
+    fn starting(&self) -> Result<()> {
+        let (d, why) = &self.attempt;
+        self.g
+            .audit_line(self.origin, self.action, d.clone(), Some(why.clone()), true)
+    }
+    async fn approve(&self, method: &str, url: &str) -> Result<Decision> {
+        let host = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(String::from))
+            .unwrap_or_else(|| origin(url));
+        let reason = format!("this click sends {method} to {host}");
+        let mut req = self
+            .g
+            .request(self.summary.clone(), self.origin, &reason, self.action);
+        req.learned.clone_from(&self.learned);
+        let (d, remember) = self.g.ask_remembering(&req).await?;
+        self.g.remember(self.sig, remember);
+        *lock(&self.asked) = Some((d, reason));
+        Ok(d)
     }
 }
 
@@ -851,6 +994,9 @@ mod tests {
         challenge: AtomicBool,
         /// Data-changing requests an act on a target (by `key`) sends.
         sends: HashMap<String, Vec<String>>,
+        /// Holds what a click sends (`act_holding`), counting the held acts.
+        holds: bool,
+        held: AtomicUsize,
     }
 
     fn key(t: &Target) -> String {
@@ -910,6 +1056,27 @@ mod tests {
                 navigated: false,
                 note: None,
             })
+        }
+        /// Asks `hold` about the first request the click sends; denied, it sends nothing.
+        async fn act_holding(&self, a: &Action, hold: &dyn Hold) -> Result<Option<ActOutcome>> {
+            if !self.holds {
+                return Ok(None);
+            }
+            hold.starting()?;
+            self.held.fetch_add(1, Ordering::SeqCst);
+            if let Some(first) = a
+                .target()
+                .and_then(|t| self.sends.get(&key(t)))
+                .and_then(|s| s.first())
+            {
+                let (method, path) = first.split_once(' ').unwrap();
+                let url = format!("{}{path}", origin(&lock(&self.url)));
+                if hold.approve(method, &url).await? == Decision::Deny {
+                    lock(&self.acts).push(a.clone());
+                    return Err(Error::Denied(format!("user denied {first}")));
+                }
+            }
+            self.act(a).await.map(Some)
         }
         async fn describe(&self, t: Option<&Target>) -> Result<Option<Element>> {
             match t {
@@ -1449,6 +1616,91 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert_eq!(l[0]["attempt"], true);
         assert_eq!(l[0]["decision"], "approved");
+    }
+
+    fn holding(name: &str, d: Decision) -> Env {
+        let mut p = page("https://shop.test/cart");
+        p.holds = true;
+        env_with(name, d, p, |g| g)
+    }
+
+    #[tokio::test]
+    async fn a_held_click_that_sends_nothing_runs_unasked_and_is_learned() {
+        let e = holding("held-nothing", Decision::Deny);
+        let (_, confirmed) = e.g.act_confirmed(&click(Ref(2))).await.unwrap();
+        assert!(!confirmed);
+        assert_eq!(asked(&e), 0);
+        assert_eq!(e.page.held.load(Ordering::SeqCst), 1);
+        let l = lines(&e.audit);
+        assert_eq!(l[0]["attempt"], true);
+        assert_eq!(l[1]["decision"], "allowed");
+        // Learned as only changing the page: the next click is not held or asked either.
+        e.g.act(&click(Ref(2))).await.unwrap();
+        assert_eq!(e.page.held.load(Ordering::SeqCst), 1);
+        assert_eq!(asked(&e), 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_click_asks_when_it_sends_data() {
+        let e = holding("held-approve", Decision::Approve);
+        let (out, confirmed) =
+            e.g.act_confirmed(&click(Locator::css("#delete")))
+                .await
+                .unwrap();
+        assert!(confirmed);
+        assert_eq!(out.effects.mutations, ["POST /orders/1/delete"]);
+        let req = lock(&e.confirm.2)[0].clone();
+        assert_eq!(req.reason, "this click sends POST to shop.test");
+        assert_eq!(req.summary, r#"click button "Delete order""#);
+        assert_eq!(req.learned.as_deref(), Some(FIRST_TIME));
+        assert_eq!(lines(&e.audit).last().unwrap()["decision"], "approved");
+        // Learned as sending data: asked first from now on.
+        e.g.act(&click(Locator::css("#delete"))).await.unwrap();
+        assert_eq!(e.page.held.load(Ordering::SeqCst), 1);
+        assert_eq!(asked(&e), 2);
+    }
+
+    #[tokio::test]
+    async fn a_denied_held_click_ran_and_sent_nothing() {
+        let e = holding("held-deny", Decision::Deny);
+        let err = e.g.act(&click(Locator::css("#delete"))).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Denied(m) if m.starts_with("user denied: ") && m.ends_with("the click ran, nothing was sent")),
+            "{err}"
+        );
+        assert!(e.g.user_denied());
+        assert_eq!(lock(&e.page.acts).len(), 1);
+        assert_eq!(lines(&e.audit).last().unwrap()["decision"], "denied");
+    }
+
+    #[tokio::test]
+    async fn a_same_tab_submit_is_held_and_a_new_tab_submit_or_key_asks_first() {
+        let mut p = page("https://shop.test/cart");
+        p.holds = true;
+        let mut submit = el("button", "Place order");
+        submit.submits = true;
+        submit.in_form = true;
+        let mut popup = submit.clone();
+        popup.new_tab = true;
+        p.elements.insert("#submit".into(), submit.clone());
+        p.elements.insert("#popup".into(), popup);
+        p.focus = Some(submit);
+        let e = env_with("held-submit", Decision::Deny, p, |g| g);
+        // Same tab: it runs held; the fake sends nothing, so nobody is asked.
+        e.g.act(&click(Locator::css("#submit"))).await.unwrap();
+        assert_eq!(e.page.held.load(Ordering::SeqCst), 1);
+        assert_eq!(asked(&e), 0);
+        // Into another tab, or by key: asked before, and denied, so nothing runs.
+        assert!(e.g.act(&click(Locator::css("#popup"))).await.is_err());
+        assert!(
+            e.g.act(&Action::Press {
+                key: "Enter".into()
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(asked(&e), 2);
+        assert_eq!(e.page.held.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

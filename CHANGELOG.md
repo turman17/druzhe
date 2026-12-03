@@ -7,6 +7,16 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 The first v1 build. Not released yet.
 
 ### Added
+- Druzhe asks when a click sends data, not before it: the click runs, and the first request that
+  would change something (POST, PUT, PATCH, DELETE) is held until you approve; denied, nothing is
+  sent. Buttons that only change the page (a "Publish" that opens a preview, "Apply filters")
+  no longer ask. Key presses, submits into a new tab and service-worker pages still ask first.
+- Bench matrix: `scripts/bench_hosts.py` runs hard fixture tasks (shop, late table, wizard,
+  editor, two-tab compare) through Claude, Codex, Gemini (agy) and a Claude in Chrome baseline,
+  with tokens, cost, time and checks per run.
+- Faster runs: the MCP tool `batch` runs several acts (fill, fill, click) in one host turn and returns
+  one diff; `tab_open` and `navigate` take `read: true` to open, settle and return the page text in
+  one call; a `wait` over 1 s ends as soon as the page is idle; the cursor glides in 120-320 ms.
 - CAPTCHA handover: when a page shows a CAPTCHA or another human check, Druzhe brings the tab to the
   front, notifies you (Chrome notification, amber icon, popup "Needs you", dashboard banner, or a system
   notification without the extension), waits while the cursor breathes, and continues by itself once you

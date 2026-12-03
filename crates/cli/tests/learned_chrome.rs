@@ -141,7 +141,7 @@ async fn draft(svc: &Service, base: &str) {
 
 #[tokio::test]
 #[ignore = "needs Chrome (CHROME_PATH)"]
-async fn publish_is_asked_once_and_publish_now_until_always_allowed() {
+async fn the_preview_runs_unasked_and_publish_now_asks_until_always_allowed() {
     let base = base_url().await;
     let bin = find_chrome().expect("no Chrome found; set CHROME_PATH");
     let chrome = Chrome::launch(&bin, true).await.unwrap();
@@ -182,7 +182,8 @@ async fn publish_is_asked_once_and_publish_now_until_always_allowed() {
             .collect::<Vec<_>>()
     };
 
-    // First publish: both buttons are new, so both are asked about.
+    // First publish: both buttons are new. The preview runs at once and sends nothing, so
+    // only "Publish now" is asked about, when it sends the story (ADR 0014).
     draft(&svc, &base).await;
     let out = act(&svc, click("#publish-now")).await;
     assert_eq!(
@@ -192,10 +193,7 @@ async fn publish_is_asked_once_and_publish_now_until_always_allowed() {
     let first = "first time: Druzhe will learn what this does".to_string();
     assert_eq!(
         asked(),
-        vec![
-            ("click button \"Publish\"".into(), first.clone()),
-            ("click button \"Publish now\"".into(), first),
-        ]
+        vec![("click button \"Publish now\"".into(), first)]
     );
 
     // Second publish: the preview is known to only change the page; "Publish now" asks with
@@ -204,21 +202,21 @@ async fn publish_is_asked_once_and_publish_now_until_always_allowed() {
     draft(&svc, &base).await;
     act(&svc, click("#publish-now")).await;
     let a = asked();
-    assert_eq!(a.len(), 3, "{a:?}");
+    assert_eq!(a.len(), 2, "{a:?}");
     assert_eq!(
-        a[2],
+        a[1],
         (
             "click button \"Publish now\"".into(),
             "last time it sent POST /editor/publish".into()
         )
     );
-    let reason = user.asked.lock().unwrap()[2].reason.clone();
+    let reason = user.asked.lock().unwrap()[1].reason.clone();
     assert_eq!(reason, "last time this sent POST /editor/publish");
 
     // Third publish: nothing is asked.
     draft(&svc, &base).await;
     act(&svc, click("#publish-now")).await;
-    assert_eq!(asked().len(), 3);
+    assert_eq!(asked().len(), 2);
     let learned = ok(&svc, Command::LearnedList).await;
     let list = learned["learned"].as_array().unwrap();
     assert_eq!(list.len(), 2, "{learned}");

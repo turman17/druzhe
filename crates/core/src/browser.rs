@@ -66,6 +66,9 @@ pub struct Element {
     pub in_form: bool,
     /// A search field: `type=search`, or inside a `role=search` landmark.
     pub search: bool,
+    /// A submit whose form opens its result in another tab or window (`target`).
+    #[serde(default)]
+    pub new_tab: bool,
     /// Origin of the document the element is in (an iframe's own), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -83,6 +86,13 @@ pub trait Browser: Send + Sync {
     /// An unguarded browser never asks.
     async fn act_confirmed(&self, action: &Action) -> Result<(ActOutcome, bool)> {
         Ok((self.act(action).await?, false))
+    }
+    /// `act` for a click whose effects are unknown: it runs at once, and the first request it
+    /// sends that may change data (not GET, HEAD, OPTIONS or a ping) waits for `hold`. On a
+    /// deny nothing is sent and the act fails with `Error::Denied`. `Ok(None)` when this
+    /// browser can't hold requests (nothing ran): the caller asks before acting instead.
+    async fn act_holding(&self, _action: &Action, _hold: &dyn Hold) -> Result<Option<ActOutcome>> {
+        Ok(None)
     }
     /// The element `target` resolves to right now, or the focused element when `None`.
     /// `Ok(None)` means it cannot be told (callers fail closed); an error means the target
@@ -122,6 +132,17 @@ pub struct ConfirmRequest {
 pub enum Decision {
     Approve,
     Deny,
+}
+
+/// What [`Browser::act_holding`] reports to while it acts.
+#[async_trait]
+pub trait Hold: Send + Sync {
+    /// Called once requests are held, just before the action runs; an error stops it unrun.
+    fn starting(&self) -> Result<()> {
+        Ok(())
+    }
+    /// The action is about to send `method` to `url`; the request waits for the answer.
+    async fn approve(&self, method: &str, url: &str) -> Result<Decision>;
 }
 
 /// Out-of-band confirmation (elicitation, dialog, tty). Implementations must never let a

@@ -275,7 +275,7 @@ async fn overlay_on_ats_form() {
     );
 
     // A move across the page glides, and the glide grows with distance; the cursor floats.
-    assert!(st["glide"].as_u64().unwrap() >= 250, "{st}");
+    assert!(st["glide"].as_u64().unwrap() >= 120, "{st}");
     assert_eq!(st["floating"], true, "{st}");
 
     // Waiting for the user: the cursor breathes and the caption stays; then it ends.
