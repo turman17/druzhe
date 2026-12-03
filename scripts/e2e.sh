@@ -154,6 +154,10 @@ else
   npm --prefix extension ci --silent && npm --prefix extension run build --silent >/dev/null
   x=$(mktemp -d /tmp/bgx.XXXXXX)
   mkdir -p "$x/c" "$x/d" "$x/r"
+  # Chrome starts the native host itself; macOS privacy blocks it from launching a binary
+  # under ~/Documents (dyld hangs opening it), so the host runs from a copy here.
+  cp "$bagent" "$x/bagent"
+  bagent="$x/bagent"
   printf '[chrome]\nmode = "extension"\n' >"$x/c/config.toml"
   export BAGENT_CONFIG_DIR="$x/c" BAGENT_DATA_DIR="$x/d" BAGENT_RUNTIME_DIR="$x/r"
   "$bagent" setup --user-data-dir "$x/profile" >/dev/null

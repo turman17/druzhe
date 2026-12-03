@@ -138,10 +138,10 @@ fn mock(name: &str) -> Value {
 
 /// Same object keys as the mock, recursively (first element of arrays). Optional keys and
 /// opaque values (core `action`/`flow`, the `var_defaults` map) are skipped; nulls match anything.
-/// `learned` (a confirmation's learned-approval line) and a flow's `schedule` are new and may
-/// be missing from the mock.
+/// `learned` (a confirmation's learned-approval line), `sending` (what a held click would
+/// send, absent when asked before acting) and a flow's `schedule` may be missing on either side.
 fn same_shape(actual: &Value, mock: &Value, at: &str) {
-    const OPTIONAL: [&str; 4] = ["error", "restart_required", "learned", "schedule"];
+    const OPTIONAL: [&str; 5] = ["error", "restart_required", "learned", "sending", "schedule"];
     const OPAQUE: [&str; 3] = ["action", "flow", "var_defaults"];
     match (actual, mock) {
         (Value::Object(a), Value::Object(m)) => {
