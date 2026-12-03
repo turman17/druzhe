@@ -88,6 +88,9 @@ pub enum RelayMsg {
         keys: Vec<String>,
         /// Unix ms after which the request counts as denied.
         expires_at: u64,
+        /// What the held click would send (see `ConfirmRequest::sending`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sending: Option<crate::Sending>,
     },
     /// Daemon -> extension: request `id` was answered elsewhere, timed out or was withdrawn.
     ConfirmCancel {
@@ -116,6 +119,44 @@ pub enum RelayMsg {
     AttentionClear {
         id: u64,
     },
+    /// Daemon -> extension: one step of the current task ran (for the side panel).
+    RunStep {
+        /// The task, e.g. `act:mcp-3` or `flow:apply`.
+        task_id: String,
+        /// Readable step, e.g. `click "Publish"`.
+        summary: String,
+        /// `ok`, `denied`, `failed` or `held` (waiting for approval).
+        status: String,
+        tab_id: Option<i64>,
+        ts_ms: u64,
+    },
+    /// Daemon -> extension: the task is over (the host stopped calling, or the flow ended).
+    RunRecap {
+        task_id: String,
+        /// One line on what was done.
+        title: String,
+        steps: u32,
+        wall_ms: u64,
+        /// Host tokens and cost when known (standalone runs, flows: 0 model calls).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+        /// Saved flow name, if the steps were saved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<String>,
+        /// Local path of a GIF of the run, if recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gif: Option<String>,
+    },
+    /// Extension -> daemon: the user takes over a tab (`on: true`) or hands it back. While
+    /// taken over, acts on that tab return "paused: the user is driving".
+    Takeover {
+        tab_id: i64,
+        on: bool,
+    },
+    /// Extension -> daemon: stop the current task (side panel or the page dock's Stop).
+    Stop,
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
     Pong,
@@ -193,6 +234,18 @@ pub struct CdpError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The extension's fixture (its parser tests run on it) is the shared contract: every
+    /// line must parse here too.
+    #[test]
+    fn every_extension_fixture_message_parses() {
+        let all: Vec<Value> =
+            serde_json::from_str(include_str!("../../../extension/test/fixtures/relay.json"))
+                .unwrap();
+        for m in all {
+            serde_json::from_value::<RelayMsg>(m.clone()).unwrap_or_else(|e| panic!("{m}: {e}"));
+        }
+    }
 
     fn rt(msg: RelayMsg, wire: Value) {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
@@ -283,6 +336,7 @@ mod tests {
                 reason: "publishes".into(),
                 keys: vec!["{{profile.email}}".into()],
                 expires_at: 1_796_000_000_000,
+                sending: None,
             },
             json!({"type": "confirm_ask", "id": 3, "summary": "click \"Publish now\"",
                    "origin": "https://x.test", "reason": "publishes",

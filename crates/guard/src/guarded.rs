@@ -715,6 +715,7 @@ impl Guarded {
             action: action.clone(),
             run_id: self.run_id.clone(),
             task_id: self.task_id.clone(),
+            sending: None,
         }
     }
 }
@@ -1725,6 +1726,7 @@ mod tests {
             action: click(Locator::css("#delete")),
             run_id: None,
             task_id: String::new(),
+            sending: None,
         };
         assert_eq!(
             Confirm::confirm(&e.g, &req).await.unwrap(),
@@ -1757,6 +1759,7 @@ mod tests {
             action: click(Ref(2)),
             run_id: None,
             task_id: String::new(),
+            sending: None,
         };
         assert_eq!(Confirm::confirm(&e.g, &req).await.unwrap(), Decision::Deny);
         assert!(e.g.user_denied());
@@ -2136,6 +2139,7 @@ mod tests {
             action: action.clone(),
             run_id: None,
             task_id: String::new(),
+            sending: None,
         };
         // The preview button: approved from memory, not asked, and allowed when it runs.
         assert_eq!(g.confirm(&step(&publish)).await.unwrap(), Decision::Approve);

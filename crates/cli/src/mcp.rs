@@ -1751,6 +1751,7 @@ mod tests {
             },
             run_id: None,
             task_id: "t".into(),
+            sending: None,
         };
         let t = elicit_text(&req);
         assert_eq!(t.lines().count(), 2, "{t}");

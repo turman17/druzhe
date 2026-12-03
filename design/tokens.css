@@ -1,0 +1,40 @@
+/* Druzhe brand tokens: the one source for the page overlay, the extension and the dashboard.
+   Deep teal is Druzhe (calm, trustworthy, nothing like Claude's orange); amber means "needs you"
+   (an approval or a human check). Copy, don't import: the overlay inlines these values, the
+   extension and webui keep their own token files and take the brand names from here. */
+
+:root {
+  /* Teal ramp: 600 is the brand fill, 400/300 for text and rings on dark, 50/100 tints. */
+  --druzhe-teal-50:  #F0FDFA;
+  --druzhe-teal-100: #CCFBF1;
+  --druzhe-teal-300: #5EEAD4;
+  --druzhe-teal-400: #2DD4BF;
+  --druzhe-teal-500: #14B8A6;
+  --druzhe-teal-600: #0F766E;
+  --druzhe-teal-700: #115E59;
+  --druzhe-teal-900: #0B2F2C;
+
+  /* Needs you: approvals waiting, CAPTCHA handover. */
+  --druzhe-amber-400: #FBBF24;
+  --druzhe-amber-600: #D97706;
+
+  /* Ink for the dock and cards on any page. */
+  --druzhe-ink:      #0B1514;
+  --druzhe-ink-2:    #13211F;
+  --druzhe-paper:    #F7FBFA;
+  --druzhe-line:     rgba(45, 212, 191, 0.28);
+
+  /* Semantic. */
+  --druzhe-ok:     #10B981;
+  --druzhe-danger: #EF4444;
+
+  /* Accent aliases every surface uses. */
+  --druzhe-accent:       var(--druzhe-teal-600);
+  --druzhe-accent-hover: var(--druzhe-teal-700);
+  --druzhe-accent-text:  var(--druzhe-teal-400);
+  --druzhe-needs-you:    var(--druzhe-amber-600);
+
+  --druzhe-radius: 14px;
+  --druzhe-shadow: 0 8px 28px rgba(11, 21, 20, 0.28), 0 1px 3px rgba(11, 21, 20, 0.2);
+  --druzhe-font: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+}

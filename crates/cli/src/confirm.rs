@@ -227,6 +227,7 @@ fn ask_msg(id: u64, req: &ConfirmRequest, expires_at: u64) -> RelayMsg {
         },
         keys: profile_keys(&req.action),
         expires_at,
+        sending: None,
     }
 }
 
@@ -279,6 +280,7 @@ mod tests {
             },
             run_id: None,
             task_id: "act".into(),
+            sending: None,
         }
     }
 

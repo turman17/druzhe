@@ -35,11 +35,26 @@ export type RelayMsg =
       reason: string;
       keys?: string[];
       expires_at: number;
+      sending?: Sending;
     }
   | { type: "confirm_cancel"; id: number }
   | { type: "confirm_answer"; id: number; approve: boolean; remember?: "allow" | "ask" }
   | { type: "attention"; id: number; kind: string; tab_id: number | null; site: string; message: string }
   | { type: "attention_clear"; id: number }
+  | { type: "run_step"; task_id: string; summary: string; status: string; tab_id: number | null; ts_ms: number }
+  | {
+      type: "run_recap";
+      task_id: string;
+      title: string;
+      steps: number;
+      wall_ms: number;
+      tokens?: number;
+      cost_usd?: number;
+      flow?: string;
+      gif?: string;
+    }
+  | { type: "takeover"; tab_id: number; on: boolean }
+  | { type: "stop" }
   | { type: "ping" }
   | { type: "pong" }
   | { type: "detach"; tab_id?: number }
@@ -53,6 +68,14 @@ export type RelayMsg =
   | { type: "cdp"; tab_id?: number; session_id?: string; id: number; method: string; params: unknown }
   | { type: "cdp_result"; id: number; result?: unknown; error?: CdpError }
   | { type: "cdp_event"; tab_id?: number; session_id?: string; method: string; params: unknown };
+
+/** A held request the user is asked about: page data, shown as text only. */
+export interface Sending {
+  method: string;
+  url: string;
+  fields?: { name: string; value: string }[];
+  truncated: boolean;
+}
 
 type Obj = Record<string, unknown>;
 
@@ -74,6 +97,22 @@ function optInt(o: Obj, k: string): number | undefined {
 
 function optStr(o: Obj, k: string): string | undefined {
   return o[k] == null ? undefined : str(o, k);
+}
+
+function sending(v: unknown): Sending {
+  const o = obj(v, "sending must be an object");
+  const fields = o.fields == null ? undefined : Array.isArray(o.fields)
+    ? o.fields.map((f) => {
+        const x = obj(f, "field must be an object");
+        return { name: str(x, "name"), value: str(x, "value") };
+      })
+    : fail("fields must be an array");
+  return {
+    method: str(o, "method"),
+    url: str(o, "url"),
+    ...(fields !== undefined && fields.length > 0 && { fields }),
+    truncated: o.truncated === true,
+  };
 }
 
 function obj(v: unknown, what: string): Obj {
@@ -145,6 +184,7 @@ export function parseObj(value: unknown): RelayMsg {
         reason: str(o, "reason"),
         ...(keys !== undefined && keys.length > 0 && { keys }),
         expires_at: int(o, "expires_at"),
+        ...(o.sending != null && { sending: sending(o.sending) }),
       };
     }
     case "confirm_cancel":
@@ -170,6 +210,36 @@ export function parseObj(value: unknown): RelayMsg {
       };
     case "attention_clear":
       return { type: "attention_clear", id: int(o, "id") };
+    case "run_step":
+      return {
+        type: "run_step",
+        task_id: str(o, "task_id"),
+        summary: str(o, "summary"),
+        status: str(o, "status"),
+        tab_id: o.tab_id == null ? null : int(o, "tab_id"),
+        ts_ms: int(o, "ts_ms"),
+      };
+    case "run_recap": {
+      const tokens = optInt(o, "tokens");
+      const cost = o.cost_usd == null ? undefined : typeof o.cost_usd === "number" ? o.cost_usd : fail("cost_usd must be a number");
+      const flow = optStr(o, "flow");
+      const gif = optStr(o, "gif");
+      return {
+        type: "run_recap",
+        task_id: str(o, "task_id"),
+        title: str(o, "title"),
+        steps: int(o, "steps"),
+        wall_ms: int(o, "wall_ms"),
+        ...(tokens !== undefined && { tokens }),
+        ...(cost !== undefined && { cost_usd: cost }),
+        ...(flow !== undefined && { flow }),
+        ...(gif !== undefined && { gif }),
+      };
+    }
+    case "takeover":
+      return { type: "takeover", tab_id: int(o, "tab_id"), on: typeof o.on === "boolean" ? o.on : fail("on must be a boolean") };
+    case "stop":
+      return { type: "stop" };
     case "ping":
       return { type: "ping" };
     case "pong":

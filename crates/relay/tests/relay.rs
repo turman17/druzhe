@@ -578,6 +578,7 @@ fn ask(id: u64) -> bagent_core::relay::RelayMsg {
         reason: "publishes".into(),
         keys: vec!["{{profile.email}}".into()],
         expires_at: 1_796_000_000_000,
+        sending: None,
     }
 }
 

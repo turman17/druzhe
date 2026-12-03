@@ -647,6 +647,7 @@ mod tests {
             },
             run_id: run_id.map(String::from),
             task_id: task_id.into(),
+            sending: None,
         }
     }
 

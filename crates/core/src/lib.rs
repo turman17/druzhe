@@ -11,7 +11,8 @@ mod snapshot;
 
 pub use action::{Action, Locator, Postcondition, Target, WaitCond};
 pub use browser::{
-    ActOutcome, Browser, Confirm, ConfirmRequest, Decision, Effects, Element, Hold, SnapshotOpts,
+    ActOutcome, Browser, Confirm, ConfirmRequest, Decision, Effects, Element, Field, Hold, Sending,
+    SnapshotOpts,
 };
 pub use error::{Error, MAY_HAVE_RUN, Result};
 pub use flow::{Flow, Step, Tier};

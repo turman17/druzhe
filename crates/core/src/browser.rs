@@ -125,6 +125,32 @@ pub struct ConfirmRequest {
     /// `last time it sent POST /stories`, or that this is the first time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned: Option<String>,
+    /// What a held click is about to send, readable for the prompt; `None` when asked before
+    /// acting (nothing is known to be sent yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending: Option<Sending>,
+}
+
+/// A held request, shown to the user before it is sent. Built from page data: untrusted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sending {
+    /// e.g. `POST`.
+    pub method: String,
+    /// Scheme, host and path; no query string.
+    pub url: String,
+    /// Readable fields of the body, in order: profile values masked as `{{profile.key}}`,
+    /// secrets (password/token-like names) as `(hidden)`, long values shortened, files by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Field>,
+    /// More fields or body than shown.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Field {
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +242,7 @@ mod tests {
             action: a.clone(),
             run_id: None,
             task_id: "t".into(),
+            sending: None,
         };
         assert_eq!(block_on(c.confirm(&req)).unwrap(), Decision::Deny);
     }

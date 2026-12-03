@@ -704,6 +704,7 @@ async fn a_withdrawn_confirmation_leaves_the_list_and_cannot_be_approved() {
                 },
                 run_id: None,
                 task_id: "t".into(),
+                sending: None,
             })
             .await
     });

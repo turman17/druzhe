@@ -233,6 +233,7 @@ mod tests {
             },
             run_id: Some("run-1".into()),
             task_id: "flow:apply".into(),
+            sending: None,
         }
     }
 

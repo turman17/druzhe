@@ -351,6 +351,7 @@ impl<'a> Replayer<'a> {
                 action: action.clone(),
                 run_id: None,
                 task_id: String::new(),
+                sending: None,
             };
             if self.confirm.confirm(&req).await? == Decision::Deny {
                 return Ok(StepResult::Denied);
