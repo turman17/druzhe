@@ -1,14 +1,17 @@
-//! Activity overlay: a glowing viewport border, an agent cursor that glides to each target and
-//! ripples on click, a target highlight and a caption chip with the step. It lives in an isolated
-//! world (`overlay.js`), re-injected into every new document, under an aria-hidden,
-//! pointer-events:none host, so snapshots, page scripts and click hit-tests do not see it.
-//! Everything here is best effort: an overlay failure never fails an action.
+//! Activity overlay: a companion dock in a corner (status, step, Stop), an agent cursor that
+//! glides to each target with a short comet trail and ripples on click, and a soft ring on the
+//! target. It lives in an isolated world (`overlay.js`), re-injected into every new document,
+//! under an aria-hidden, pointer-events:none host, so snapshots and page scripts do not see it;
+//! the dock moves off each target before the click's hit-test. The dock's Stop calls a binding
+//! that exists only in that world ([`DockStops`]). Everything here is best effort: an overlay
+//! failure never fails an action.
 
 use std::time::Duration;
 
-use bagent_cdp::CdpTransport;
+use bagent_cdp::{CdpTransport, Event};
 use bagent_core::{Action, Result, Target};
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use tokio::time::sleep;
 
 use crate::act::{Frames, frame_offset, top_frame};
@@ -18,6 +21,8 @@ use crate::resolve::ResolvedNode;
 /// Name of the isolated world the overlay runs in.
 pub const WORLD: &str = "bagent-overlay";
 const SCRIPT: &str = include_str!("overlay.js");
+/// The binding the dock's Stop calls, added to the overlay world only.
+pub const STOP_BINDING: &str = "__druzheStop";
 const CAPTION_NAME_MAX: usize = 40;
 
 /// The overlay while it is on: the id of its per-document script.
@@ -29,6 +34,13 @@ pub struct Overlay {
 impl Overlay {
     /// Injects the overlay into the current document of `top` and every document it loads next.
     pub async fn enable(cdp: &dyn CdpTransport, top: Option<&str>) -> Result<Self> {
+        // Before the script, so the first document's dock can already stop.
+        cdp.send(
+            top,
+            "Runtime.addBinding",
+            json!({"name": STOP_BINDING, "executionContextName": WORLD}),
+        )
+        .await?;
         let r = cdp
             .send(
                 top,
@@ -52,6 +64,12 @@ impl Overlay {
         )
         .await?;
         run(cdp, top, "__bagentOverlay.remove()").await?;
+        cdp.send(
+            top,
+            "Runtime.removeBinding",
+            json!({ "name": STOP_BINDING }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -91,6 +109,40 @@ impl Overlay {
     pub async fn waiting(&self, cdp: &dyn CdpTransport, top: Option<&str>, caption: Option<&str>) {
         let op = format!("__bagentOverlay.waiting({})", json!(caption.unwrap_or("")));
         let _ = run(cdp, top, &op).await;
+    }
+}
+
+/// Presses of the dock's Stop on one page. Only the overlay world has the binding, so a page
+/// script can't call it.
+pub struct DockStops {
+    events: broadcast::Receiver<Event>,
+    top: Option<String>,
+}
+
+impl DockStops {
+    pub fn new(cdp: &dyn CdpTransport, top: Option<&str>) -> Self {
+        Self {
+            events: cdp.events(),
+            top: top.map(str::to_string),
+        }
+    }
+
+    /// Waits for the next press; false once the transport is gone.
+    pub async fn next(&mut self) -> bool {
+        loop {
+            match self.events.recv().await {
+                Ok(e) => {
+                    if e.method == "Runtime.bindingCalled"
+                        && e.params["name"] == STOP_BINDING
+                        && e.session_id == self.top
+                    {
+                        return true;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
     }
 }
 
@@ -283,11 +335,33 @@ mod tests {
             (&json!("TOP"), &json!(WORLD))
         );
         assert_eq!(overlay_log(&f).len(), 1);
+        let bind = &f.calls("Runtime.addBinding")[0].1;
+        assert_eq!(
+            (&bind["name"], &bind["executionContextName"]),
+            (&json!(STOP_BINDING), &json!(WORLD))
+        );
 
         o.disable(f.as_ref(), Some("T")).await.unwrap();
+        assert_eq!(f.calls("Runtime.removeBinding")[0].1["name"], STOP_BINDING);
         let rm = &f.calls("Page.removeScriptToEvaluateOnNewDocument")[0].1;
         assert_eq!(rm["identifier"], "S7");
         assert!(overlay_log(&f).last().unwrap().contains(".remove()"));
+    }
+
+    #[tokio::test]
+    async fn dock_stops_are_the_binding_on_this_page_only() {
+        let f = page();
+        let mut stops = DockStops::new(f.as_ref(), Some("T"));
+        let ev = |session: &str, name: &str| Event {
+            session_id: Some(session.into()),
+            method: "Runtime.bindingCalled".into(),
+            params: json!({"name": name, "payload": "stop", "executionContextId": 9}),
+        };
+        f.events.send(ev("OTHER", STOP_BINDING)).unwrap();
+        f.events.send(ev("T", "somethingElse")).unwrap();
+        f.events.send(ev("T", STOP_BINDING)).unwrap();
+        assert!(stops.next().await);
+        assert!(stops.events.is_empty());
     }
 
     #[tokio::test]

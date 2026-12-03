@@ -182,7 +182,8 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1.0
 }
 
-/// The cursor points at the target's center, and no box marks the element.
+/// The cursor points at the target's center, a ring surrounds it, the dock is off it and
+/// nothing frames the page.
 fn assert_points_at(state: &Value, (x, y, w, h): (f64, f64, f64, f64)) {
     let c = &state["cursor"];
     let got = |k: &str| c[k].as_f64().unwrap_or(f64::NAN);
@@ -190,7 +191,19 @@ fn assert_points_at(state: &Value, (x, y, w, h): (f64, f64, f64, f64)) {
         close(got("x"), (x + w / 2.0).round()) && close(got("y"), (y + h / 2.0).round()),
         "cursor {c} vs target center of ({x}, {y}, {w}, {h})"
     );
-    assert!(state.get("box").is_none(), "{state}");
+    let r = &state["ring"];
+    let n = |k: &str| r[k].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        n("x") < x && n("y") < y && n("x") + n("w") > x + w && n("y") + n("h") > y + h,
+        "ring {r} around ({x}, {y}, {w}, {h})"
+    );
+    let d = &state["dock"]["rect"];
+    let n = |k: &str| d[k].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        n("x") > x + w || n("x") + n("w") < x || n("y") > y + h || n("y") + n("h") < y,
+        "dock {d} over ({x}, {y}, {w}, {h})"
+    );
+    assert_eq!(state["frame"], false, "{state}");
     assert_eq!(state["working"], true, "{state}");
 }
 
@@ -226,6 +239,18 @@ async fn overlay_on_ats_form() {
         "{st} in {w}x{h}"
     );
     assert_eq!(st["floating"], true, "{st}");
+    // The dock waits in the bottom-right corner, teal, with a Stop the page can't call.
+    let d = &st["dock"];
+    assert_eq!(d["status"], "Druzhe", "{st}");
+    assert_eq!(d["stop"], true, "{st}");
+    assert_eq!(d["color"], "rgb(45, 212, 191)", "{st}");
+    let r = &d["rect"];
+    assert!(
+        r["x"].as_f64().unwrap() > w / 2.0 && r["y"].as_f64().unwrap() > h / 2.0,
+        "{st}"
+    );
+    assert_eq!(st["frame"], false, "{st}");
+    assert_eq!(e.eval("typeof __druzheStop").await, "undefined");
 
     // fill: highlight on the field, caption names the field, never the value.
     let first = Locator {
@@ -239,6 +264,7 @@ async fn overlay_on_ats_form() {
     .await;
     let st = e.overlay().await;
     assert_eq!(st["caption"], "Typing in First Name *");
+    assert_eq!(st["dock"]["status"], "Druzhe · working", "{st}");
     assert_points_at(&st, e.rect("#first_name").await);
     e.act(Action::Fill {
         target: css("#email"),
@@ -274,8 +300,10 @@ async fn overlay_on_ats_form() {
         "Ada"
     );
 
-    // A move across the page glides, and the glide grows with distance; the cursor floats.
+    // A move across the page glides, and the glide grows with distance, with a comet trail;
+    // the cursor floats.
     assert!(st["glide"].as_u64().unwrap() >= 120, "{st}");
+    assert_eq!(st["trail"], 4, "{st}");
     assert_eq!(st["floating"], true, "{st}");
 
     // Waiting for the user: the cursor breathes and the caption stays; then it ends.
@@ -287,8 +315,50 @@ async fn overlay_on_ats_form() {
         (json!(true), json!("Waiting for you: solve the check")),
         "{w}"
     );
+    assert_eq!(w["dock"]["status"], "Druzhe · needs you", "{w}");
+    assert_eq!(w["dock"]["color"], "rgb(251, 191, 36)", "{w}");
     e.b.overlay_waiting(None).await;
     assert_eq!(e.overlay().await["waiting"], false);
+
+    // A target in the dock's corner: the dock moves off it first, so the click lands.
+    e.eval(
+        "(() => { const b = document.createElement('button'); b.id = 'corner'; \
+         b.textContent = 'Corner'; b.style.cssText = 'position:fixed;right:20px;bottom:20px'; \
+         b.onclick = () => { b.dataset.hit = '1'; }; document.body.appendChild(b); })()",
+    )
+    .await;
+    e.act(Action::Click {
+        target: css("#corner"),
+    })
+    .await;
+    assert_points_at(&e.overlay().await, e.rect("#corner").await);
+    assert_eq!(
+        e.eval("document.querySelector('#corner').dataset.hit")
+            .await,
+        "1"
+    );
+
+    // Stop: the page's own events never reach it; a real click does.
+    let mut stops = e.b.dock_stops();
+    e.eval(
+        "document.querySelector('bagent-overlay').dispatchEvent(new MouseEvent('click', \
+         {bubbles: true}))",
+    )
+    .await;
+    let at = e.overlay().await["dock"]["stopAt"].clone();
+    for kind in ["mousePressed", "mouseReleased"] {
+        e.send(
+            "Input.dispatchMouseEvent",
+            json!({"type": kind, "x": at["x"], "y": at["y"], "button": "left", "clickCount": 1}),
+        )
+        .await;
+    }
+    tokio::time::timeout(WAIT, stops.next())
+        .await
+        .expect("the dock's Stop reached the daemon");
+    let st = e.overlay().await;
+    assert_eq!(st["stops"], 1, "{st}");
+    assert_eq!(st["dock"]["status"], "Druzhe · stopping", "{st}");
 
     // reduced motion: the cursor jumps, so there is no glide to wait for.
     e.send(
@@ -302,14 +372,16 @@ async fn overlay_on_ats_form() {
     .await;
     let st = e.overlay().await;
     assert_eq!(st["glide"], 0, "{st}");
+    assert_eq!(st["trail"], 0, "{st}");
     assert_eq!(st["floating"], false, "{st}");
     assert_points_at(&st, e.rect("#phone").await);
 
-    // idle: the glow and the caption fade out on their own.
+    // idle: the ring and the step fade out on their own.
     tokio::time::sleep(Duration::from_millis(2600)).await;
     let st = e.overlay().await;
     assert_eq!(st["working"], false, "{st}");
     assert_eq!(st["caption"], "", "{st}");
+    assert_eq!(st["ring"], Value::Null, "{st}");
 
     // survives navigation, and the new document's snapshot is unaffected.
     e.go("ats/confirmation.html").await;
