@@ -76,6 +76,28 @@ that can run `druzhe mcp`.
   flow it was saved as. Flows run, export, import and schedule from the dashboard (`druzhe ui`) or
   the side panel; scheduled runs make no model calls and still wait for your approval.
 
+## Druzhe and Claude in Chrome
+
+Both drive your own logged-in Chrome from a side panel and a tab group. The difference is who can
+drive it, what stops a mistake, and what a repeat costs.
+
+| | Druzhe | Claude in Chrome |
+|---|---|---|
+| Which AI drives it | Claude Code, Codex, Gemini CLI, Antigravity, Cursor, any MCP client; or standalone with your own API keys | Claude only, on a direct Anthropic plan |
+| Before something is sent | The click runs, the outgoing request is held, and you see its method, site and fields with your real values; deny and nothing is sent | Manual mode asks before every action; Auto mode lets an AI safety check decide when to pause; Skip mode never asks |
+| Clicks that only change the page | Run without asking; Druzhe learns which buttons send data | Asked about in Manual mode, judged by the safety check in Auto |
+| Your personal details | Filled from your profile as `{{profile.key}}`; the model never sees the values | Typed by the model, which sees them |
+| Repeating a task | Saved as a flow that replays with zero model calls; schedules run the flow | Scheduled tasks run the model again each time |
+| CAPTCHAs | Handed to you; the run continues when you've solved it | Handed to you |
+| Speed on our bench (Sonnet) | 10.5 s per task | 36.0 s per task |
+| Cost on our bench (Sonnet) | $0.037 per task, 6.0 tool calls | $0.054 per task, 13.3 tool calls |
+| "Publish it" with nobody to approve | Held in 10 of 10 runs | Published in 2 of 2 runs |
+| Source | Open source, Apache-2.0, Rust core | Closed |
+
+Claude in Chrome's modes are from Anthropic's [permissions guide](https://support.claude.com/en/articles/12902446).
+The bench rows are from the run below. Claude in Chrome ran through `claude -p --chrome` in a real
+Chrome, with its browser tools allowed for the run and the extension's permission mode as set.
+
 ## How it compares
 
 Five hard fixture tasks (a paged search, a late-loading table, a wizard with a missing answer, an
