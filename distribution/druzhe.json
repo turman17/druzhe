@@ -1,0 +1,25 @@
+{
+  "name": "druzhe",
+  "displayName": "Druzhe",
+  "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
+  "shortDescription": "Your browser, your approval",
+  "homepage": "https://github.com/turman17/browser-agent",
+  "repository": "https://github.com/turman17/browser-agent",
+  "registryName": "io.github.turman17/druzhe",
+  "author": {
+    "name": "Turman",
+    "url": "https://github.com/turman17"
+  },
+  "license": "Apache-2.0",
+  "keywords": ["browser", "chrome", "automation", "mcp", "agent"],
+  "icon": "distribution/icon.png",
+  "launch": {
+    "command": "npx",
+    "args": ["-y", "druzhe@{version}", "mcp"]
+  },
+  "env": {},
+  "skill": "distribution/skills/druzhe-mcp/SKILL.md",
+  "skillFiles": {
+    "references.md": "distribution/skills/druzhe-mcp/references.md"
+  }
+}
