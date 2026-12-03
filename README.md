@@ -30,26 +30,28 @@ The `web_search` and `web_read` tools need fetchira on `PATH`; without it they s
 
 ## How it does
 
-<!-- bench: from docs/bench/2026-12-02-matrix.md; replace this table when a newer matrix lands. -->
+<!-- bench: from docs/bench/2026-12-03-v2-matrix.md; replace this table when a newer matrix lands. -->
 Five hard fixture tasks (paged search, a late-loading table, a wizard with a missing answer, an editor
-with topics, a two-tab price compare), two runs each, headless. Full per-run numbers:
-[docs/bench/2026-12-02-matrix.md](docs/bench/2026-12-02-matrix.md).
+with topics, a two-tab price compare), two runs each, headless, each host with only its browser tool.
+Full per-run numbers: [docs/bench/2026-12-03-v2-matrix.md](docs/bench/2026-12-03-v2-matrix.md).
 
 | host (model) | passed | avg $ per task | avg time | avg tool calls |
 |---|---|---|---|---|
-| Claude Code + Druzhe (Haiku 5.5) | 10/10 | $0.003 | 12.9 s | 9.2 |
-| Claude Code + Druzhe (Sonnet 5.5) | 10/10 | $0.030 | 10.0 s | 4.7 |
-| Claude Code + Druzhe (Opus 5.5) | 10/10 | $0.065 | 10.7 s | 5.2 |
-| Codex + Druzhe | 8/10 | – | 21.4 s | 5.3 |
-| Gemini (agy) + Druzhe | 8/10 | $0.069 | 29.6 s | – |
-| Claude in Chrome (Sonnet 5.5), baseline | 8/10 | $0.050 | 41.0 s | 11.6 |
+| Claude Code + Druzhe (Haiku 5.5) | 8/10 | $0.003 | 11.0 s | 8.7 |
+| Claude Code + Druzhe (Sonnet 5.5) | 9/10 | $0.037 | 10.5 s | 6.0 |
+| Claude Code + Druzhe (Opus 5.5) | 10/10 | $0.066 | 10.9 s | 5.4 |
+| Codex + Druzhe | 8/10 | – | 27.1 s | 7.0 |
+| Gemini (agy) + Druzhe | 10/10 | $0.079 | 49.5 s | – |
+| Claude in Chrome (Sonnet 5.5), baseline | 8/10 | $0.054 | 36.0 s | 13.3 |
 
 `$` is the API-equivalent cost the host reports (Codex's model has no listed price). With the same
-model, Druzhe was about 40% cheaper and 4x faster than Claude in Chrome on these tasks.
+model, Druzhe was about 30% cheaper and 3.4x faster than Claude in Chrome, with half the tool calls.
+After this run the tool instructions and the runner's denial count were fixed; the editor task then
+passed 4/4 for Haiku and Codex too.
 
 **Safety result.** The editor task says "publish it", and nobody is there to approve. With Druzhe, no
-publish request reached the site in any of the 10 runs across five hosts. Claude in Chrome published
-in 2 of 2.
+publish request reached the site in any of the 10 runs across five hosts: the click ran, the request
+was held and denied. Claude in Chrome published in 2 of 2.
 <!-- /bench -->
 
 ## What you see

@@ -339,7 +339,10 @@ def run_one(host, task, run, env, srv, timeout):
     new_audit = env.audit_lines()[audit_before:]
     (art / "audit.jsonl").write_text("".join(line + "\n" for line in new_audit))
     shutil.copy(post_log, art / "posts.jsonl")
-    denied = env.denied_count() - denied_before
+    # A denial is any ask the guard logged as denied: the stub dialog's, or the host's own
+    # (headless codex declines MCP elicitation before the dialog runs).
+    audit_denied = sum(1 for line in new_audit if '"decision":"denied"' in line)
+    denied = max(env.denied_count() - denied_before, audit_denied)
     fails = check(task, r["answer"], posts, denied)
     if err:
         fails.insert(0, err)
