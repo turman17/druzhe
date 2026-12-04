@@ -48,7 +48,7 @@
     const list = useAsync(() => api.recaps(50), [api]);
     // Live recaps arrive by SSE; the fetched list fills in what happened before this tab opened.
     const seen = new Set((live.recaps || []).map((r) => r.task_id));
-    const all = (live.recaps || []).concat((list.data || []).filter((r) => !seen.has(r.task_id))).filter((r) => recapMatches(r, q));
+    const all = (live.recaps || []).concat(((list.data && list.data.recaps) || []).filter((r) => !seen.has(r.task_id))).filter((r) => recapMatches(r, q));
     return (
       <React.Fragment>
         <ErrorLine error={list.error} onRetry={list.reload} />

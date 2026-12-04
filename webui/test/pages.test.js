@@ -67,7 +67,7 @@ test('Approvals: pending confirmations and the remembered buttons moved from Set
 });
 
 test('Activity: recaps by default, audit log with filters, one filter box', () => {
-  const api = { recaps: () => sync(fx('recaps')), audit: () => sync({ entries: fx('audit'), total: fx('audit').length }) };
+  const api = { recaps: () => sync({ recaps: fx('recaps') }), audit: () => sync({ entries: fx('audit'), total: fx('audit').length }) };
   const recaps = render(BA, 'Activity', { api });
   assert.ok(recaps.includes(fx('recaps')[0].title));
   assert.ok(recaps.includes('[aria-label=Filter]'));
@@ -76,7 +76,7 @@ test('Activity: recaps by default, audit log with filters, one filter box', () =
   assert.ok(audit.includes(`${fx('audit').length} of ${fx('audit').length}`));
   assert.ok(audit.includes('[aria-label=Kind]') && audit.includes('[aria-label=Outcome]'));
   assert.ok(audit.includes(fx('audit')[0].summary));
-  assert.ok(render(BA, 'Activity', { api: { recaps: () => sync([]) } }).includes('no finished tasks yet'));
+  assert.ok(render(BA, 'Activity', { api: { recaps: () => sync({ recaps: [] }) } }).includes('no finished tasks yet'));
 });
 
 test('Agents: the agents card plus Chrome mode and tabs', () => {

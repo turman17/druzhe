@@ -94,6 +94,13 @@
             </div>
           </Card>
 
+          <Card title="Token usage" meta="for the Overview page">
+            <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 'var(--fs-sm)' }}>
+              <input type="checkbox" checked={draft.read_agent_logs !== false} onChange={(e) => setDraft({ ...draft, read_agent_logs: e.target.checked })} />
+              Read token usage from my agents' logs (Claude Code, Codex). Only usage numbers and the first words of each request are read; nothing is stored. Off: tokens are estimated from what Druzhe sent.
+            </label>
+          </Card>
+
         </div>
       </div>
     );

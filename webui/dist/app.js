@@ -911,7 +911,7 @@
         const d = s.flows.find((x) => x.flow.id === m[1]);
         return d ? json(200, { ...d, schedule: d.schedule || null }) : err(404, 'flow not found');
       }],
-      ['GET', /^\/api\/recaps$/, (m, q) => json(200, live.recaps.slice(0, Number(q.get('limit')) || 20))],
+      ['GET', /^\/api\/recaps$/, (m, q) => json(200, { recaps: live.recaps.slice(0, Number(q.get('limit')) || 20) })],
       ['DELETE', /^\/api\/flows\/([^/]+)$/, (m) => {
         if (!s.flows.some((x) => x.flow.id === m[1])) return err(404, 'flow not found');
         s.flows = s.flows.filter((x) => x.flow.id !== m[1]);
@@ -3610,7 +3610,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     const list = useAsync(() => api.recaps(50), [api]);
     // Live recaps arrive by SSE; the fetched list fills in what happened before this tab opened.
     const seen = new Set((live.recaps || []).map(r => r.task_id));
-    const all = (live.recaps || []).concat((list.data || []).filter(r => !seen.has(r.task_id))).filter(r => recapMatches(r, q));
+    const all = (live.recaps || []).concat((list.data && list.data.recaps || []).filter(r => !seen.has(r.task_id))).filter(r => recapMatches(r, q));
     return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(ErrorLine, {
       error: list.error,
       onRetry: list.reload
@@ -4038,7 +4038,23 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
           ask_on_new_origin: e.target.checked
         })
       }))
-    }), "Ask before visiting an origin outside the list (otherwise block it)")))));
+    }), "Ask before visiting an origin outside the list (otherwise block it)"))), /*#__PURE__*/React.createElement(Card, {
+      title: "Token usage",
+      meta: "for the Overview page"
+    }, /*#__PURE__*/React.createElement("label", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        fontSize: 'var(--fs-sm)'
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      checked: draft.read_agent_logs !== false,
+      onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+        read_agent_logs: e.target.checked
+      }))
+    }), "Read token usage from my agents' logs (Claude Code, Codex). Only usage numbers and the first words of each request are read; nothing is stored. Off: tokens are estimated from what Druzhe sent."))));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
     Settings

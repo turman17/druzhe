@@ -296,7 +296,7 @@
         const d = s.flows.find((x) => x.flow.id === m[1]);
         return d ? json(200, { ...d, schedule: d.schedule || null }) : err(404, 'flow not found');
       }],
-      ['GET', /^\/api\/recaps$/, (m, q) => json(200, live.recaps.slice(0, Number(q.get('limit')) || 20))],
+      ['GET', /^\/api\/recaps$/, (m, q) => json(200, { recaps: live.recaps.slice(0, Number(q.get('limit')) || 20) })],
       ['DELETE', /^\/api\/flows\/([^/]+)$/, (m) => {
         if (!s.flows.some((x) => x.flow.id === m[1])) return err(404, 'flow not found');
         s.flows = s.flows.filter((x) => x.flow.id !== m[1]);

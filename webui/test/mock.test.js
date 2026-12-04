@@ -155,12 +155,12 @@ test('attention: null by default, served when a fixture raises one', async () =>
 
 test('recaps: newest first; a finished flow run adds one with 0 tokens', async () => {
   const api = client();
-  const list = await api.recaps();
+  const { recaps: list } = await api.recaps();
   assert.equal(list.length, fixtures.recaps.length);
   for (const r of list) has(r, ['task_id', 'title', 'steps', 'wall_ms', 'ended_at']);
   assert.ok(list.every((r, i) => !i || list[i - 1].ended_at >= r.ended_at));
   await api.runFlow('f-substack-draft', {});
-  const [top] = await api.recaps();
+  const { recaps: [top] } = await api.recaps();
   assert.equal(top.tokens, 0);
   assert.equal(top.flow, 'substack save draft');
 });

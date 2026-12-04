@@ -1,7 +1,7 @@
 {
   "name": "browser-agent-webui",
   "private": true,
-  "description": "Local dashboard for bagent ui. No dependencies: build with node, test with node:test.",
+  "description": "Local dashboard for druzhe ui. No dependencies: build with node, test with node:test.",
   "scripts": {
     "build": "node ../tools/build_webui.js",
     "test": "node --test \"test/*.test.js\""
