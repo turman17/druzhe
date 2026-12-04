@@ -2,6 +2,8 @@
 
 **A browser agent for your own Chrome that asks before anything leaves it.**
 
+[Website](https://turman17.github.io/Druzhe-website/) · [Install](https://turman17.github.io/Druzhe-website/docs/install/) · [Compare](https://turman17.github.io/Druzhe-website/compare/claude-in-chrome/) · [Changelog](CHANGELOG.md)
+
 [![Release](https://img.shields.io/github/v/release/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/releases)
 [![Downloads](https://img.shields.io/github/downloads/turman17/druzhe/total?style=flat-square&label=downloads&color=0F766E)](https://github.com/turman17/druzhe/releases)
 [![npm installs](https://img.shields.io/npm/dt/druzhe?style=flat-square&label=npm%20installs&color=0F766E)](https://www.npmjs.com/package/druzhe)
@@ -48,7 +50,10 @@ then `claude plugin install druzhe@druzhe`.
 
 **3. Add the extension to Chrome.** The Chrome Web Store listing is pending; until then run
 `npm --prefix extension ci && npm --prefix extension run build` and **Load unpacked** `extension/dist`
-from `chrome://extensions`.
+from `chrome://extensions`. The extension opens a setup page that checks for the Druzhe program:
+if it's missing it shows the install command for your system, and the page turns green by itself
+once Druzhe is installed and linked, with the agents it's connected to and what to do next. You can
+also install the extension first; the same page walks you through the rest.
 
 Restart your host app and ask it something like *"book a lakeside cabin for two this weekend, under
 $200 a night, with my details"*. The Druzhe skill tells the agent when to reach for Druzhe instead of
@@ -91,7 +96,7 @@ drive it, what stops a mistake, and what a repeat costs.
 | CAPTCHAs | Handed to you; the run continues when you've solved it | Handed to you |
 | Speed on our bench (Sonnet) | 10.5 s per task | 36.0 s per task |
 | Cost on our bench (Sonnet) | $0.037 per task, 6.0 tool calls | $0.054 per task, 13.3 tool calls |
-| "Publish it" with nobody to approve | Held in 10 of 10 runs | Published in 2 of 2 runs |
+| "Publish it" with nobody to approve | Never sent: 0 of 10 runs, five hosts | Published in 2 of 2 runs |
 | Source | Open source, Apache-2.0, Rust core | Closed |
 
 Claude in Chrome's modes are from Anthropic's [permissions guide](https://support.claude.com/en/articles/12902446).

@@ -4,14 +4,15 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
-The first release, with the v2 polish: Druzhe's own name, look and installer. Not released yet.
+## [0.1.0] - 2026-12-04
+
+The first public release: Druzhe's own name, look and installer.
 
 ### Added
 - Install in a minute: `brew install turman17/tap/druzhe`, the `install.sh` script, or
   `npx -y druzhe`; then `druzhe connect` registers the MCP server with Claude, Codex, Gemini and
-  Antigravity (one confirmation each) and installs the Chrome native host. `bagent` stays as an
-  alias. Releases are built by cargo-dist (macOS and Linux, arm64 and x86_64) and cut by
-  release-plz; plugin manifests for Claude Code, Codex, Gemini CLI and Antigravity, and an MCP
+  Antigravity (one confirmation each) and installs the Chrome native host. Releases are built by
+  cargo-dist (macOS and Linux, arm64 and x86_64) and cut by release-plz; plugin manifests for Claude Code, Codex, Gemini CLI and Antigravity, and an MCP
   Registry entry, are generated from `distribution/druzhe.json`. Nothing is published yet.
 - Approval previews: a held request shows what it would send (method, site, readable fields; profile
   values masked, passwords and tokens hidden) on the popup, side panel, dashboard and in the host.
@@ -24,6 +25,11 @@ The first release, with the v2 polish: Druzhe's own name, look and installer. No
   server and the Druzhe skill, installs the extension's native host, and shows "Connected to your
   agents" with a Disconnect per agent. `druzhe connect --yes` does the same headless; piped stdin
   still serves MCP. API: `GET /api/agents`, `POST /api/agents/connect|disconnect`.
+- The extension opens a setup page on install that knows whether the Druzhe program is there:
+  missing (install commands for your OS), installed but not linked to this extension
+  (`druzhe connect --yes`), or linked (version, connected agents, next steps). It updates by
+  itself; the popup and side panel link to it while setup is needed.
+- Chrome Web Store package and listing: screenshots from a real run, promo tile, updated text.
 - The Druzhe skill (`skills/druzhe/`): when to use Druzhe over built-in browser tools and how,
   installed into each agent's skills folder and generated into every plugin bundle.
 - README badges for releases, downloads, npm installs and stars.
@@ -53,18 +59,18 @@ The first release, with the v2 polish: Druzhe's own name, look and installer. No
 - Learned approvals: Druzhe watches what each button does (sends data to the site, navigates, or only
   changes the page) and remembers it per site. Buttons that only change the page stop asking, and buttons
   that sent data always ask, saying what they sent last time. The popup and dashboard offer "Always allow
-  on this site" and "Always ask". Settings lists remembered buttons; `bagent learned list|forget`.
+  on this site" and "Always ask". Settings lists remembered buttons; `druzhe learned list|forget`.
 - Approve from the popup: a gated action turns the Druzhe icon amber with a count, and the popup shows
   the action, site, reason and profile keys. Deny is the default (Enter); approve with Cmd/Ctrl+Enter. Every
   channel is asked at once (popup, dashboard, Claude, macOS dialog) and the first answer wins.
-- Watch Claude-driven runs on the dashboard: `bagent ui` next to a running `bagent mcp` serves the dashboard
-  from that session, and `bagent mcp` takes over an open dashboard on the same address.
+- Watch Claude-driven runs on the dashboard: `druzhe ui` next to a running `druzhe mcp` serves the dashboard
+  from that session, and `druzhe mcp` takes over an open dashboard on the same address.
 - Multi-tab flows: `tab_open`/`tab_switch`/`tab_close` are saved as `open_tab`/`switch_tab`/`close_tab`
   steps with tab aliases, and `flow_run` replays them in new tabs with no model calls.
 - Multi-tab: the agent opens its own tabs in a "Druzhe" tab group and switches between them (MCP
-  `tab_open`, `tab_switch`, `tab_close`; CLI `bagent tab open|switch|close`). Your tabs are used only
+  `tab_open`, `tab_switch`, `tab_close`; CLI `druzhe tab open|switch|close`). Your tabs are used only
   when attached from the popup or with **Any tab** on (`[chrome] any_tab` in direct mode). The popup
-  lists the tabs Druzhe can use. `bagent setup --host claude|codex|gemini` registers the MCP server.
+  lists the tabs Druzhe can use. `druzhe setup --host claude|codex|gemini` registers the MCP server.
 
 ### Fixed
 - The on-page cursor stays on when the overlay's first install races a new tab, so it glides to every
@@ -72,33 +78,35 @@ The first release, with the v2 polish: Druzhe's own name, look and installer. No
 - A click whose hit-test lands on a `::before` or `::after` element acts on its owner instead of
   failing with a TypeError.
 - An approved click on a covered element was reported as "may have run"; it is now "refused" (nothing ran).
-- After `bagent mcp` took over from the dashboard, the first call failed before the extension relinked.
+- After `druzhe mcp` took over from the dashboard, the first call failed before the extension relinked.
 - In direct mode the MCP `attach{tab}` tool could pick a user tab without `[chrome] any_tab`.
 - An attach to the tab the extension already held never answered, so the daemon timed out.
-- `bagent tabs` failed when no tab was allowed, because it attached one before listing.
+- `druzhe tabs` failed when no tab was allowed, because it attached one before listing.
 - The popup no longer hangs on a blank "Connecting" when Chrome refuses the native host.
 
 ### Changed
+- One binary, `druzhe`: the old `bagent` command is gone (smaller install), and the MCP server
+  reports itself as `druzhe`. Release builds are stripped and use thin LTO.
 - Druzhe's own look: deep teal across the dashboard, extension and page overlay, with amber for
   "needs you". The orange accent is gone.
-- The extension relay now uses Chrome native messaging (`com.druzhe.bridge`). Run `bagent setup` once, load the
+- The extension relay now uses Chrome native messaging (`com.druzhe.bridge`). Run `druzhe setup` once, load the
   extension, and it connects with no pairing. The dashboard Connection page shows Connected, Not set up
-  (with a copy button for `bagent setup`), Waiting for the extension, or Disconnected.
+  (with a copy button for `druzhe setup`), Waiting for the extension, or Disconnected.
 
 ### Removed
 - Pairing: TCP port 47321, Host/Origin checks, pairing codes, the HMAC challenge and the token file;
-  `bagent pair`/`unpair` and `POST /api/connection/pair` and `/unpair`.
+  `druzhe pair`/`unpair` and `POST /api/connection/pair` and `/unpair`.
 
 ### Added
-- Two run modes: host mode (`bagent mcp`, an MCP server for Claude Code, Claude Desktop, Codex and
-  Gemini CLI) and standalone (`bagent run`, with your own API keys).
+- Two run modes: host mode (`druzhe mcp`, an MCP server for Claude Code, Claude Desktop, Codex and
+  Gemini CLI) and standalone (`druzhe run`, with your own API keys).
 - MCP tools: tabs, attach, navigate, snapshot, act, read, wait, flow_list, flow_run, flow_heal,
   flow_save, record_start, record_stop, web_search, web_read.
 - Standalone agent: a top-tier planner, a single-action executor, a verifier, and per-tier routing
   that escalates to vision.
 - Flows in SQLite: record, zero-LLM replay, per-step heal saved as a new version, JSON export and import.
-- `bagent bench`: runs a task file N times (learn, then replay) and writes JSON and markdown cost reports.
-- Local dashboard (`bagent ui`): live run view with screencast and GIF recording, confirmations, flows,
+- `druzhe bench`: runs a task file N times (learn, then replay) and writes JSON and markdown cost reports.
+- Local dashboard (`druzhe ui`): live run view with screencast and GIF recording, confirmations, flows,
   audit log, usage, settings and connection.
 - Connection by Chrome auto-connect (`DevToolsActivePort`) or by the MV3 extension over native messaging.
 - Vault: `profile.toml` values as `{{profile.key}}` placeholders, bound to origins.

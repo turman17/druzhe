@@ -1,4 +1,4 @@
-//! `bagent run` through the daemon socket: a scripted provider learns the task on a fake
+//! `druzhe run` through the daemon socket: a scripted provider learns the task on a fake
 //! page, the second run replays the saved flow with no model calls.
 
 #[path = "run_support/mod.rs"]
@@ -177,7 +177,7 @@ async fn a_run_that_errors_still_logs_its_usage() {
 
 #[tokio::test]
 async fn an_agent_run_stops_when_cancelled() {
-    // M14: `bagent run` registers a daemon run that the dashboard's Stop can cancel.
+    // M14: `druzhe run` registers a daemon run that the dashboard's Stop can cancel.
     let script = json!([
         {"tool": "plan", "args": {"steps": ["Submit the form", "Fill the first name"]}},
         {"tool": "click", "args": {"ref": "@Submit"}},

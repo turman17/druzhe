@@ -1,4 +1,4 @@
-//! Smoke tests for `bagent mcp` over stdio with an rmcp client. The Chrome one needs Chrome
+//! Smoke tests for `druzhe mcp` over stdio with an rmcp client. The Chrome one needs Chrome
 //! for Testing: `CHROME_PATH=... cargo test -p bagent --test mcp -- --ignored`.
 
 use std::path::PathBuf;
@@ -35,7 +35,7 @@ fn chrome_config(chrome: &Chrome, extra: &str) -> String {
 }
 
 fn command(dir: &std::path::Path) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_bagent"));
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_druzhe"));
     cmd.arg("mcp")
         .env("BAGENT_CONFIG_DIR", dir.join("c"))
         .env("BAGENT_DATA_DIR", dir.join("d"))
@@ -70,7 +70,7 @@ async fn initialize_list_tools_and_call() {
     let dir = temp_dir("list");
     let c = ().serve(TokioChildProcess::new(command(&dir)).unwrap()).await.unwrap();
     let info = c.peer_info().unwrap();
-    assert_eq!(info.server_info.as_ref().unwrap().name, "bagent");
+    assert_eq!(info.server_info.as_ref().unwrap().name, "druzhe");
 
     let mut names: Vec<String> = c
         .list_all_tools()

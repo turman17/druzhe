@@ -1,10 +1,10 @@
-//! `bagent mcp`: an MCP server on stdio for host mode (ADR 0001); the host model drives.
+//! `druzhe mcp`: an MCP server on stdio for host mode (ADR 0001); the host model drives.
 //!
 //! Process model: only one process may hold the Chrome connection, so this one runs the
 //! `Service` in-process and also serves the daemon socket, and the CLI shares its connection.
 //! A plain daemon already on the socket is stopped and replaced; so is a dashboard (`bagent
 //! ui`), whose dashboard this process then serves on the same port with the same token;
-//! another MCP session there is an error. `bagent ui` later asks this process to serve the
+//! another MCP session there is an error. `druzhe ui` later asks this process to serve the
 //! dashboard (`ui_start`). In-process is what lets confirmations reach the user by MCP
 //! elicitation, offered next to the dashboard, the popup and the native dialog (first answer
 //! wins); approval is never a tool the model can call.
@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -151,6 +151,10 @@ pub struct Mcp {
     seq: Arc<AtomicU64>,
     live: Arc<Live>,
     recording: Arc<tokio::sync::Mutex<Option<Recording>>>,
+    /// This server process, in `calls.jsonl`: one id per host session.
+    call_session: Arc<str>,
+    /// The host's `clientInfo.name` from `initialize`, e.g. `claude-code`.
+    client: Arc<OnceLock<String>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -436,6 +440,8 @@ impl Mcp {
             seq: Arc::default(),
             live,
             recording: Arc::default(),
+            call_session: format!("{}-{}", std::process::id(), crate::now_ms()).into(),
+            client: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -450,6 +456,32 @@ impl Mcp {
             bail!(r.error.unwrap_or_else(|| "failed".into()));
         }
         Ok(serde_json::from_value(r.data.unwrap_or(Value::Null))?)
+    }
+
+    /// Runs a tool and appends its call line (tool, time, output size: never its arguments or
+    /// output) to `calls.jsonl`, for the dashboard's tasks and estimates.
+    async fn logged(
+        &self,
+        tool: &str,
+        work: impl Future<Output = Result<String>>,
+    ) -> Result<String, String> {
+        let ts_ms = crate::now_ms();
+        let started = std::time::Instant::now();
+        let r = to_tool(work.await);
+        let (Ok(text) | Err(text)) = &r;
+        let line = crate::overview::CallLine {
+            ts_ms,
+            session: self.call_session.to_string(),
+            client: self.client.get().cloned(),
+            tool: tool.into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            out_chars: text.chars().count() as u64,
+            ok: r.is_ok(),
+        };
+        if let Err(e) = crate::overview::append(&self.svc.paths.calls_log(), &line) {
+            tracing::warn!("call line not written: {e:#}");
+        }
+        r
     }
 
     /// Runs a tool that runs no action (so leaves no audit line) and notes how long it took,
@@ -978,7 +1010,8 @@ impl Mcp {
 impl Mcp {
     #[tool(description = "List Chrome tabs: owner (agent/user), allowed, and the current one.")]
     async fn tabs(&self) -> Result<String, String> {
-        to_tool(self.timed("tabs", self.do_tabs()).await)
+        self.logged("tabs", self.timed("tabs", self.do_tabs()))
+            .await
     }
 
     #[tool(
@@ -989,62 +1022,72 @@ impl Mcp {
             let r = self.enter_tab(Command::TabOpen { url: a.url }, true).await;
             self.settled_read(r, a.read).await
         };
-        to_tool(self.timed("tab_open", open).await)
+        self.logged("tab_open", self.timed("tab_open", open)).await
     }
 
     #[tool(description = "Make an allowed tab current (see tabs) and bring it to the front.")]
     async fn tab_switch(&self, Parameters(a): Parameters<TabIdArgs>) -> Result<String, String> {
         let switch = self.enter_tab(Command::TabSwitch { tab_id: a.tab_id }, false);
-        to_tool(self.timed("tab_switch", switch).await)
+        self.logged("tab_switch", self.timed("tab_switch", switch))
+            .await
     }
 
     #[tool(description = "Close a tab you opened with tab_open.")]
     async fn tab_close(&self, Parameters(a): Parameters<TabIdArgs>) -> Result<String, String> {
-        to_tool(self.timed("tab_close", self.do_tab_close(a.tab_id)).await)
+        self.logged(
+            "tab_close",
+            self.timed("tab_close", self.do_tab_close(a.tab_id)),
+        )
+        .await
     }
 
     #[tool(description = "Connect to Chrome and attach to a tab (default: config, active tab).")]
     async fn attach(&self, Parameters(a): Parameters<AttachArgs>) -> Result<String, String> {
-        to_tool(self.do_attach(a).await)
+        self.logged("attach", self.do_attach(a)).await
     }
 
     #[tool(
         description = "Open a URL in the attached tab. read: true waits for the page to settle and returns its text."
     )]
     async fn navigate(&self, Parameters(a): Parameters<NavigateArgs>) -> Result<String, String> {
-        let r = self.do_act(Action::Navigate { url: a.url }).await;
-        to_tool(self.settled_read(r, a.read).await)
+        let go = async {
+            let r = self.do_act(Action::Navigate { url: a.url }).await;
+            self.settled_read(r, a.read).await
+        };
+        self.logged("navigate", go).await
     }
 
     #[tool(description = "Accessibility snapshot with refs (e3) for act.")]
     async fn snapshot(&self, Parameters(a): Parameters<SnapshotArgs>) -> Result<String, String> {
-        to_tool(self.timed("snapshot", self.do_snapshot(a)).await)
+        self.logged("snapshot", self.timed("snapshot", self.do_snapshot(a)))
+            .await
     }
 
     #[tool(description = "One action on a ref, CSS or locator; returns the page diff.")]
     async fn act(&self, Parameters(a): Parameters<ActArgs>) -> Result<String, String> {
-        let r = async { self.do_act(a.to_action()?).await }.await;
-        to_tool(r)
+        self.logged("act", async { self.do_act(a.to_action()?).await })
+            .await
     }
 
     #[tool(
         description = "Several acts in one call, in order (e.g. fill fields, then click); stops at the first failure or refusal. Returns one diff. Use it for every run of steps you can predict."
     )]
     async fn batch(&self, Parameters(a): Parameters<BatchArgs>) -> Result<String, String> {
-        to_tool(self.do_batch(a.steps).await)
+        self.logged("batch", self.do_batch(a.steps)).await
     }
 
     #[tool(description = "Visible text of the page or an element.")]
     async fn read(&self, Parameters(a): Parameters<ReadArgs>) -> Result<String, String> {
-        to_tool(self.timed("read", self.do_read(a)).await)
+        self.logged("read", self.timed("read", self.do_read(a)))
+            .await
     }
 
     #[tool(
         description = "Wait for ms, load, idle, text or URL; prefer text or URL. A wait over 1000 ms ends early once the page is idle."
     )]
     async fn wait(&self, Parameters(a): Parameters<WaitArgs>) -> Result<String, String> {
-        let r = async { self.do_act(Action::Wait { cond: a.cond()? }).await }.await;
-        to_tool(r)
+        let wait = async { self.do_act(Action::Wait { cond: a.cond()? }).await };
+        self.logged("wait", wait).await
     }
 
     #[tool(
@@ -1054,41 +1097,41 @@ impl Mcp {
         &self,
         Parameters(a): Parameters<WaitForUserArgs>,
     ) -> Result<String, String> {
-        to_tool(self.do_wait_for_user(a).await)
+        self.logged("wait_for_user", self.do_wait_for_user(a)).await
     }
 
     #[tool(description = "Saved flows.")]
     async fn flow_list(&self) -> Result<String, String> {
-        to_tool(self.do_flow_list().await)
+        self.logged("flow_list", self.do_flow_list()).await
     }
 
     #[tool(
         description = "Replay a saved flow with no LLM calls; a broken step comes back as needs_heal."
     )]
     async fn flow_run(&self, Parameters(a): Parameters<FlowRunArgs>) -> Result<String, String> {
-        to_tool(self.do_flow_run(a).await)
+        self.logged("flow_run", self.do_flow_run(a)).await
     }
 
     #[tool(description = "Replace a broken flow step; saves a new version.")]
     async fn flow_heal(&self, Parameters(a): Parameters<FlowHealArgs>) -> Result<String, String> {
-        to_tool(self.do_flow_heal(a).await)
+        self.logged("flow_heal", self.do_flow_heal(a)).await
     }
 
     #[tool(description = "Save the acts recorded this session as a flow.")]
     async fn flow_save(&self, Parameters(a): Parameters<FlowSaveArgs>) -> Result<String, String> {
-        to_tool(self.do_flow_save(a).await)
+        self.logged("flow_save", self.do_flow_save(a)).await
     }
 
     #[tool(
         description = "Record the attached tab to a GIF (max 90s) until record_stop; returns the path."
     )]
     async fn record_start(&self, Parameters(a): Parameters<RecordArgs>) -> Result<String, String> {
-        to_tool(self.do_record_start(a).await)
+        self.logged("record_start", self.do_record_start(a)).await
     }
 
     #[tool(description = "Stop recording; returns the GIF path.")]
     async fn record_stop(&self) -> Result<String, String> {
-        to_tool(self.do_record_stop().await)
+        self.logged("record_stop", self.do_record_stop()).await
     }
 
     #[tool(description = "Web search (via fetchira).")]
@@ -1098,7 +1141,8 @@ impl Mcp {
             args["max_results"] = json!(n);
         }
         let source = format!("web_search: {}", a.query);
-        to_tool(self.do_web("search", args, &source).await)
+        self.logged("web_search", self.do_web("search", args, &source))
+            .await
     }
 
     #[tool(description = "Read a URL as markdown without the browser (via fetchira).")]
@@ -1108,16 +1152,26 @@ impl Mcp {
             self.svc.guard(&[])?.check_url(&a.url)?;
             self.do_web("read", json!({"url": a.url}), &a.url).await
         };
-        to_tool(r.await)
+        self.logged("web_read", r).await
     }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Mcp {
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, rmcp::ErrorData> {
+        let _ = self.client.set(request.client_info.name.clone());
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(rmcp::model::Implementation::new(
-                "bagent",
+                "druzhe",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(instructions(&self.svc.profile_keys()))
@@ -1269,14 +1323,14 @@ async fn decide(peer: &Peer<RoleServer>, t: &Ticket, timeout: Duration) -> Optio
     }
 }
 
-/// The daemon socket, and the dashboard (port, token) of a `bagent ui` taken over.
+/// The daemon socket, and the dashboard (port, token) of a `druzhe ui` taken over.
 #[derive(Debug)]
 struct Claimed {
     listener: UnixListener,
     dashboard: Option<(u16, Option<String>)>,
 }
 
-/// Takes the daemon socket: stops a plain `bagent daemon` or a dashboard (`bagent ui`)
+/// Takes the daemon socket: stops a plain `druzhe daemon` or a dashboard (`druzhe ui`)
 /// holding it and waits for it to exit (it holds the socket until then). A dashboard's port
 /// and token are read first, to serve it again from here. Refuses another MCP session (each
 /// would hold its own Chrome connection).
@@ -1305,7 +1359,7 @@ async fn claim_socket(paths: &Paths) -> Result<Claimed> {
                 dashboard = port.map(|p| (p, token));
             }
             _ => bail!(
-                "another bagent MCP session (pid {shown}) holds the Chrome connection; \
+                "another Druzhe MCP session (pid {shown}) holds the Chrome connection; \
                  only one session at a time"
             ),
         }
@@ -1313,7 +1367,7 @@ async fn claim_socket(paths: &Paths) -> Result<Claimed> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while pid.is_some_and(daemon::alive) || paths.pid_file().exists() {
             if tokio::time::Instant::now() > deadline {
-                bail!("the running bagent daemon did not stop; run `bagent stop`");
+                bail!("the running Druzhe daemon did not stop; run `druzhe stop`");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1324,7 +1378,7 @@ async fn claim_socket(paths: &Paths) -> Result<Claimed> {
     })
 }
 
-/// `bagent mcp`: serves MCP on stdio until the client disconnects.
+/// `druzhe mcp`: serves MCP on stdio until the client disconnects.
 pub async fn run(paths: Paths, config: Config) -> Result<()> {
     // stdout is the protocol; logs go to stderr, which hosts keep.
     let filter = tracing_subscriber::EnvFilter::try_from_env("BAGENT_LOG")
@@ -1485,6 +1539,38 @@ mod tests {
                 .unwrap()
                 .starts_with("act:mcp-")
         );
+    }
+
+    #[tokio::test]
+    async fn every_tool_call_leaves_a_call_line_without_its_text() {
+        let dir = temp_dir("mcp-calls");
+        let (m, _fake) = mcp_in(&dir, Decision::Deny).await;
+        let _ = m.client.set("claude-code".into());
+        m.snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+        let err = m
+            .web_read(Parameters(WebReadArgs {
+                url: "file:///etc/passwd".into(),
+            }))
+            .await
+            .unwrap_err();
+        let lines: Vec<crate::overview::CallLine> = audit_lines(&m.svc.paths.calls_log())
+            .into_iter()
+            .map(|v| serde_json::from_value(v).unwrap())
+            .collect();
+        let tools: Vec<(&str, bool)> = lines.iter().map(|c| (c.tool.as_str(), c.ok)).collect();
+        assert_eq!(tools, [("snapshot", true), ("web_read", false)]);
+        assert!(
+            lines
+                .iter()
+                .all(|c| c.client.as_deref() == Some("claude-code"))
+        );
+        assert_eq!(lines[0].session, lines[1].session);
+        assert!(lines[0].out_chars > 0);
+        assert_eq!(lines[1].out_chars, err.chars().count() as u64);
+        let body = std::fs::read_to_string(m.svc.paths.calls_log()).unwrap();
+        assert!(!body.contains("passwd"), "{body}");
     }
 
     #[tokio::test]
@@ -1668,7 +1754,7 @@ mod tests {
             data_dir: dir.join("d"),
             runtime_dir: dir.join("r"),
         };
-        // A stand-in `bagent ui` process: a child to stop, its pid file, port and token.
+        // A stand-in `druzhe ui` process: a child to stop, its pid file, port and token.
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -1694,7 +1780,7 @@ mod tests {
                     let resp = json!({"id": req["id"], "success": true, "data": data});
                     w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
                     if req["action"] == "shutdown" {
-                        // As `bagent ui` exits: its files go, then the process.
+                        // As `druzhe ui` exits: its files go, then the process.
                         drop(lines);
                         crate::ui::forget_dashboard(&p);
                         let _ = std::fs::remove_file(p.pid_file());

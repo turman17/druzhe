@@ -730,6 +730,53 @@ async fn settings_round_trip_rejects_literal_keys() {
     assert_eq!(get_ok(&e.app, "/api/settings").await, v);
 }
 
+#[tokio::test]
+async fn overview_counts_mcp_calls_and_the_toggle_is_a_setting() {
+    let e = env("ui-overview").await;
+    let (code, _) = call(&e.app, "GET", "/api/overview?period=week", None).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let empty = get_ok(&e.app, "/api/overview").await;
+    assert_eq!(empty["period"], "30d");
+    assert_eq!(empty["tiles"]["tasks"]["total"], 0);
+    assert_eq!(empty["tiles"]["approvals"]["median_answer_ms"], Value::Null);
+    assert_eq!(empty["by_day"].as_array().unwrap().len(), 30);
+    // This process has no agent env: no agent logs are read.
+    assert_eq!(empty["usage_source"], "estimate");
+    let line = crate::overview::CallLine {
+        ts_ms: now_ms() - 60_000,
+        session: "s".into(),
+        client: Some("claude-code".into()),
+        tool: "read".into(),
+        duration_ms: 500,
+        out_chars: 400,
+        ok: true,
+    };
+    crate::overview::append(&e.paths.calls_log(), &line).unwrap();
+    let v = get_ok(&e.app, "/api/overview?period=today").await;
+    let t = &v["tasks"][0];
+    assert_eq!(
+        (t["agent"].as_str(), t["tokens_in"].as_u64()),
+        (Some("Claude Code"), Some(100))
+    );
+    assert_eq!(t["estimated"], true);
+
+    assert_eq!(
+        get_ok(&e.app, "/api/settings").await["read_agent_logs"],
+        true
+    );
+    let mut body = get_ok(&e.app, "/api/settings").await;
+    body["read_agent_logs"] = json!(false);
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["read_agent_logs"], false);
+    assert!(
+        !Config::load(&e.paths.config_file())
+            .unwrap()
+            .usage
+            .read_agent_logs
+    );
+}
+
 fn press_tab(id: &str) -> crate::api::Request {
     serde_json::from_value(json!({"id": id, "action": "act",
         "step": {"action": "press", "key": "Tab"}}))
@@ -1118,7 +1165,7 @@ async fn stop_cancels_the_daemon_run_or_answers_409() {
 
 #[tokio::test]
 async fn usage_counts_every_agent_run_once_with_output_tokens() {
-    // L18: `bagent run` tasks show with their full usage; their replay's runs row (which
+    // L18: `druzhe run` tasks show with their full usage; their replay's runs row (which
     // lacks failed heal attempts) is not counted again.
     let e = env("ui-usage2").await;
     let f = flow("fill", false);
@@ -1210,7 +1257,7 @@ async fn ui_start_serves_the_dashboard_from_the_mcp_process() {
 
     // A plain daemon exits when idle: it does not serve one.
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
-    assert!(r.error.unwrap().contains("bagent stop"));
+    assert!(r.error.unwrap().contains("druzhe stop"));
 
     svc.set_mode("mcp");
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
@@ -1227,7 +1274,7 @@ async fn ui_start_serves_the_dashboard_from_the_mcp_process() {
     // Asked again: the same dashboard.
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
     assert_eq!(r.data.unwrap()["url"], url.as_str());
-    // The process's own `ask_owner` path, as `bagent ui` takes it.
+    // The process's own `ask_owner` path, as `druzhe ui` takes it.
     let got = ask_owner(&paths.socket(), 0).await.unwrap().unwrap();
     assert_eq!(got, url);
 }

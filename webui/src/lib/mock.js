@@ -54,6 +54,81 @@
     return x;
   }
 
+  const PERIOD_DAYS = { today: 0, '7d': 7, '30d': 30, all: null };
+  const DAY = 86400000;
+  const localDay = (ms) => {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  const sumBy = (xs, f) => xs.reduce((t, x) => t + f(x), 0);
+
+  // GET /api/overview built from mock/overview.json: tasks carry the extra fields the server
+  // derives elsewhere (cache tokens, answer times, replay savings); they are stripped here.
+  function overview(fx, period, nowMs) {
+    const f = fx || { tasks: [], agents: [], usage_source: 'logs' };
+    const shift = f.now_ms ? nowMs - f.now_ms : 0;
+    const at = (ms) => (ms == null ? null : ms + shift);
+    const all = (f.tasks || []).map((t) => ({ ...t, started_ms: at(t.started_ms), ended_ms: at(t.ended_ms) }));
+    const days = PERIOD_DAYS[period];
+    const fromMs = days === null
+      ? startOfDay(Math.min(nowMs, ...all.map((t) => t.started_ms)))
+      : startOfDay(nowMs - days * DAY + (days ? DAY : 0));
+    const tasks = all.filter((t) => t.started_ms >= fromMs && t.started_ms <= nowMs);
+    const count = (o) => tasks.filter((t) => t.outcome === o).length;
+    const [done, failed, stopped] = [count('done'), count('failed'), count('stopped')];
+    const agentsIn = Array.from(new Set(tasks.map((t) => t.agent)));
+    const tok = (xs) => ({
+      input: sumBy(xs, (t) => t.tokens_in), output: sumBy(xs, (t) => t.tokens_out),
+      cache_read: sumBy(xs, (t) => t.cache_read || 0), cache_write: sumBy(xs, (t) => t.cache_write || 0),
+      cost_usd: sumBy(xs, (t) => t.cost_usd),
+    });
+    const answers = tasks.flatMap((t) => t.answer_ms || []).sort((a, b) => a - b);
+    const byDay = [];
+    for (let d = fromMs; d <= nowMs; d = startOfDay(d + DAY + 3600000)) {
+      const ts = tasks.filter((t) => localDay(t.started_ms) === localDay(d));
+      byDay.push({
+        day: localDay(d), tasks: ts.length, cost_usd: sumBy(ts, (t) => t.cost_usd),
+        by_agent: Array.from(new Set(ts.map((t) => t.agent))).map((agent) => {
+          const a = ts.filter((t) => t.agent === agent);
+          return { agent, tasks: a.length, cost_usd: sumBy(a, (t) => t.cost_usd) };
+        }),
+      });
+    }
+    const sites = {};
+    for (const t of tasks) {
+      for (const site of t.sites) {
+        const r = sites[site] || (sites[site] = { site, tasks: 0, approvals: 0, denied: 0 });
+        r.tasks += 1;
+        r.approvals += t.approvals.approved + t.approvals.denied;
+        r.denied += t.approvals.denied;
+      }
+    }
+    const replays = tasks.filter((t) => t.replay);
+    return {
+      period, from_ms: fromMs, to_ms: nowMs, usage_source: f.usage_source,
+      tiles: {
+        tasks: { total: tasks.length, done, failed, stopped, success_rate: done + failed + stopped ? done / (done + failed + stopped) : 0 },
+        tokens: {
+          ...tok(tasks), estimated: f.usage_source === 'estimate' || tasks.some((t) => t.estimated),
+          by_agent: agentsIn.map((agent) => ({ agent, ...tok(tasks.filter((t) => t.agent === agent)) })).sort((a, b) => b.cost_usd - a.cost_usd),
+        },
+        approvals: {
+          asked: answers.length, approved: sumBy(tasks, (t) => t.approvals.approved), denied: sumBy(tasks, (t) => t.approvals.denied),
+          auto_allowed: sumBy(tasks, (t) => t.auto_allowed || 0), median_answer_ms: answers.length ? answers[Math.floor(answers.length / 2)] : null,
+        },
+        saved: {
+          flow_replays: replays.length, model_calls_saved: sumBy(replays, (t) => t.model_calls_saved || 0),
+          cost_saved_usd: sumBy(replays, (t) => t.cost_saved_usd || 0), browser_minutes: sumBy(tasks, (t) => t.duration_ms) / 60000,
+        },
+      },
+      by_day: byDay,
+      tasks: tasks.slice(0, 50).map(({ cache_read, cache_write, auto_allowed, answer_ms, replay, model_calls_saved, cost_saved_usd, ...t }) => t),
+      sites: Object.values(sites).sort((a, b) => b.tasks - a.tasks || a.site.localeCompare(b.site)).slice(0, 10),
+      agents: (f.agents || []).map((a) => ({ ...a, last_used_ms: at(a.last_used_ms) })),
+    };
+  }
+
   function createMockFetch(fixtures, opts) {
     const o = opts || {};
     const stepMs = o.stepMs == null ? 2600 : o.stepMs;
@@ -221,7 +296,7 @@
         const d = s.flows.find((x) => x.flow.id === m[1]);
         return d ? json(200, { ...d, schedule: d.schedule || null }) : err(404, 'flow not found');
       }],
-      ['GET', /^\/api\/recaps$/, (m, q) => json(200, live.recaps.slice(0, Number(q.get('limit')) || 20))],
+      ['GET', /^\/api\/recaps$/, (m, q) => json(200, { recaps: live.recaps.slice(0, Number(q.get('limit')) || 20) })],
       ['DELETE', /^\/api\/flows\/([^/]+)$/, (m) => {
         if (!s.flows.some((x) => x.flow.id === m[1])) return err(404, 'flow not found');
         s.flows = s.flows.filter((x) => x.flow.id !== m[1]);
@@ -232,10 +307,10 @@
         const all = view.filterAudit(s.audit || [], f);
         return json(200, { entries: all.slice(0, Number(f.limit) || 200), total: all.length });
       }],
-      ['GET', /^\/api\/usage$/, (m, q) => {
-        const days = Number(q.get('days')) || 30;
-        const u = s.usage || { by_task: [], by_day: [] };
-        return json(200, { days, by_task: u.by_task, by_day: u.by_day.slice(-days) });
+      ['GET', /^\/api\/overview$/, (m, q) => {
+        const period = q.get('period') || '7d';
+        if (!PERIOD_DAYS.hasOwnProperty(period)) return err(400, 'period must be today, 7d, 30d or all');
+        return json(200, overview(s.overview, period, Date.now()));
       }],
       ['GET', /^\/api\/settings$/, () => json(200, s.settings)],
       ['PUT', /^\/api\/settings$/, (m, q, body) => {
@@ -305,5 +380,5 @@
     };
   }
 
-  return { createMockFetch };
+  return { createMockFetch, overview };
 });

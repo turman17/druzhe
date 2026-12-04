@@ -130,18 +130,6 @@
     return t;
   }
 
-  // Share of steps that replayed with no LLM call, 0..1 (null when there were no steps).
-  function replayShare(row) {
-    const total = (row.replay_steps || 0) + (row.llm_steps || 0);
-    return total ? row.replay_steps / total : null;
-  }
-
-  function usageTotals(rows) {
-    const t = { runs: 0, llm_calls: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0, replay_steps: 0, llm_steps: 0 };
-    for (const r of rows || []) for (const k of Object.keys(t)) t[k] += r[k] || 0;
-    return t;
-  }
-
   function matchAudit(e, f) {
     if (!f) return true;
     if (f.kind && e.kind !== f.kind) return false;
@@ -313,11 +301,93 @@
     return out;
   }
 
+  // --- Overview (GET /api/overview) ---
+
+  const PERIODS = [
+    { value: 'today', label: 'Today' }, { value: '7d', label: '7 days' },
+    { value: '30d', label: '30 days' }, { value: 'all', label: 'All' },
+  ];
+
+  // Fixed color slot per agent (validated as a set; see tokens/colors.css --agent-*). Never by rank.
+  const AGENT_SLOT = { 'Claude Code': 1, Codex: 2, 'Gemini CLI': 3, Antigravity: 4, Cursor: 5, Standalone: 6 };
+  function agentColor(agent) {
+    return `var(--agent-${AGENT_SLOT[agent] || 'other'})`;
+  }
+
+  // "≈" marks a figure estimated from Druzhe's own output (chars ÷ 4) instead of the agent's logs.
+  function approx(estimated, s) {
+    return estimated ? '≈' + s : s;
+  }
+
+  function fmtPct(x) {
+    return x == null || !isFinite(x) ? '–' : Math.round(x * 100) + '%';
+  }
+
+  // Minutes -> "42 min" / "3.5 h".
+  function fmtMinutes(m) {
+    m = m || 0;
+    if (m < 60) return Math.round(m) + ' min';
+    return (m / 60).toFixed(1).replace(/\.0$/, '') + ' h';
+  }
+
+  // Unix ms -> "14:05" today, "Tue 14:05" this week, else "Nov 12".
+  function fmtWhen(ms, nowMs) {
+    if (!ms) return '–';
+    const d = new Date(ms);
+    const now = new Date(nowMs == null ? Date.now() : nowMs);
+    const p = (x) => String(x).padStart(2, '0');
+    const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    if (d.toDateString() === now.toDateString()) return hm;
+    if (now - d < 6 * 86400000) return d.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + hm;
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
+
+  // The agents that appear in a by_day series, in their fixed slot order.
+  function chartAgents(byDay) {
+    const seen = new Set();
+    for (const d of byDay || []) for (const a of d.by_agent || []) if (a.tasks || a.cost_usd) seen.add(a.agent);
+    return Array.from(seen).sort((a, b) => (AGENT_SLOT[a] || 99) - (AGENT_SLOT[b] || 99) || a.localeCompare(b));
+  }
+
+  // Stacked columns for one measure ('tasks' | 'cost_usd'): segments bottom-up in agent order, plus
+  // a "nice" axis max and three gridline values.
+  function stackDays(byDay, measure) {
+    const agents = chartAgents(byDay);
+    const cols = (byDay || []).map((d) => {
+      const by = Object.fromEntries((d.by_agent || []).map((a) => [a.agent, a[measure] || 0]));
+      const segs = agents.filter((a) => by[a]).map((a) => ({ agent: a, value: by[a] }));
+      return { day: d.day, total: d[measure] || 0, segs };
+    });
+    const top = Math.max(0, ...cols.map((c) => c.total));
+    const max = niceMax(top);
+    return { agents, cols, max, ticks: [max / 3, (2 * max) / 3, max] };
+  }
+
+  function niceMax(v) {
+    if (!(v > 0)) return 1;
+    const pow = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const m of [1, 1.5, 2, 3, 4, 5, 6, 8, 10]) if (m * pow >= v) return m * pow;
+    return 10 * pow;
+  }
+
+  // An overview with nothing in it: the page shows the first-task hint instead of zeros.
+  function overviewEmpty(o) {
+    return !o || (!o.tiles.tasks.total && !(o.tasks || []).length);
+  }
+
+  // Share of each outcome, for the Tasks tile bar.
+  function outcomeShares(t) {
+    const n = t.done + t.failed + t.stopped;
+    if (!n) return [];
+    return [['done', t.done], ['failed', t.failed], ['stopped', t.stopped]].filter(([, v]) => v).map(([k, v]) => ({ outcome: k, share: v / n, n: v }));
+  }
+
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
-    sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
+    sumTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
     agentState, agentParts, welcomeState, agentErrors,
+    PERIODS, agentColor, approx, fmtPct, fmtMinutes, fmtWhen, chartAgents, stackDays, niceMax, overviewEmpty, outcomeShares,
   };
 });

@@ -22,9 +22,32 @@ test('fixtures match the contract shapes', async () => {
   for (const f of await api.flows()) has(f, ['id', 'name', 'version', 'url_patterns', 'vars', 'step_count']);
   const st = await api.status();
   assert.equal(st.pending_confirmations, fixtures.confirmations.length);
-  const u = await api.usage(7);
-  assert.equal(u.by_day.length, 7);
   has(await api.connection(), ['mode', 'status', 'tabs', 'extension']);
+});
+
+test('overview: the contract shape for every period; 400 for an unknown one', async () => {
+  const api = client();
+  const keys = (o) => Object.keys(o).sort();
+  for (const period of ['today', '7d', '30d', 'all']) {
+    const o = await api.overview(period);
+    assert.equal(o.period, period);
+    assert.deepEqual(keys(o), ['agents', 'by_day', 'from_ms', 'period', 'sites', 'tasks', 'tiles', 'to_ms', 'usage_source']);
+    assert.deepEqual(keys(o.tiles.tokens), ['by_agent', 'cache_read', 'cache_write', 'cost_usd', 'estimated', 'input', 'output']);
+    has(o.tiles.tasks, ['total', 'done', 'failed', 'stopped', 'success_rate']);
+    has(o.tiles.approvals, ['asked', 'approved', 'denied', 'auto_allowed', 'median_answer_ms']);
+    has(o.tiles.saved, ['flow_replays', 'model_calls_saved', 'cost_saved_usd', 'browser_minutes']);
+    assert.ok(o.tasks.length <= 50 && o.sites.length <= 10);
+    for (const t of o.tasks) {
+      assert.deepEqual(keys(t), ['agent', 'approvals', 'cost_usd', 'duration_ms', 'ended_ms', 'estimated', 'flow', 'id', 'outcome', 'recap_id', 'sites', 'started_ms', 'steps', 'title', 'tokens_in', 'tokens_out']);
+      assert.ok(t.started_ms >= o.from_ms && t.started_ms <= o.to_ms);
+    }
+    assert.ok(o.tasks.every((t, i) => !i || o.tasks[i - 1].started_ms >= t.started_ms), 'newest first');
+    for (const d of o.by_day) has(d, ['day', 'tasks', 'cost_usd', 'by_agent']);
+    assert.equal(o.by_day.reduce((n, d) => n + d.tasks, 0), o.tiles.tasks.total);
+  }
+  assert.equal((await api.overview('today')).by_day.length, 1);
+  assert.equal((await api.overview('7d')).by_day.length, 7);
+  await assert.rejects(api.overview('year'), (e) => e.status === 400);
 });
 
 test('flow vars, export, import, run, delete', async () => {
@@ -132,12 +155,12 @@ test('attention: null by default, served when a fixture raises one', async () =>
 
 test('recaps: newest first; a finished flow run adds one with 0 tokens', async () => {
   const api = client();
-  const list = await api.recaps();
+  const { recaps: list } = await api.recaps();
   assert.equal(list.length, fixtures.recaps.length);
   for (const r of list) has(r, ['task_id', 'title', 'steps', 'wall_ms', 'ended_at']);
   assert.ok(list.every((r, i) => !i || list[i - 1].ended_at >= r.ended_at));
   await api.runFlow('f-substack-draft', {});
-  const [top] = await api.recaps();
+  const { recaps: [top] } = await api.recaps();
   assert.equal(top.tokens, 0);
   assert.equal(top.flow, 'substack save draft');
 });

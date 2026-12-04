@@ -155,7 +155,7 @@
           <div className="ba-well" style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', marginBottom: 16, borderColor: 'var(--border-accent)' }}>
             <span className="ba-dot" data-tone="warn" data-pulse="" />
             <span>This run is paused on an irreversible action. It continues only after you decide.</span>
-            <Button size="sm" variant="primary" onClick={() => go('confirm')} style={{ marginLeft: 'auto' }}>Review {pending} pending</Button>
+            <Button size="sm" variant="primary" onClick={() => go('approvals')} style={{ marginLeft: 'auto' }}>Review {pending} pending</Button>
           </div>
         )}
 

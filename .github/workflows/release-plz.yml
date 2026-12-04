@@ -16,14 +16,22 @@ concurrency:
 jobs:
   release-plz:
     runs-on: ubuntu-latest
+    # Skips cleanly until the RELEASE_PLZ_TOKEN secret exists (tags can also be pushed by hand).
+    env:
+      HAS_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v6
+      - if: env.HAS_TOKEN != 'true'
+        run: echo "RELEASE_PLZ_TOKEN is not set; skipping release-plz."
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           # PAT, not the default GITHUB_TOKEN — a tag pushed by GITHUB_TOKEN does
           # not trigger the dist release workflow.
           token: ${{ secrets.RELEASE_PLZ_TOKEN }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: release-plz/action@v0.5
+      - if: env.HAS_TOKEN == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: env.HAS_TOKEN == 'true'
+        uses: release-plz/action@v0.5
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}

@@ -1,0 +1,88 @@
+// Each page rendered with mock data (see render.js): what it shows, empty states, and the merges.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { load, render, sync } = require('./render.js');
+const { overview } = require('../src/lib/mock.js');
+
+const fx = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'mock', name + '.json'), 'utf8'));
+const NOW = fx('overview').now_ms;
+const BA = load(['pages/Overview.jsx', 'pages/Approvals.jsx', 'pages/Activity.jsx', 'pages/Welcome.jsx', 'pages/Agents.jsx']);
+
+test('Overview: tiles, chart, tasks and sites from /api/overview', () => {
+  const o = overview(fx('overview'), '7d', NOW);
+  const out = render(BA, 'Overview', { api: { overview: () => sync(o) } });
+  for (const s of ['Overview', 'Today', '7 days', '30 days', 'All', 'Tasks', 'Spend', 'Approvals', 'Saved by replays', 'Tasks per day', 'Top sites', 'Recent tasks']) {
+    assert.ok(out.includes(s), `missing ${s}`);
+  }
+  assert.ok(out.includes(String(o.tiles.tasks.total)));
+  assert.ok(out.includes(`${Math.round(o.tiles.tasks.success_rate * 100)}% succeeded`));
+  assert.ok(out.includes(BA.view.fmtUsd(o.tiles.tokens.cost_usd)));
+  assert.ok(out.includes(o.tasks[0].title), 'newest task listed');
+  assert.ok(out.includes(o.sites[0].site));
+  assert.ok(out.includes('Claude Code') && out.includes('not connected'), 'agents strip');
+  assert.ok(out.includes('recap →'));
+  // Gemini CLI has no logs in the fixture: its figures are marked and the tile says why.
+  assert.ok(o.tiles.tokens.estimated);
+  assert.match(out, /\[title=includes estimates: where an agent's logs couldn't be read[^\]]*\]≈\$/);
+  assert.match(out, /\[title=estimated: each replayed step[^\]]*\]≈\$/, 'saved $ is always an estimate');
+  assert.ok(!out.includes('Show fewer') && out.includes(`Show all ${o.tasks.length}`));
+});
+
+test('Overview: exact figures carry no ≈', () => {
+  const o = overview({ ...fx('overview'), tasks: fx('overview').tasks.filter((t) => !t.estimated) }, '30d', NOW);
+  assert.equal(o.tiles.tokens.estimated, false);
+  const out = render(BA, 'Overview', { api: { overview: () => sync(o) } });
+  assert.doesNotMatch(out, /couldn't be read/);
+});
+
+test('Overview: real empty state, not a page of zeros', () => {
+  const agents = fx('overview').agents.map((a) => ({ ...a, last_used_ms: null }));
+  const o = overview({ ...fx('overview'), agents, tasks: [] }, '7d', NOW);
+  const out = render(BA, 'Overview', { api: { overview: () => sync(o) } });
+  assert.ok(out.includes('No tasks yet: ask your agent to do something on a website'));
+  assert.ok(!out.includes('Recent tasks') && !out.includes('Tasks per day'));
+
+  const none = overview({ ...fx('overview'), agents: agents.map((a) => ({ ...a, connected: false })), tasks: [] }, 'all', NOW);
+  assert.ok(render(BA, 'Overview', { api: { overview: () => sync(none) } }).includes('Connect your agents'));
+
+  // Used before, nothing today: say so and offer all time.
+  const today = overview({ ...fx('overview'), tasks: [] }, 'today', NOW);
+  const t = render(BA, 'Overview', { api: { overview: () => sync(today) }, params: { period: 'today' } });
+  assert.ok(t.includes('No tasks today') && t.includes('Show all time'));
+});
+
+test('Approvals: pending confirmations and the remembered buttons moved from Settings', () => {
+  const out = render(BA, 'Approvals', {
+    api: { learned: () => sync(fx('learned')) },
+    live: { confirmations: fx('confirmations'), recaps: [] },
+  });
+  assert.ok(out.includes(`${fx('confirmations').length} pending`));
+  assert.ok(out.includes(fx('confirmations')[0].summary));
+  assert.ok(out.includes('Remembered buttons'));
+  assert.ok(out.includes(fx('learned')[0].name));
+  const empty = render(BA, 'Approvals', { api: { learned: () => sync([]) } });
+  assert.ok(empty.includes('nothing waiting') && empty.includes('nothing remembered yet'));
+});
+
+test('Activity: recaps by default, audit log with filters, one filter box', () => {
+  const api = { recaps: () => sync({ recaps: fx('recaps') }), audit: () => sync({ entries: fx('audit'), total: fx('audit').length }) };
+  const recaps = render(BA, 'Activity', { api });
+  assert.ok(recaps.includes(fx('recaps')[0].title));
+  assert.ok(recaps.includes('[aria-label=Filter]'));
+  assert.ok(!recaps.includes('[aria-label=Kind]'));
+  const audit = render(BA, 'Activity', { api, params: { view: 'audit' } });
+  assert.ok(audit.includes(`${fx('audit').length} of ${fx('audit').length}`));
+  assert.ok(audit.includes('[aria-label=Kind]') && audit.includes('[aria-label=Outcome]'));
+  assert.ok(audit.includes(fx('audit')[0].summary));
+  assert.ok(render(BA, 'Activity', { api: { recaps: () => sync({ recaps: [] }) } }).includes('no finished tasks yet'));
+});
+
+test('Agents: the agents card plus Chrome mode and tabs', () => {
+  const connection = fx('connection');
+  const out = render(BA, 'Agents', { api: { agents: () => sync(fx('agents')) }, live: { confirmations: [], connection } });
+  for (const s of ['Agents', 'Chrome mode', 'Tabs', connection.tabs[0].title]) assert.ok(out.includes(s), `missing ${s}`);
+  const off = render(BA, 'Agents', { api: {}, live: { confirmations: [], connection: null } });
+  assert.ok(off.includes('no Chrome connection info yet'));
+});

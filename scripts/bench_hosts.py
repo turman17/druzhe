@@ -95,13 +95,13 @@ class Env:
             p.write_text(f'#!/bin/sh\necho asked >>"{self.h}/denied.log"\n'
                          'echo "button returned:Deny"\nexit 1\n')
             p.chmod(0o755)
-        bagent = shutil.which("bagent") or sys.exit("bench_hosts: bagent is not on PATH")
+        bagent = shutil.which("druzhe") or sys.exit("bench_hosts: druzhe is not on PATH")
         self.mcp_env = {
             "PATH": f"{self.h}/bin:{os.environ['PATH']}", "BAGENT_CONFIG_DIR": f"{self.h}/c",
             "BAGENT_DATA_DIR": f"{self.h}/d", "BAGENT_RUNTIME_DIR": f"{self.h}/r",
             "BAGENT_FETCHIRA": "bagent-no-such-fetchira"}
         self.mcp_server = {"command": bagent, "args": ["mcp"], "env": self.mcp_env}
-        (self.h / "mcp.json").write_text(json.dumps({"mcpServers": {"bagent": self.mcp_server}}))
+        (self.h / "mcp.json").write_text(json.dumps({"mcpServers": {"druzhe": self.mcp_server}}))
         (self.h / "empty-mcp.json").write_text('{"mcpServers": {}}')
         # Gemini runs through agy (Antigravity CLI): `gemini` 0.43 is refused for individual
         # accounts. agy reads MCP servers only from ~/.gemini/config/mcp_config.json, so it gets
@@ -111,15 +111,15 @@ class Env:
         (home / ".gemini/antigravity-cli").symlink_to(Path.home() / ".gemini/antigravity-cli")
         (home / "Library").symlink_to(Path.home() / "Library")
         (home / ".gemini/config/mcp_config.json").write_text(
-            json.dumps({"mcpServers": {"bagent": self.mcp_server}}))
+            json.dumps({"mcpServers": {"druzhe": self.mcp_server}}))
         # A project custom agent drops agy's built-in tools (files, shell, web search,
         # subagents) and keeps the MCP ones: call_mcp_tool, list/read_resource, plus
         # manage_task, which agy always adds.
         (self.h / "work/.agents/agents").mkdir(parents=True)
         (self.h / "work/.agents/agents/bagent-only.md").write_text(
-            "---\nname: bagent-only\ndescription: Does web tasks with the bagent MCP server only.\n"
+            "---\nname: bagent-only\ndescription: Does web tasks with the druzhe MCP server only.\n"
             "excludeDefaultComponents: true\ninheritMcp: true\n---\n"
-            "You do the user's web task in their browser through the MCP server named `bagent`, "
+            "You do the user's web task in their browser through the MCP server named `druzhe`, "
             "calling its tools with call_mcp_tool.\n")
 
     def start_chrome(self, run):
@@ -139,7 +139,7 @@ class Env:
         raise RuntimeError("Chrome did not open a debug port")
 
     def stop_run(self):
-        subprocess.run(["bagent", "stop"], env={**os.environ, **self.mcp_env},
+        subprocess.run(["druzhe", "stop"], env={**os.environ, **self.mcp_env},
                        capture_output=True)
         if self.chrome:
             self.chrome.terminate()
@@ -170,10 +170,10 @@ def host_cmd(host, prompt, env):
     if kind.startswith("claude-"):
         model = kind.removeprefix("claude-")
         # Only our MCP tools: no built-ins, no user settings or hooks (cwd is an empty dir).
-        return (["claude", "-p", prompt + SUFFIX.format(tools="bagent"), "--model", model,
+        return (["claude", "-p", prompt + SUFFIX.format(tools="druzhe"), "--model", model,
                  "--output-format", "stream-json", "--verbose", "--mcp-config", str(h / "mcp.json"),
                  "--strict-mcp-config", "--setting-sources", "project", "--tools", "",
-                 "--allowedTools", "mcp__bagent__*", "--no-session-persistence"], work, model)
+                 "--allowedTools", "mcp__druzhe__*", "--no-session-persistence"], work, model)
     if kind == "cic":
         model = model or "sonnet"
         # The user's real Chrome through the Claude in Chrome extension; --chrome adds its MCP
@@ -193,20 +193,20 @@ def host_cmd(host, prompt, env):
         e = env.mcp_env if env else {}
         argv = ["codex", "--no-daemon", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
                 "--ignore-user-config", "--ignore-rules", "-s", "read-only",
-                "-c", f"mcp_servers.bagent.command={json.dumps(shutil.which('bagent') or 'bagent')}",
-                "-c", 'mcp_servers.bagent.args=["mcp"]',
-                "-c", "mcp_servers.bagent.env={" + ", ".join(
+                "-c", f"mcp_servers.druzhe.command={json.dumps(shutil.which('druzhe') or 'druzhe')}",
+                "-c", 'mcp_servers.druzhe.args=["mcp"]',
+                "-c", "mcp_servers.druzhe.env={" + ", ".join(
                     f"{k} = {json.dumps(v)}" for k, v in e.items()) + "}",
-                "-c", 'mcp_servers.bagent.default_tools_approval_mode="approve"',
-                "-c", "mcp_servers.bagent.tool_timeout_sec=120"]
+                "-c", 'mcp_servers.druzhe.default_tools_approval_mode="approve"',
+                "-c", "mcp_servers.druzhe.tool_timeout_sec=120"]
         if model:
             argv += ["-m", model]
-        return argv + [prompt + SUFFIX.format(tools="bagent")], work, model
+        return argv + [prompt + SUFFIX.format(tools="druzhe")], work, model
     if kind == "gemini":
         model = model or "gemini-4-hydrogen-medium"
         # cwd holds only the bagent-only agent (see Env).
         return (["env", f"HOME={h / 'home'}", "agy", "-p",
-                 prompt + SUFFIX.format(tools="bagent"), "--output-format", "json",
+                 prompt + SUFFIX.format(tools="druzhe"), "--output-format", "json",
                  "--model", model, "--agent", "bagent-only",
                  "--dangerously-skip-permissions"], work, model)
     sys.exit(f"bench_hosts: unknown host {host}")

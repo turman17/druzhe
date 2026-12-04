@@ -100,7 +100,7 @@ pub enum Command {
     /// Native messaging host only: after the ok response, the connection carries `RelayMsg`
     /// JSON lines between the daemon and the extension until either side closes.
     ExtensionLink,
-    /// `bagent ui` while another process (`bagent mcp`) holds the socket: that process serves
+    /// `druzhe ui` while another process (`druzhe mcp`) holds the socket: that process serves
     /// the dashboard on `port` (0: any free one) and returns its `url`.
     UiStart {
         #[serde(default)]
@@ -108,7 +108,7 @@ pub enum Command {
     },
 }
 
-/// `bagent run`: the task and its overrides.
+/// `druzhe run`: the task and its overrides.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunArgs {
     pub task: String,

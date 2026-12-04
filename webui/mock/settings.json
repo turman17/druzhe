@@ -35,5 +35,6 @@
       "https://*.substack.com"
     ],
     "ask_on_new_origin": true
-  }
+  },
+  "read_agent_logs": true
 }

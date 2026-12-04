@@ -6,7 +6,7 @@ members = ["cargo:."]
 cargo-dist-version = "0.32.0"
 ci = "github"
 installers = ["homebrew"]
-# The package is `bagent`; the user-facing name is `druzhe` (the archive holds both binaries).
+# The package is `bagent`; the binary inside the archive is `druzhe`.
 formula = "druzhe"
 tap = "turman17/homebrew-tap"
 publish-jobs = ["homebrew", "./publish-npm"]

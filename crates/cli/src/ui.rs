@@ -1,9 +1,9 @@
-//! `bagent ui`: the dashboard (ADR 0008). Whichever process holds the socket serves it: `bagent
+//! `druzhe ui`: the dashboard (ADR 0008). Whichever process holds the socket serves it: `bagent
 //! ui` runs the daemon in this process with a loopback HTTP server next to the socket, and
-//! while `bagent mcp` holds the socket it asks that process to serve it (`ui_start`), so the
+//! while `druzhe mcp` holds the socket it asks that process to serve it (`ui_start`), so the
 //! dashboard, the CLI and MCP share one Chrome connection. Every request needs the right
 //! `Host`; `/api` also needs the Bearer token (kept 0600 in the runtime dir so a taking-over
-//! `bagent mcp` can reuse it), and writes a same-origin `Origin`. The JSON API is specified
+//! `druzhe mcp` can reuse it), and writes a same-origin `Origin`. The JSON API is specified
 //! in docs/api.md.
 
 mod agents;
@@ -197,6 +197,7 @@ impl Ui {
             .route("/api/learned", get(learned))
             .route("/api/learned/{key}", axum::routing::delete(learned_forget))
             .route("/api/usage", get(usage))
+            .route("/api/overview", get(overview))
             .route("/api/settings", get(settings_get).put(settings_put))
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/tabs/{id}/attach", post(attach))
@@ -1104,7 +1105,7 @@ struct Days {
 }
 
 /// UTC `YYYY-MM-DD` of a unix time (Howard Hinnant's civil-from-days).
-fn ymd(secs: i64) -> String {
+pub(crate) fn ymd(secs: i64) -> String {
     let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1148,7 +1149,7 @@ fn add_run(row: &mut Value, r: &bagent_flow::RunRecord, steps: usize) {
     }
 }
 
-/// One `bagent run` from agent-runs.jsonl as a usage row: every model call it made.
+/// One `druzhe run` from agent-runs.jsonl as a usage row: every model call it made.
 fn agent_row(v: &Value) -> Value {
     let n = |k: &str| v[k].as_u64().unwrap_or(0);
     let flow = v["flow"].as_str().unwrap_or("task");
@@ -1182,7 +1183,7 @@ fn add_row(day: &mut Value, row: &Value) {
         json!(day["cost_usd"].as_f64().unwrap_or(0.0) + row["cost_usd"].as_f64().unwrap_or(0.0));
 }
 
-/// Per run and per day: `bagent run` tasks from agent-runs.jsonl, and the other flow replays
+/// Per run and per day: `druzhe run` tasks from agent-runs.jsonl, and the other flow replays
 /// from the flow store's runs table (a task's own replay row is counted once, with the task).
 async fn usage(State(ui): State<Arc<Ui>>, Query(q): Query<Days>) -> ApiResult {
     let days = q.days.unwrap_or(30).clamp(1, 366);
@@ -1241,6 +1242,20 @@ async fn usage(State(ui): State<Arc<Ui>>, Query(q): Query<Days>) -> ApiResult {
         "by_task": by_task,
         "by_day": by_day.into_values().collect::<Vec<_>>(),
     })))
+}
+
+#[derive(Deserialize)]
+struct PeriodQuery {
+    period: Option<String>,
+}
+
+async fn overview(State(ui): State<Arc<Ui>>, Query(q): Query<PeriodQuery>) -> ApiResult {
+    let period = crate::overview::Period::parse(q.period.as_deref())
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let logs = ui.config()?.usage.read_agent_logs;
+    let env = lock(&ui.agent_env).clone();
+    let v = crate::overview::overview(&ui.svc.paths, &ui.store, logs, env, period).await?;
+    Ok(Json(v))
 }
 
 async fn settings_get(State(ui): State<Arc<Ui>>) -> ApiResult {
@@ -1406,15 +1421,15 @@ pub fn forget_dashboard(paths: &Paths) {
 }
 
 /// `ui_start` on the socket: the dashboard URL of this process, serving it first under
-/// `bagent mcp`. A plain daemon refuses: it exits when idle, taking the dashboard with it.
+/// `druzhe mcp`. A plain daemon refuses: it exits when idle, taking the dashboard with it.
 pub async fn start_for(svc: Arc<Service>, port: u16) -> Result<Value> {
     if let Some(url) = svc.dashboard_url() {
         return Ok(json!({"url": url}));
     }
     if svc.mode() != "mcp" {
         anyhow::bail!(
-            "the running bagent daemon serves no dashboard; stop it (`bagent stop`) and run \
-             `bagent ui` again"
+            "the running Druzhe daemon serves no dashboard; stop it (`druzhe stop`) and run \
+             `druzhe ui` again"
         );
     }
     let d = serve_dashboard(svc, port, None).await?;
@@ -1427,7 +1442,7 @@ pub async fn start_for(svc: Arc<Service>, port: u16) -> Result<Value> {
     Ok(json!({"url": d.url}))
 }
 
-/// `bagent ui` while `bagent mcp` holds the socket: that process serves the dashboard.
+/// `druzhe ui` while `druzhe mcp` holds the socket: that process serves the dashboard.
 async fn ask_owner(socket: &std::path::Path, port: u16) -> Option<Result<String>> {
     let mut c = Client::connect(socket).await.ok()?;
     let status = c.call(Command::Status).await.ok()?.data.unwrap_or_default();
@@ -1450,8 +1465,8 @@ async fn ask_owner(socket: &std::path::Path, port: u16) -> Option<Result<String>
     })
 }
 
-/// `bagent ui`: the daemon in the foreground plus the dashboard, until Ctrl-C or `bagent stop`.
-/// While `bagent mcp` runs, it serves the dashboard instead and this returns once it is open.
+/// `druzhe ui`: the daemon in the foreground plus the dashboard, until Ctrl-C or `druzhe stop`.
+/// While `druzhe mcp` runs, it serves the dashboard instead and this returns once it is open.
 pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<()> {
     if let Some(url) = ask_owner(&paths.socket(), port).await {
         let url = url?;
@@ -1465,12 +1480,12 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
     daemon::init_logging(&paths.log_file())?;
     let socket = daemon::bind(&paths.socket())
         .await
-        .context("`bagent ui` runs the daemon itself; stop the running one with `bagent stop`")?;
+        .context("`druzhe ui` runs the daemon itself; stop the running one with `druzhe stop`")?;
     let pid_file = paths.pid_file();
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
     let result = async {
         let svc = Arc::new(Service::open(paths.clone(), config).await?);
-        // `bagent mcp` takes over from this process, keeping the dashboard's port and token.
+        // `druzhe mcp` takes over from this process, keeping the dashboard's port and token.
         svc.set_mode("ui");
         let mut d = serve_dashboard(svc.clone(), port, None).await?;
         println!("{}", d.url);

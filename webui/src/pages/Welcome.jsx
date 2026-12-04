@@ -1,5 +1,5 @@
 /* Welcome: the first run. Connects every coding agent found (MCP server + Druzhe skill) by itself,
-   then shows "Connected to your agents" and the extension. AgentsCard is reused by Connection. */
+   then shows "Connected to your agents" and the extension. AgentsCard is reused by Agents. */
 (function () {
   const { Button, Badge, Card, Empty, ErrorLine } = window.BA.ui;
   const { agentState, agentParts, welcomeState, agentErrors } = window.BA.view;
@@ -152,7 +152,7 @@
           <ExtensionCard connection={live.connection} storeUrl={agents.view && agents.view.extension.store_url} />
         </div>
         <div style={{ display: 'flex', gap: 8, marginTop: 20 }}>
-          <Button variant="primary" disabled={state === 'connecting'} onClick={() => go('live')}>Open the dashboard</Button>
+          <Button variant="primary" disabled={state === 'connecting'} onClick={() => go('overview')}>Open the dashboard</Button>
         </div>
       </div>
     );

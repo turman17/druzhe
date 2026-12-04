@@ -19,17 +19,17 @@ constraints: cheaper and faster than Claude in Chrome, and never act irreversibl
 - `crates/guard`: the one `Guarded` browser: allowlist, irreversible classifier, confirmations, vault, audit.
 - `crates/flow`: SQLite flow store, zero-LLM replay, heals.
 - `crates/agent`: standalone agent: planner, executor, verifier, tier routing, recording.
-- `crates/cli`: the `bagent` binary: daemon, socket API, CLI, `mcp.rs` (MCP host), `ui.rs` (dashboard).
+- `crates/cli`: the `druzhe` binary (package `bagent`): daemon, socket API, CLI, `mcp.rs` (MCP host), `ui.rs` (dashboard).
 - `extension/`: MV3 extension in TypeScript, the Chrome side of the relay (`connectNative`, no pairing).
 - `webui/`: dashboard frontend; `tools/build_webui.js` builds `webui/dist`, which the CLI embeds.
 - `fixtures/`: offline test sites and an upload file, served by `scripts/e2e.sh`.
 - Plan `docs/plans/`, spec `docs/specs/v1.md`, research `docs/research.md`.
 
 ## Commands
-- Install: `cargo install --path crates/cli --locked` (binary `bagent`). Extension: `npm --prefix extension ci && npm --prefix extension run build`, then `bagent setup` (installs the native host manifest) and load `extension/dist` unpacked.
-- Daemon: `bagent daemon` (foreground). Dashboard: `bagent ui --port 3100` (the PORT in `.worktree`); it runs its own daemon, so `bagent stop` a running one first.
+- Install: `cargo install --path crates/cli --locked` (binary `druzhe`). Extension: `npm --prefix extension ci && npm --prefix extension run build`, then `druzhe setup` (installs the native host manifest) and load `extension/dist` unpacked.
+- Daemon: `druzhe daemon` (foreground). Dashboard: `druzhe ui --port 3100` (the PORT in `.worktree`); it runs its own daemon, so `druzhe stop` a running one first.
 - Fast checks (fmt, clippy `-D warnings`, unit, webui and extension tests): `scripts/verify.sh`
-- E2E (needs Chrome: `CHROME_PATH`, else Chrome for Testing into `.cache/`): `scripts/e2e.sh`. `HOST_E2E=1` also runs a headless `claude -p` host with `bagent` on PATH; it spends subscription tokens and writes `docs/bench/<date>-host.md`.
+- E2E (needs Chrome: `CHROME_PATH`, else Chrome for Testing into `.cache/`): `scripts/e2e.sh`. `HOST_E2E=1` also runs a headless `claude -p` host with `druzhe` on PATH; it spends subscription tokens and writes `docs/bench/<date>-host.md`.
 - Fixture goldens, rewritten only on purpose (review the diff): `UPDATE_FIXTURES=1 cargo test -p bagent-page --test chrome -- --ignored record_fixtures`
 
 ## Rules

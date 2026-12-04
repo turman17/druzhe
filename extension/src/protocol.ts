@@ -14,6 +14,16 @@ export interface TabInfo {
   group?: boolean;
 }
 
+/** One coding agent as the daemon's `status` reports it. */
+export interface AgentStatus {
+  name: string;
+  present: boolean;
+  /** The `druzhe` MCP server is registered; absent for an agent that gets only the skill. */
+  mcp?: boolean;
+  /** The Druzhe skill is installed; absent for an agent that gets no skill. */
+  skill?: boolean;
+}
+
 export interface CdpError {
   code: number;
   message: string;
@@ -55,6 +65,8 @@ export type RelayMsg =
     }
   | { type: "takeover"; tab_id: number; on: boolean }
   | { type: "stop" }
+  | { type: "status_ask" }
+  | { type: "status"; version: string; agents: AgentStatus[] }
   | { type: "ping" }
   | { type: "pong" }
   | { type: "detach"; tab_id?: number }
@@ -117,6 +129,22 @@ function sending(v: unknown): Sending {
 
 function obj(v: unknown, what: string): Obj {
   return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : fail(what);
+}
+
+function optBool(o: Obj, k: string): boolean | undefined {
+  return o[k] == null ? undefined : typeof o[k] === "boolean" ? (o[k] as boolean) : fail(`${k} must be a boolean`);
+}
+
+function agent(v: unknown): AgentStatus {
+  const o = obj(v, "agent must be an object");
+  const mcp = optBool(o, "mcp");
+  const skill = optBool(o, "skill");
+  return {
+    name: str(o, "name"),
+    present: typeof o.present === "boolean" ? o.present : fail("present must be a boolean"),
+    ...(mcp !== undefined && { mcp }),
+    ...(skill !== undefined && { skill }),
+  };
 }
 
 function tab(v: unknown): TabInfo {
@@ -240,6 +268,10 @@ export function parseObj(value: unknown): RelayMsg {
       return { type: "takeover", tab_id: int(o, "tab_id"), on: typeof o.on === "boolean" ? o.on : fail("on must be a boolean") };
     case "stop":
       return { type: "stop" };
+    case "status_ask":
+      return { type: "status_ask" };
+    case "status":
+      return { type: "status", version: str(o, "version"), agents: Array.isArray(o.agents) ? o.agents.map(agent) : fail("agents must be an array") };
     case "ping":
       return { type: "ping" };
     case "pong":

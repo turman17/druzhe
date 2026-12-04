@@ -5,7 +5,7 @@
   "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
   "license": "Apache-2.0",
   "repository": "github:turman17/druzhe",
-  "homepage": "https://github.com/turman17/druzhe",
+  "homepage": "https://turman17.github.io/Druzhe-website/",
   "keywords": ["mcp", "browser", "chrome", "automation", "agent"],
   "bin": { "druzhe": "npm/druzhe.js" },
   "files": ["npm", "install.sh"]

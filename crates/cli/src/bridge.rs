@@ -1,5 +1,5 @@
-//! Native messaging host. Chrome starts `bagent chrome-extension://<id>/` (through the wrapper
-//! `bagent setup` wrote) and speaks 4-byte native-endian length-prefixed JSON on stdin/stdout.
+//! Native messaging host. Chrome starts `druzhe chrome-extension://<id>/` (through the wrapper
+//! `druzhe setup` wrote) and speaks 4-byte native-endian length-prefixed JSON on stdin/stdout.
 //! The bridge relays that to an `extension_link` on the daemon socket as JSON lines. It never
 //! starts a daemon: while none answers it tells the extension `host_status {daemon: false}`
 //! every few seconds. stdout is the protocol, so logs go to stderr only.

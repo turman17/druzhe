@@ -132,18 +132,6 @@
     return t;
   }
 
-  // Share of steps that replayed with no LLM call, 0..1 (null when there were no steps).
-  function replayShare(row) {
-    const total = (row.replay_steps || 0) + (row.llm_steps || 0);
-    return total ? row.replay_steps / total : null;
-  }
-
-  function usageTotals(rows) {
-    const t = { runs: 0, llm_calls: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0, replay_steps: 0, llm_steps: 0 };
-    for (const r of rows || []) for (const k of Object.keys(t)) t[k] += r[k] || 0;
-    return t;
-  }
-
   function matchAudit(e, f) {
     if (!f) return true;
     if (f.kind && e.kind !== f.kind) return false;
@@ -315,12 +303,94 @@
     return out;
   }
 
+  // --- Overview (GET /api/overview) ---
+
+  const PERIODS = [
+    { value: 'today', label: 'Today' }, { value: '7d', label: '7 days' },
+    { value: '30d', label: '30 days' }, { value: 'all', label: 'All' },
+  ];
+
+  // Fixed color slot per agent (validated as a set; see tokens/colors.css --agent-*). Never by rank.
+  const AGENT_SLOT = { 'Claude Code': 1, Codex: 2, 'Gemini CLI': 3, Antigravity: 4, Cursor: 5, Standalone: 6 };
+  function agentColor(agent) {
+    return `var(--agent-${AGENT_SLOT[agent] || 'other'})`;
+  }
+
+  // "≈" marks a figure estimated from Druzhe's own output (chars ÷ 4) instead of the agent's logs.
+  function approx(estimated, s) {
+    return estimated ? '≈' + s : s;
+  }
+
+  function fmtPct(x) {
+    return x == null || !isFinite(x) ? '–' : Math.round(x * 100) + '%';
+  }
+
+  // Minutes -> "42 min" / "3.5 h".
+  function fmtMinutes(m) {
+    m = m || 0;
+    if (m < 60) return Math.round(m) + ' min';
+    return (m / 60).toFixed(1).replace(/\.0$/, '') + ' h';
+  }
+
+  // Unix ms -> "14:05" today, "Tue 14:05" this week, else "Nov 12".
+  function fmtWhen(ms, nowMs) {
+    if (!ms) return '–';
+    const d = new Date(ms);
+    const now = new Date(nowMs == null ? Date.now() : nowMs);
+    const p = (x) => String(x).padStart(2, '0');
+    const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    if (d.toDateString() === now.toDateString()) return hm;
+    if (now - d < 6 * 86400000) return d.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + hm;
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
+
+  // The agents that appear in a by_day series, in their fixed slot order.
+  function chartAgents(byDay) {
+    const seen = new Set();
+    for (const d of byDay || []) for (const a of d.by_agent || []) if (a.tasks || a.cost_usd) seen.add(a.agent);
+    return Array.from(seen).sort((a, b) => (AGENT_SLOT[a] || 99) - (AGENT_SLOT[b] || 99) || a.localeCompare(b));
+  }
+
+  // Stacked columns for one measure ('tasks' | 'cost_usd'): segments bottom-up in agent order, plus
+  // a "nice" axis max and three gridline values.
+  function stackDays(byDay, measure) {
+    const agents = chartAgents(byDay);
+    const cols = (byDay || []).map((d) => {
+      const by = Object.fromEntries((d.by_agent || []).map((a) => [a.agent, a[measure] || 0]));
+      const segs = agents.filter((a) => by[a]).map((a) => ({ agent: a, value: by[a] }));
+      return { day: d.day, total: d[measure] || 0, segs };
+    });
+    const top = Math.max(0, ...cols.map((c) => c.total));
+    const max = niceMax(top);
+    return { agents, cols, max, ticks: [max / 3, (2 * max) / 3, max] };
+  }
+
+  function niceMax(v) {
+    if (!(v > 0)) return 1;
+    const pow = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const m of [1, 1.5, 2, 3, 4, 5, 6, 8, 10]) if (m * pow >= v) return m * pow;
+    return 10 * pow;
+  }
+
+  // An overview with nothing in it: the page shows the first-task hint instead of zeros.
+  function overviewEmpty(o) {
+    return !o || (!o.tiles.tasks.total && !(o.tasks || []).length);
+  }
+
+  // Share of each outcome, for the Tasks tile bar.
+  function outcomeShares(t) {
+    const n = t.done + t.failed + t.stopped;
+    if (!n) return [];
+    return [['done', t.done], ['failed', t.failed], ['stopped', t.stopped]].filter(([, v]) => v).map(([k, v]) => ({ outcome: k, share: v / n, n: v }));
+  }
+
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
-    sumTotals, replayShare, usageTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
+    sumTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
     agentState, agentParts, welcomeState, agentErrors,
+    PERIODS, agentColor, approx, fmtPct, fmtMinutes, fmtWhen, chartAgents, stackDays, niceMax, overviewEmpty, outcomeShares,
   };
 });
 
@@ -523,7 +593,7 @@
       setSchedule: (id, schedule) => request('PUT', `/api/flows/${seg(id)}/schedule`, { schedule }),
       recaps: (limit) => request('GET', '/api/recaps' + query({ limit })),
       audit: (filter) => request('GET', '/api/audit' + query(filter)),
-      usage: (days) => request('GET', '/api/usage' + query({ days })),
+      overview: (period) => request('GET', '/api/overview' + query({ period })),
       settings: () => request('GET', '/api/settings'),
       saveSettings: (s) => request('PUT', '/api/settings', s),
       learned: () => request('GET', '/api/learned'),
@@ -597,6 +667,81 @@
       }
     }
     return x;
+  }
+
+  const PERIOD_DAYS = { today: 0, '7d': 7, '30d': 30, all: null };
+  const DAY = 86400000;
+  const localDay = (ms) => {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  const sumBy = (xs, f) => xs.reduce((t, x) => t + f(x), 0);
+
+  // GET /api/overview built from mock/overview.json: tasks carry the extra fields the server
+  // derives elsewhere (cache tokens, answer times, replay savings); they are stripped here.
+  function overview(fx, period, nowMs) {
+    const f = fx || { tasks: [], agents: [], usage_source: 'logs' };
+    const shift = f.now_ms ? nowMs - f.now_ms : 0;
+    const at = (ms) => (ms == null ? null : ms + shift);
+    const all = (f.tasks || []).map((t) => ({ ...t, started_ms: at(t.started_ms), ended_ms: at(t.ended_ms) }));
+    const days = PERIOD_DAYS[period];
+    const fromMs = days === null
+      ? startOfDay(Math.min(nowMs, ...all.map((t) => t.started_ms)))
+      : startOfDay(nowMs - days * DAY + (days ? DAY : 0));
+    const tasks = all.filter((t) => t.started_ms >= fromMs && t.started_ms <= nowMs);
+    const count = (o) => tasks.filter((t) => t.outcome === o).length;
+    const [done, failed, stopped] = [count('done'), count('failed'), count('stopped')];
+    const agentsIn = Array.from(new Set(tasks.map((t) => t.agent)));
+    const tok = (xs) => ({
+      input: sumBy(xs, (t) => t.tokens_in), output: sumBy(xs, (t) => t.tokens_out),
+      cache_read: sumBy(xs, (t) => t.cache_read || 0), cache_write: sumBy(xs, (t) => t.cache_write || 0),
+      cost_usd: sumBy(xs, (t) => t.cost_usd),
+    });
+    const answers = tasks.flatMap((t) => t.answer_ms || []).sort((a, b) => a - b);
+    const byDay = [];
+    for (let d = fromMs; d <= nowMs; d = startOfDay(d + DAY + 3600000)) {
+      const ts = tasks.filter((t) => localDay(t.started_ms) === localDay(d));
+      byDay.push({
+        day: localDay(d), tasks: ts.length, cost_usd: sumBy(ts, (t) => t.cost_usd),
+        by_agent: Array.from(new Set(ts.map((t) => t.agent))).map((agent) => {
+          const a = ts.filter((t) => t.agent === agent);
+          return { agent, tasks: a.length, cost_usd: sumBy(a, (t) => t.cost_usd) };
+        }),
+      });
+    }
+    const sites = {};
+    for (const t of tasks) {
+      for (const site of t.sites) {
+        const r = sites[site] || (sites[site] = { site, tasks: 0, approvals: 0, denied: 0 });
+        r.tasks += 1;
+        r.approvals += t.approvals.approved + t.approvals.denied;
+        r.denied += t.approvals.denied;
+      }
+    }
+    const replays = tasks.filter((t) => t.replay);
+    return {
+      period, from_ms: fromMs, to_ms: nowMs, usage_source: f.usage_source,
+      tiles: {
+        tasks: { total: tasks.length, done, failed, stopped, success_rate: done + failed + stopped ? done / (done + failed + stopped) : 0 },
+        tokens: {
+          ...tok(tasks), estimated: f.usage_source === 'estimate' || tasks.some((t) => t.estimated),
+          by_agent: agentsIn.map((agent) => ({ agent, ...tok(tasks.filter((t) => t.agent === agent)) })).sort((a, b) => b.cost_usd - a.cost_usd),
+        },
+        approvals: {
+          asked: answers.length, approved: sumBy(tasks, (t) => t.approvals.approved), denied: sumBy(tasks, (t) => t.approvals.denied),
+          auto_allowed: sumBy(tasks, (t) => t.auto_allowed || 0), median_answer_ms: answers.length ? answers[Math.floor(answers.length / 2)] : null,
+        },
+        saved: {
+          flow_replays: replays.length, model_calls_saved: sumBy(replays, (t) => t.model_calls_saved || 0),
+          cost_saved_usd: sumBy(replays, (t) => t.cost_saved_usd || 0), browser_minutes: sumBy(tasks, (t) => t.duration_ms) / 60000,
+        },
+      },
+      by_day: byDay,
+      tasks: tasks.slice(0, 50).map(({ cache_read, cache_write, auto_allowed, answer_ms, replay, model_calls_saved, cost_saved_usd, ...t }) => t),
+      sites: Object.values(sites).sort((a, b) => b.tasks - a.tasks || a.site.localeCompare(b.site)).slice(0, 10),
+      agents: (f.agents || []).map((a) => ({ ...a, last_used_ms: at(a.last_used_ms) })),
+    };
   }
 
   function createMockFetch(fixtures, opts) {
@@ -766,7 +911,7 @@
         const d = s.flows.find((x) => x.flow.id === m[1]);
         return d ? json(200, { ...d, schedule: d.schedule || null }) : err(404, 'flow not found');
       }],
-      ['GET', /^\/api\/recaps$/, (m, q) => json(200, live.recaps.slice(0, Number(q.get('limit')) || 20))],
+      ['GET', /^\/api\/recaps$/, (m, q) => json(200, { recaps: live.recaps.slice(0, Number(q.get('limit')) || 20) })],
       ['DELETE', /^\/api\/flows\/([^/]+)$/, (m) => {
         if (!s.flows.some((x) => x.flow.id === m[1])) return err(404, 'flow not found');
         s.flows = s.flows.filter((x) => x.flow.id !== m[1]);
@@ -777,10 +922,10 @@
         const all = view.filterAudit(s.audit || [], f);
         return json(200, { entries: all.slice(0, Number(f.limit) || 200), total: all.length });
       }],
-      ['GET', /^\/api\/usage$/, (m, q) => {
-        const days = Number(q.get('days')) || 30;
-        const u = s.usage || { by_task: [], by_day: [] };
-        return json(200, { days, by_task: u.by_task, by_day: u.by_day.slice(-days) });
+      ['GET', /^\/api\/overview$/, (m, q) => {
+        const period = q.get('period') || '7d';
+        if (!PERIOD_DAYS.hasOwnProperty(period)) return err(400, 'period must be today, 7d, 30d or all');
+        return json(200, overview(s.overview, period, Date.now()));
       }],
       ['GET', /^\/api\/settings$/, () => json(200, s.settings)],
       ['PUT', /^\/api\/settings$/, (m, q, body) => {
@@ -850,7 +995,7 @@
     };
   }
 
-  return { createMockFetch };
+  return { createMockFetch, overview };
 });
 
 /* ---- ui/components.jsx ---- */
@@ -1177,31 +1322,6 @@ function Totals({
   }, t.llm_calls || 0, " calls \xB7 ", fmtTokens(t.input_tokens), " in \xB7 ", fmtTokens(t.output_tokens), " out \xB7 ", fmtUsd(t.cost_usd));
 }
 
-// Two-part bar: replay share (green) vs LLM steps (tier-top). share is 0..1 or null.
-function ShareBar({
-  share,
-  width
-}) {
-  return /*#__PURE__*/React.createElement("div", {
-    className: "ba-meter",
-    style: {
-      width: width || '100%'
-    },
-    title: share == null ? 'no steps' : `${Math.round(share * 100)}% replay`
-  }, share != null && /*#__PURE__*/React.createElement("span", {
-    style: {
-      width: `${share * 100}%`,
-      background: 'var(--tier-replay)'
-    }
-  }), share != null && /*#__PURE__*/React.createElement("span", {
-    style: {
-      width: `${(1 - share) * 100}%`,
-      background: 'var(--tier-top)',
-      opacity: 0.75
-    }
-  }));
-}
-
 // Fetch helper: {data, error, loading, reload, setData}. `fn` is re-run when deps change.
 function useAsync(fn, deps) {
   const [st, setSt] = React.useState({
@@ -1272,10 +1392,756 @@ window.BA.ui = {
   PageHead,
   Stat,
   Totals,
-  ShareBar,
   useAsync,
   download
 };
+})();
+
+/* ---- pages/Overview.jsx ---- */
+(function () {
+/* Overview: the first page. What Druzhe did for you in a period: tasks, tokens and $, approvals,
+   what replays saved, a per-day chart by agent, recent tasks, top sites and the agents. */
+(function () {
+  const {
+    Button,
+    Badge,
+    Dot,
+    Card,
+    Seg,
+    Empty,
+    Loading,
+    ErrorLine,
+    PageHead,
+    useAsync
+  } = window.BA.ui;
+  const {
+    fmtUsd,
+    fmtTokens,
+    fmtMs,
+    fmtAgo,
+    PERIODS,
+    agentColor,
+    approx,
+    fmtPct,
+    fmtMinutes,
+    fmtWhen,
+    stackDays,
+    overviewEmpty,
+    outcomeShares,
+    tone
+  } = window.BA.view;
+  const EST_TIP = "includes estimates: where an agent's logs couldn't be read, this counts what Druzhe sent it (characters ÷ 4)";
+  const SAVED_TIP = 'estimated: each replayed step priced at the average cost of a model step in this period';
+  const OUTCOME_COLOR = {
+    done: 'var(--ok)',
+    failed: 'var(--danger)',
+    stopped: 'var(--off)',
+    running: 'var(--accent)'
+  };
+
+  // A figure that may be estimated: "≈" with an explanation on hover.
+  function Fig({
+    estimated,
+    tip,
+    children
+  }) {
+    if (!estimated) return children;
+    return /*#__PURE__*/React.createElement("span", {
+      className: "ba-approx",
+      title: tip || EST_TIP
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "ba-approx-mark"
+    }, "\u2248"), children);
+  }
+  function Swatch({
+    color,
+    round
+  }) {
+    return /*#__PURE__*/React.createElement("span", {
+      "aria-hidden": "true",
+      style: {
+        width: 9,
+        height: 9,
+        borderRadius: round ? '50%' : 2,
+        background: color,
+        flex: 'none',
+        display: 'inline-block'
+      }
+    });
+  }
+  function Tile({
+    label,
+    big,
+    side,
+    foot,
+    children
+  }) {
+    return /*#__PURE__*/React.createElement("section", {
+      className: "ba-card ba-tile"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "eyebrow"
+    }, label), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'baseline',
+        gap: 10,
+        flexWrap: 'wrap'
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-bignum"
+    }, big), side), children, foot && /*#__PURE__*/React.createElement("div", {
+      className: "ba-tile-foot"
+    }, foot));
+  }
+
+  // Label left, value right: the small rows under a tile's number.
+  function Line({
+    k,
+    v,
+    color,
+    title
+  }) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-kv",
+      title: title
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 7,
+        minWidth: 0
+      }
+    }, color && /*#__PURE__*/React.createElement(Swatch, {
+      color: color,
+      round: true
+    }), k), /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, v));
+  }
+  function TasksTile({
+    t
+  }) {
+    const shares = outcomeShares(t);
+    const running = t.total - t.done - t.failed - t.stopped;
+    return /*#__PURE__*/React.createElement(Tile, {
+      label: "Tasks",
+      big: t.total,
+      foot: running > 0 ? `${running} running now · success counts finished tasks` : 'success counts finished tasks',
+      side: t.done + t.failed + t.stopped > 0 && /*#__PURE__*/React.createElement("span", {
+        className: "mono",
+        style: {
+          color: 'var(--ok)',
+          fontSize: 15
+        }
+      }, fmtPct(t.success_rate), " succeeded")
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-split",
+      role: "img",
+      "aria-label": shares.map(s => `${s.n} ${s.outcome}`).join(', ')
+    }, shares.map(s => /*#__PURE__*/React.createElement("span", {
+      key: s.outcome,
+      style: {
+        flexGrow: s.share,
+        background: OUTCOME_COLOR[s.outcome]
+      }
+    }))), /*#__PURE__*/React.createElement("div", {
+      className: "ba-tile-rows"
+    }, /*#__PURE__*/React.createElement(Line, {
+      k: "done",
+      v: t.done,
+      color: OUTCOME_COLOR.done
+    }), /*#__PURE__*/React.createElement(Line, {
+      k: "failed",
+      v: t.failed,
+      color: OUTCOME_COLOR.failed
+    }), /*#__PURE__*/React.createElement(Line, {
+      k: "stopped",
+      v: t.stopped,
+      color: OUTCOME_COLOR.stopped
+    })));
+  }
+  function TokensTile({
+    t
+  }) {
+    const top = Math.max(...t.by_agent.map(a => a.cost_usd), 0.0001);
+    return /*#__PURE__*/React.createElement(Tile, {
+      label: "Spend",
+      big: /*#__PURE__*/React.createElement(Fig, {
+        estimated: t.estimated
+      }, fmtUsd(t.cost_usd)),
+      side: /*#__PURE__*/React.createElement("span", {
+        className: "mono",
+        style: {
+          color: 'var(--text-mid)',
+          fontSize: 13
+        }
+      }, /*#__PURE__*/React.createElement(Fig, {
+        estimated: t.estimated
+      }, fmtTokens(t.input + t.output + t.cache_read + t.cache_write)), " tokens")
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-tile-rows"
+    }, /*#__PURE__*/React.createElement(Line, {
+      k: "in / out",
+      v: `${fmtTokens(t.input)} / ${fmtTokens(t.output)}`
+    }), /*#__PURE__*/React.createElement(Line, {
+      k: "cache read / write",
+      v: `${fmtTokens(t.cache_read)} / ${fmtTokens(t.cache_write)}`
+    })), t.by_agent.length > 0 && /*#__PURE__*/React.createElement("div", {
+      className: "ba-tile-rows",
+      style: {
+        borderTop: '1px solid var(--border-faint)',
+        paddingTop: 10
+      }
+    }, t.by_agent.map(a => /*#__PURE__*/React.createElement("div", {
+      key: a.agent,
+      className: "ba-kv",
+      title: `${a.agent}: ${fmtTokens(a.input)} in · ${fmtTokens(a.output)} out · ${fmtTokens(a.cache_read)} cache read · ${fmtTokens(a.cache_write)} cache write`
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 7,
+        minWidth: 0,
+        flex: 1
+      }
+    }, /*#__PURE__*/React.createElement(Swatch, {
+      color: agentColor(a.agent)
+    }), /*#__PURE__*/React.createElement("span", {
+      style: {
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis'
+      }
+    }, a.agent), /*#__PURE__*/React.createElement("span", {
+      className: "ba-minibar"
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        width: `${a.cost_usd / top * 100}%`,
+        background: agentColor(a.agent)
+      }
+    }))), /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, fmtUsd(a.cost_usd))))));
+  }
+  function ApprovalsTile({
+    a
+  }) {
+    return /*#__PURE__*/React.createElement(Tile, {
+      label: "Approvals",
+      big: a.asked,
+      foot: "auto-allowed: remembered buttons that didn't need to ask",
+      side: /*#__PURE__*/React.createElement("span", {
+        className: "mono",
+        style: {
+          color: 'var(--text-mid)',
+          fontSize: 13
+        }
+      }, "asked you")
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-tile-rows"
+    }, /*#__PURE__*/React.createElement(Line, {
+      k: "\u2713 approved",
+      v: a.approved,
+      color: "var(--ok)"
+    }), /*#__PURE__*/React.createElement(Line, {
+      k: "\u2715 denied",
+      v: a.denied,
+      color: "var(--danger)"
+    }), /*#__PURE__*/React.createElement(Line, {
+      k: "auto-allowed",
+      v: a.auto_allowed,
+      color: "var(--accent)"
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "ba-tile-rows",
+      style: {
+        borderTop: '1px solid var(--border-faint)',
+        paddingTop: 10
+      }
+    }, /*#__PURE__*/React.createElement(Line, {
+      k: "median time to answer",
+      v: fmtMs(a.median_answer_ms)
+    })));
+  }
+  function SavedTile({
+    s
+  }) {
+    return /*#__PURE__*/React.createElement(Tile, {
+      label: "Saved by replays",
+      big: /*#__PURE__*/React.createElement(Fig, {
+        estimated: true,
+        tip: SAVED_TIP
+      }, fmtUsd(s.cost_saved_usd)),
+      foot: "\u2248 each replayed step priced at your average model step",
+      side: /*#__PURE__*/React.createElement("span", {
+        className: "mono",
+        style: {
+          color: 'var(--text-mid)',
+          fontSize: 13
+        }
+      }, s.flow_replays, " replays")
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-tile-rows"
+    }, /*#__PURE__*/React.createElement(Line, {
+      k: "model calls skipped",
+      v: s.model_calls_saved,
+      color: "var(--tier-replay)"
+    }), /*#__PURE__*/React.createElement(Line, {
+      k: "flow replays",
+      v: s.flow_replays,
+      color: "var(--tier-replay)"
+    }), /*#__PURE__*/React.createElement(Line, {
+      k: "time in the browser",
+      v: fmtMinutes(s.browser_minutes),
+      color: "var(--text-lo)",
+      title: "minutes Druzhe worked in Chrome for you"
+    })));
+  }
+  function AgentsStrip({
+    agents,
+    go
+  }) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-strip",
+      "aria-label": "Agents"
+    }, agents.map(a => /*#__PURE__*/React.createElement("button", {
+      key: a.agent,
+      type: "button",
+      className: "ba-chip",
+      onClick: () => go('agents'),
+      title: a.connected ? `${a.agent} is connected` : `${a.agent} isn't connected: open Agents`
+    }, /*#__PURE__*/React.createElement(Dot, {
+      tone: a.connected ? 'ok' : 'off'
+    }), /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: a.connected ? 'var(--text-hi)' : 'var(--text-lo)'
+      }
+    }, a.agent), /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        color: 'var(--text-lo)'
+      }
+    }, a.last_used_ms ? fmtAgo(a.last_used_ms / 1000) : a.connected ? 'not used yet' : 'not connected'))));
+  }
+  const shortDay = day => new Date(day + 'T12:00:00').toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric'
+  });
+  function DayChart({
+    byDay
+  }) {
+    const [measure, setMeasure] = React.useState('tasks');
+    const [hover, setHover] = React.useState(null);
+    const {
+      agents,
+      cols,
+      max,
+      ticks
+    } = stackDays(byDay, measure);
+    const fmt = measure === 'tasks' ? v => String(Math.round(v * 10) / 10) : fmtUsd;
+    const every = Math.max(1, Math.ceil(cols.length / 8));
+    const h = hover == null ? null : cols[hover];
+    return /*#__PURE__*/React.createElement(Card, {
+      title: measure === 'tasks' ? 'Tasks per day' : 'Spend per day',
+      meta: "stacked by agent",
+      actions: /*#__PURE__*/React.createElement(Seg, {
+        value: measure,
+        onChange: setMeasure,
+        items: [{
+          value: 'tasks',
+          label: 'Tasks'
+        }, {
+          value: 'cost_usd',
+          label: '$'
+        }]
+      })
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-legend"
+    }, agents.map(a => /*#__PURE__*/React.createElement("span", {
+      key: a
+    }, /*#__PURE__*/React.createElement(Swatch, {
+      color: agentColor(a)
+    }), a))), /*#__PURE__*/React.createElement("div", {
+      className: "ba-chart",
+      onMouseLeave: () => setHover(null)
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-chart-plot"
+    }, ticks.map(t => /*#__PURE__*/React.createElement("div", {
+      key: t,
+      className: "ba-chart-grid",
+      style: {
+        bottom: `${t / max * 100}%`
+      }
+    }, /*#__PURE__*/React.createElement("span", null, fmt(t)))), /*#__PURE__*/React.createElement("div", {
+      className: "ba-chart-cols"
+    }, cols.map((c, i) => /*#__PURE__*/React.createElement("div", {
+      key: c.day,
+      className: "ba-chart-col",
+      "data-on": hover === i ? '' : undefined,
+      onMouseEnter: () => setHover(i),
+      "aria-label": `${shortDay(c.day)}: ${fmt(c.total)}`
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-chart-stack",
+      style: {
+        height: `${c.total / max * 100}%`
+      }
+    }, c.segs.map(s => /*#__PURE__*/React.createElement("span", {
+      key: s.agent,
+      style: {
+        flexGrow: s.value,
+        background: agentColor(s.agent)
+      }
+    })))))), h && /*#__PURE__*/React.createElement("div", {
+      className: "ba-chart-tip",
+      style: {
+        left: `${(hover + 0.5) / cols.length * 100}%`,
+        transform: `translateX(${hover / cols.length > 0.7 ? '-100%' : hover / cols.length < 0.3 ? '0' : '-50%'})`
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "mono",
+      style: {
+        color: 'var(--text-hi)',
+        marginBottom: 4
+      }
+    }, shortDay(h.day), " \xB7 ", fmt(h.total)), h.segs.length === 0 ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        color: 'var(--text-lo)'
+      }
+    }, "nothing") : h.segs.slice().reverse().map(s => /*#__PURE__*/React.createElement("div", {
+      key: s.agent,
+      className: "ba-kv",
+      style: {
+        gap: 14
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        display: 'inline-flex',
+        gap: 6,
+        alignItems: 'center'
+      }
+    }, /*#__PURE__*/React.createElement(Swatch, {
+      color: agentColor(s.agent)
+    }), s.agent), /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, fmt(s.value)))))), /*#__PURE__*/React.createElement("div", {
+      className: "ba-chart-x"
+    }, cols.map((c, i) => /*#__PURE__*/React.createElement("span", {
+      key: c.day
+    }, (cols.length - 1 - i) % every === 0 ? shortDay(c.day) : '')))));
+  }
+  function Sites({
+    sites
+  }) {
+    const top = Math.max(1, ...sites.map(s => s.tasks));
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Top sites",
+      pad: false
+    }, sites.length === 0 ? /*#__PURE__*/React.createElement(Empty, null, "no sites yet") : /*#__PURE__*/React.createElement("table", {
+      className: "ba-table ba-sites"
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "Site"), /*#__PURE__*/React.createElement("th", {
+      className: "num"
+    }, "Tasks"), /*#__PURE__*/React.createElement("th", {
+      className: "num"
+    }, "Asked"), /*#__PURE__*/React.createElement("th", {
+      className: "num"
+    }, "Denied"))), /*#__PURE__*/React.createElement("tbody", null, sites.map(s => /*#__PURE__*/React.createElement("tr", {
+      key: s.site
+    }, /*#__PURE__*/React.createElement("td", {
+      style: {
+        minWidth: 0
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "mono",
+      style: {
+        fontSize: 'var(--fs-label)',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        maxWidth: 190
+      }
+    }, s.site), /*#__PURE__*/React.createElement("div", {
+      className: "ba-minibar",
+      style: {
+        display: 'flex',
+        maxWidth: 'none',
+        height: 3,
+        marginTop: 3
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        width: `${s.tasks / top * 100}%`,
+        background: 'var(--accent)'
+      }
+    }))), /*#__PURE__*/React.createElement("td", {
+      className: "num"
+    }, s.tasks), /*#__PURE__*/React.createElement("td", {
+      className: "num",
+      style: {
+        color: s.approvals ? 'var(--text-hi)' : 'var(--text-faint)'
+      }
+    }, s.approvals), /*#__PURE__*/React.createElement("td", {
+      className: "num",
+      style: {
+        color: s.denied ? 'var(--danger)' : 'var(--text-faint)'
+      }
+    }, s.denied))))));
+  }
+  function Approvals({
+    a
+  }) {
+    if (!a.approved && !a.denied) return /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--text-faint)'
+      }
+    }, "\u2013");
+    return /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        display: 'inline-flex',
+        gap: 8
+      }
+    }, a.approved > 0 && /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--ok)'
+      },
+      title: `${a.approved} approved`
+    }, "\u2713", a.approved), a.denied > 0 && /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--danger)'
+      },
+      title: `${a.denied} denied`
+    }, "\u2715", a.denied));
+  }
+  function Outcome({
+    outcome
+  }) {
+    return /*#__PURE__*/React.createElement(Badge, {
+      tone: tone(outcome)
+    }, /*#__PURE__*/React.createElement(Dot, {
+      tone: tone(outcome),
+      pulse: outcome === 'running'
+    }), outcome);
+  }
+  function TasksTable({
+    tasks,
+    go,
+    nowMs
+  }) {
+    const [all, setAll] = React.useState(false);
+    const rows = all ? tasks : tasks.slice(0, 10);
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Recent tasks",
+      meta: `${tasks.length} newest`,
+      pad: false,
+      actions: tasks.length > 10 && /*#__PURE__*/React.createElement(Button, {
+        size: "sm",
+        variant: "ghost",
+        onClick: () => setAll(!all)
+      }, all ? 'Show fewer' : `Show all ${tasks.length}`)
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-table-wrap"
+    }, /*#__PURE__*/React.createElement("table", {
+      className: "ba-table ba-tasks"
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "When"), /*#__PURE__*/React.createElement("th", null, "Task"), /*#__PURE__*/React.createElement("th", null, "Agent"), /*#__PURE__*/React.createElement("th", {
+      className: "num"
+    }, "Steps"), /*#__PURE__*/React.createElement("th", {
+      className: "num"
+    }, "Tokens"), /*#__PURE__*/React.createElement("th", {
+      className: "num"
+    }, "$"), /*#__PURE__*/React.createElement("th", {
+      className: "num"
+    }, "Time"), /*#__PURE__*/React.createElement("th", null, "Approvals"), /*#__PURE__*/React.createElement("th", null, "Outcome"), /*#__PURE__*/React.createElement("th", null))), /*#__PURE__*/React.createElement("tbody", null, rows.map(t => /*#__PURE__*/React.createElement("tr", {
+      key: t.id
+    }, /*#__PURE__*/React.createElement("td", {
+      className: "mono",
+      style: {
+        color: 'var(--text-lo)',
+        whiteSpace: 'nowrap',
+        fontSize: 'var(--fs-label)'
+      },
+      title: new Date(t.started_ms).toLocaleString()
+    }, fmtWhen(t.started_ms, nowMs)), /*#__PURE__*/React.createElement("td", {
+      style: {
+        minWidth: 240,
+        maxWidth: 420
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+        color: t.title ? 'var(--text-hi)' : 'var(--text-lo)'
+      },
+      title: t.title || undefined
+    }, t.title || 'task on ' + (t.sites[0] || 'a website')), /*#__PURE__*/React.createElement("div", {
+      className: "mono",
+      style: {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--text-lo)',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap'
+      }
+    }, t.sites.join(' · '))), /*#__PURE__*/React.createElement("td", {
+      style: {
+        whiteSpace: 'nowrap'
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 7
+      }
+    }, /*#__PURE__*/React.createElement(Swatch, {
+      color: agentColor(t.agent)
+    }), t.agent)), /*#__PURE__*/React.createElement("td", {
+      className: "num"
+    }, t.steps), /*#__PURE__*/React.createElement("td", {
+      className: "num",
+      title: `${t.tokens_in} in · ${t.tokens_out} out`
+    }, t.tokens_in + t.tokens_out ? /*#__PURE__*/React.createElement(Fig, {
+      estimated: t.estimated
+    }, fmtTokens(t.tokens_in + t.tokens_out)) : /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--text-faint)'
+      }
+    }, "0")), /*#__PURE__*/React.createElement("td", {
+      className: "num"
+    }, t.cost_usd ? /*#__PURE__*/React.createElement(Fig, {
+      estimated: t.estimated
+    }, fmtUsd(t.cost_usd)) : /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--text-faint)'
+      }
+    }, "$0")), /*#__PURE__*/React.createElement("td", {
+      className: "num",
+      style: {
+        color: 'var(--text-mid)'
+      }
+    }, fmtMs(t.duration_ms)), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(Approvals, {
+      a: t.approvals
+    })), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(Outcome, {
+      outcome: t.outcome
+    })), /*#__PURE__*/React.createElement("td", {
+      style: {
+        whiteSpace: 'nowrap',
+        textAlign: 'right'
+      }
+    }, t.flow && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      onClick: () => go('flows'),
+      title: `saved as flow "${t.flow}"`
+    }, "\u21BB flow"), t.recap_id && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      onClick: () => go('activity', {
+        view: 'recaps',
+        recap: t.recap_id
+      })
+    }, "recap \u2192"))))))));
+  }
+  const EMPTY_SUB = {
+    today: 'today',
+    '7d': 'in the last 7 days',
+    '30d': 'in the last 30 days',
+    all: ''
+  };
+  function EmptyState({
+    period,
+    agents,
+    go,
+    setPeriod
+  }) {
+    const connected = agents.some(a => a.connected);
+    const ever = agents.some(a => a.last_used_ms);
+    return /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement("div", {
+      className: "ba-hero-empty"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-hero-glyph",
+      "aria-hidden": "true"
+    }, "\u25B6"), /*#__PURE__*/React.createElement("h2", null, ever && period !== 'all' ? `No tasks ${EMPTY_SUB[period]}` : 'No tasks yet: ask your agent to do something on a website'), /*#__PURE__*/React.createElement("p", null, connected ? /*#__PURE__*/React.createElement("span", null, "Try \u201Ccheck which PRs are waiting for my review on GitHub\u201D or \u201Creply to my unread recruiter emails\u201D. Tasks, tokens, $ and approvals show up here.") : /*#__PURE__*/React.createElement("span", null, "Connect Claude Code, Codex or Gemini CLI first; then ask it to do a task on a website.")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        justifyContent: 'center'
+      }
+    }, !connected && /*#__PURE__*/React.createElement(Button, {
+      variant: "primary",
+      onClick: () => go('agents')
+    }, "Connect your agents"), ever && period !== 'all' && /*#__PURE__*/React.createElement(Button, {
+      onClick: () => setPeriod('all')
+    }, "Show all time"))));
+  }
+  function rangeLabel(o) {
+    const f = ms => new Date(ms).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric'
+    });
+    const a = f(o.from_ms);
+    const b = f(o.to_ms);
+    return a === b ? a : `${a} – ${b}`;
+  }
+  function Overview({
+    api,
+    go,
+    params,
+    setParams
+  }) {
+    const period = PERIODS.some(p => p.value === params.period) ? params.period : '7d';
+    const res = useAsync(() => api.overview(period), [api, period]);
+    const o = res.data;
+    const setPeriod = p => setParams(p === '7d' ? {} : {
+      period: p
+    });
+    const source = o && (o.usage_source === 'logs' ? "tokens from your agents' logs" : "tokens estimated: agents' logs not read");
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-page"
+    }, /*#__PURE__*/React.createElement(PageHead, {
+      title: "Overview",
+      sub: o ? `${rangeLabel(o)} · ${source}` : 'what Druzhe did for you'
+    }, /*#__PURE__*/React.createElement(Seg, {
+      value: period,
+      onChange: setPeriod,
+      items: PERIODS
+    })), /*#__PURE__*/React.createElement(ErrorLine, {
+      error: res.error,
+      onRetry: res.reload
+    }), !o ? !res.error && /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Loading, null)) : /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid"
+    }, o.agents.length > 0 && /*#__PURE__*/React.createElement(AgentsStrip, {
+      agents: o.agents,
+      go: go
+    }), overviewEmpty(o) ? /*#__PURE__*/React.createElement(EmptyState, {
+      period: period,
+      agents: o.agents,
+      go: go,
+      setPeriod: setPeriod
+    }) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+      className: "ba-tiles"
+    }, /*#__PURE__*/React.createElement(TasksTile, {
+      t: o.tiles.tasks
+    }), /*#__PURE__*/React.createElement(TokensTile, {
+      t: o.tiles.tokens
+    }), /*#__PURE__*/React.createElement(ApprovalsTile, {
+      a: o.tiles.approvals
+    }), /*#__PURE__*/React.createElement(SavedTile, {
+      s: o.tiles.saved
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "ba-overview-mid"
+    }, /*#__PURE__*/React.createElement(DayChart, {
+      byDay: o.by_day
+    }), /*#__PURE__*/React.createElement(Sites, {
+      sites: o.sites
+    })), /*#__PURE__*/React.createElement(TasksTable, {
+      tasks: o.tasks,
+      go: go,
+      nowMs: o.to_ms
+    }))));
+  }
+  window.BA.pages = Object.assign(window.BA.pages || {}, {
+    Overview
+  });
+})();
 })();
 
 /* ---- pages/LiveRun.jsx ---- */
@@ -1627,7 +2493,7 @@ window.BA.ui = {
     }), /*#__PURE__*/React.createElement("span", null, "This run is paused on an irreversible action. It continues only after you decide."), /*#__PURE__*/React.createElement(Button, {
       size: "sm",
       variant: "primary",
-      onClick: () => go('confirm'),
+      onClick: () => go('approvals'),
       style: {
         marginLeft: 'auto'
       }
@@ -1731,23 +2597,28 @@ window.BA.ui = {
 })();
 })();
 
-/* ---- pages/Confirmations.jsx ---- */
+/* ---- pages/Approvals.jsx ---- */
 (function () {
-/* Confirmations: the pending queue of irreversible actions. Only a human click here resolves one. */
+/* Approvals: the pending queue of irreversible actions (only a human click here resolves one), and the
+   buttons the guard remembered per site. */
 (function () {
   const {
     Button,
     Badge,
     Card,
     Empty,
-    PageHead
+    Loading,
+    ErrorLine,
+    PageHead,
+    useAsync
   } = window.BA.ui;
   const {
     fmtAgo,
     actionLabel,
     rememberFor,
     siteOf,
-    sendingTarget
+    sendingTarget,
+    learnedRow
   } = window.BA.view;
   function Row({
     label,
@@ -1952,7 +2823,58 @@ window.BA.ui = {
       }
     }, "\u26A0 some values are still placeholders; approving runs the action with them unresolved. Deny and fill the vault or flow vars if that is wrong."));
   }
-  function Confirmations({
+
+  // What each button did when clicked, and whether the user overrode it. Forget makes it unknown again.
+  function Remembered({
+    api,
+    toast
+  }) {
+    const res = useAsync(() => api.learned(), [api]);
+    const [busy, setBusy] = React.useState(null);
+    const forget = async l => {
+      setBusy(l.key);
+      try {
+        await api.forgetLearned(l.key);
+        res.setData(res.data.filter(x => x.key !== l.key));
+        toast(`forgot ${l.name}`);
+      } catch (e) {
+        toast(e.message, 'danger');
+      }
+      setBusy(null);
+    };
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Remembered buttons",
+      meta: "learned from what each click sent; forget one to ask about it again",
+      pad: false
+    }, !res.data ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: 12
+      }
+    }, /*#__PURE__*/React.createElement(ErrorLine, {
+      error: res.error,
+      onRetry: res.reload
+    }), !res.error && /*#__PURE__*/React.createElement(Loading, null)) : res.data.length === 0 ? /*#__PURE__*/React.createElement(Empty, null, "nothing remembered yet") : /*#__PURE__*/React.createElement("div", {
+      className: "ba-table-wrap"
+    }, /*#__PURE__*/React.createElement("table", {
+      className: "ba-table"
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "Site"), /*#__PURE__*/React.createElement("th", null, "Button"), /*#__PURE__*/React.createElement("th", null, "What it did"), /*#__PURE__*/React.createElement("th", null, "Your choice"), /*#__PURE__*/React.createElement("th", null))), /*#__PURE__*/React.createElement("tbody", null, res.data.map(l => {
+      const r = learnedRow(l);
+      return /*#__PURE__*/React.createElement("tr", {
+        key: l.key
+      }, /*#__PURE__*/React.createElement("td", {
+        className: "mono"
+      }, r.site), /*#__PURE__*/React.createElement("td", {
+        className: "mono"
+      }, r.button), /*#__PURE__*/React.createElement("td", null, r.did), /*#__PURE__*/React.createElement("td", null, r.choice), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(Button, {
+        size: "sm",
+        variant: "ghost",
+        onClick: () => forget(l),
+        disabled: busy === l.key,
+        "aria-label": `Forget ${l.name} on ${r.site}`
+      }, "Forget")));
+    })))));
+  }
+  function Approvals({
     api,
     live,
     toast
@@ -1961,148 +2883,24 @@ window.BA.ui = {
     return /*#__PURE__*/React.createElement("div", {
       className: "ba-page"
     }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Confirmations",
+      title: "Approvals",
       sub: "submit, publish, pay, send and delete wait here for you. The model can't answer these."
     }, /*#__PURE__*/React.createElement(Badge, {
       tone: list.length ? 'warn' : 'outline'
-    }, list.length, " pending")), list.length === 0 ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Empty, null, "nothing waiting \u2014 new requests show up here live")) : /*#__PURE__*/React.createElement("div", {
+    }, list.length, " pending")), /*#__PURE__*/React.createElement("div", {
       className: "ba-grid"
-    }, list.map(c => /*#__PURE__*/React.createElement(Item, {
+    }, list.length === 0 ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Empty, null, "nothing waiting \u2014 new requests show up here live")) : list.map(c => /*#__PURE__*/React.createElement(Item, {
       key: c.id,
       c: c,
       api: api,
       toast: toast
-    }))));
+    })), /*#__PURE__*/React.createElement(Remembered, {
+      api: api,
+      toast: toast
+    })));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
-    Confirmations
-  });
-})();
-})();
-
-/* ---- pages/Recaps.jsx ---- */
-(function () {
-/* Recaps: one card per finished task (host tasks, standalone runs, flow replays): what was done,
-   steps, time, tokens and cost when known, the GIF if recorded, and the flow it was saved as. */
-(function () {
-  const {
-    Button,
-    Badge,
-    Card,
-    Empty,
-    Loading,
-    ErrorLine,
-    PageHead,
-    Stat,
-    useAsync
-  } = window.BA.ui;
-  const {
-    fmtAgo,
-    fmtMs,
-    fmtTokens,
-    fmtUsd
-  } = window.BA.view;
-  function RecapCard({
-    r,
-    go
-  }) {
-    const replay = r.tokens === 0;
-    return /*#__PURE__*/React.createElement(Card, {
-      className: "ba-row-in"
-    }, /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'flex',
-        gap: 10,
-        alignItems: 'baseline',
-        flexWrap: 'wrap',
-        marginBottom: 12
-      }
-    }, /*#__PURE__*/React.createElement("div", {
-      style: {
-        fontFamily: 'var(--font-display)',
-        fontSize: 'var(--fs-h3)',
-        fontWeight: 600,
-        flex: '1 1 320px',
-        minWidth: 0,
-        overflowWrap: 'anywhere'
-      }
-    }, r.title), /*#__PURE__*/React.createElement("span", {
-      className: "mono",
-      style: {
-        fontSize: 'var(--fs-micro)',
-        color: 'var(--text-lo)'
-      }
-    }, r.task_id, " \xB7 ", fmtAgo(r.ended_at))), /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
-        gap: 16
-      }
-    }, /*#__PURE__*/React.createElement(Stat, {
-      label: "steps",
-      value: r.steps
-    }), /*#__PURE__*/React.createElement(Stat, {
-      label: "time",
-      value: fmtMs(r.wall_ms)
-    }), /*#__PURE__*/React.createElement(Stat, {
-      label: "tokens",
-      value: r.tokens == null ? '–' : fmtTokens(r.tokens),
-      sub: r.tokens == null ? 'host subscription' : replay ? '0 model calls' : null
-    }), /*#__PURE__*/React.createElement(Stat, {
-      label: "cost",
-      value: r.cost_usd == null ? '–' : fmtUsd(r.cost_usd),
-      tone: r.cost_usd ? 'accent' : null
-    })), (r.flow || r.gif) && /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'center',
-        flexWrap: 'wrap',
-        marginTop: 12
-      }
-    }, r.flow && /*#__PURE__*/React.createElement(Badge, {
-      tone: "ok"
-    }, "saved as flow"), r.flow && /*#__PURE__*/React.createElement(Button, {
-      size: "sm",
-      variant: "ghost",
-      onClick: () => go('flows')
-    }, r.flow, " \u2192"), r.gif && /*#__PURE__*/React.createElement("span", {
-      className: "mono",
-      title: "GIF of the run",
-      style: {
-        fontSize: 'var(--fs-micro)',
-        color: 'var(--text-mid)',
-        overflowWrap: 'anywhere'
-      }
-    }, "GIF \xB7 ", r.gif)));
-  }
-  function Recaps({
-    api,
-    live,
-    go
-  }) {
-    const list = useAsync(() => api.recaps(), [api]);
-    // Live recaps arrive by SSE; the fetched list fills in what happened before this tab opened.
-    const seen = new Set((live.recaps || []).map(r => r.task_id));
-    const all = (live.recaps || []).concat((list.data || []).filter(r => !seen.has(r.task_id)));
-    return /*#__PURE__*/React.createElement("div", {
-      className: "ba-page"
-    }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Recaps",
-      sub: "what each finished task did, what it cost, and the flow it was saved as"
-    }), /*#__PURE__*/React.createElement(ErrorLine, {
-      error: list.error,
-      onRetry: list.reload
-    }), list.loading && !list.data && !all.length ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Loading, null)) : all.length === 0 ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Empty, null, "no finished tasks yet \u2014 recaps show up here when a task ends")) : /*#__PURE__*/React.createElement("div", {
-      className: "ba-grid"
-    }, all.map(r => /*#__PURE__*/React.createElement(RecapCard, {
-      key: r.task_id,
-      r: r,
-      go: go
-    }))));
-  }
-  window.BA.pages = Object.assign(window.BA.pages || {}, {
-    Recaps
+    Approvals
   });
 })();
 })();
@@ -2674,23 +3472,33 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 })();
 })();
 
-/* ---- pages/Audit.jsx ---- */
+/* ---- pages/Activity.jsx ---- */
 (function () {
-/* Audit log: append-only record of every action, confirmation and block. Filtered server-side. */
+/* Activity: what happened, two ways. Recaps: one card per finished task (host tasks, standalone runs,
+   flow replays): what was done, steps, time, tokens and cost when known, the GIF if recorded, and the
+   flow it was saved as. Audit log: append-only record of every action, confirmation and block,
+   filtered server-side. One search box filters both. */
 (function () {
   const {
+    Button,
     Badge,
     Card,
     Input,
     Select,
+    Seg,
     Empty,
     Loading,
     ErrorLine,
     PageHead,
+    Stat,
     Tier,
     useAsync
   } = window.BA.ui;
   const {
+    fmtAgo,
+    fmtMs,
+    fmtTokens,
+    fmtUsd,
     fmtClock,
     tone
   } = window.BA.view;
@@ -2704,64 +3512,131 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }, [v, ms]);
     return d;
   }
-  function Audit({
-    api
+  function RecapCard({
+    r,
+    go,
+    focus
   }) {
-    const [q, setQ] = React.useState('');
-    const [kind, setKind] = React.useState('');
-    const [outcome, setOutcome] = React.useState('');
-    const dq = useDebounced(q, 250);
-    const res = useAsync(() => api.audit({
-      q: dq,
-      kind,
-      outcome,
-      limit: 200
-    }), [api, dq, kind, outcome]);
-    const entries = res.data ? res.data.entries : [];
+    const replay = r.tokens === 0;
+    const ref = React.useRef(null);
+    React.useEffect(() => {
+      if (focus && ref.current && ref.current.scrollIntoView) ref.current.scrollIntoView({
+        block: 'center'
+      });
+    }, [focus]);
     return /*#__PURE__*/React.createElement("div", {
-      className: "ba-page"
-    }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Audit log",
-      sub: "append-only; every action the agent took or was stopped from taking"
-    }), /*#__PURE__*/React.createElement("div", {
+      ref: ref
+    }, /*#__PURE__*/React.createElement(Card, {
+      className: "ba-row-in",
+      style: focus ? {
+        borderColor: 'var(--border-accent)',
+        boxShadow: 'var(--glow-accent)'
+      } : undefined
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 10,
+        alignItems: 'baseline',
+        flexWrap: 'wrap',
+        marginBottom: 12
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontFamily: 'var(--font-display)',
+        fontSize: 'var(--fs-h3)',
+        fontWeight: 600,
+        flex: '1 1 320px',
+        minWidth: 0,
+        overflowWrap: 'anywhere'
+      }
+    }, r.title), /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--text-lo)'
+      }
+    }, r.task_id, " \xB7 ", fmtAgo(r.ended_at))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
+        gap: 16
+      }
+    }, /*#__PURE__*/React.createElement(Stat, {
+      label: "steps",
+      value: r.steps
+    }), /*#__PURE__*/React.createElement(Stat, {
+      label: "time",
+      value: fmtMs(r.wall_ms)
+    }), /*#__PURE__*/React.createElement(Stat, {
+      label: "tokens",
+      value: r.tokens == null ? '–' : fmtTokens(r.tokens),
+      sub: r.tokens == null ? 'host subscription' : replay ? '0 model calls' : null
+    }), /*#__PURE__*/React.createElement(Stat, {
+      label: "cost",
+      value: r.cost_usd == null ? '–' : fmtUsd(r.cost_usd),
+      tone: r.cost_usd ? 'accent' : null
+    })), (r.flow || r.gif) && /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         gap: 8,
-        marginBottom: 12,
-        flexWrap: 'wrap'
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        marginTop: 12
       }
-    }, /*#__PURE__*/React.createElement(Input, {
-      placeholder: "search summary, origin, run id",
-      value: q,
-      onChange: e => setQ(e.target.value),
+    }, r.flow && /*#__PURE__*/React.createElement(Badge, {
+      tone: "ok"
+    }, "saved as flow"), r.flow && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      onClick: () => go('flows')
+    }, r.flow, " \u2192"), r.gif && /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      title: "GIF of the run",
       style: {
-        flex: '1 1 260px',
-        width: 'auto'
-      },
-      "aria-label": "Search"
-    }), /*#__PURE__*/React.createElement(Select, {
-      value: kind,
-      onChange: e => setKind(e.target.value),
-      options: KINDS.map(k => ({
-        value: k,
-        label: k || 'all kinds'
-      })),
-      style: {
-        width: 150
-      },
-      "aria-label": "Kind"
-    }), /*#__PURE__*/React.createElement(Select, {
-      value: outcome,
-      onChange: e => setOutcome(e.target.value),
-      options: OUTCOMES.map(k => ({
-        value: k,
-        label: k || 'all outcomes'
-      })),
-      style: {
-        width: 150
-      },
-      "aria-label": "Outcome"
-    })), /*#__PURE__*/React.createElement(ErrorLine, {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--text-mid)',
+        overflowWrap: 'anywhere'
+      }
+    }, "GIF \xB7 ", r.gif))));
+  }
+  const recapMatches = (r, q) => !q || [r.title, r.task_id, r.flow].some(s => s && String(s).toLowerCase().includes(q.toLowerCase()));
+  function Recaps({
+    api,
+    live,
+    go,
+    q,
+    focus
+  }) {
+    const list = useAsync(() => api.recaps(50), [api]);
+    // Live recaps arrive by SSE; the fetched list fills in what happened before this tab opened.
+    const seen = new Set((live.recaps || []).map(r => r.task_id));
+    const all = (live.recaps || []).concat((list.data && list.data.recaps || []).filter(r => !seen.has(r.task_id))).filter(r => recapMatches(r, q));
+    return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(ErrorLine, {
+      error: list.error,
+      onRetry: list.reload
+    }), list.loading && !list.data && !all.length ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Loading, null)) : all.length === 0 ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Empty, null, q ? 'no recaps match' : 'no finished tasks yet — recaps show up here when a task ends')) : /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid"
+    }, all.map(r => /*#__PURE__*/React.createElement(RecapCard, {
+      key: r.task_id,
+      r: r,
+      go: go,
+      focus: r.task_id === focus
+    }))));
+  }
+  function Audit({
+    api,
+    q,
+    kind,
+    outcome
+  }) {
+    const res = useAsync(() => api.audit({
+      q,
+      kind,
+      outcome,
+      limit: 200
+    }), [api, q, kind, outcome]);
+    const entries = res.data ? res.data.entries : [];
+    return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(ErrorLine, {
       error: res.error,
       onRetry: res.reload
     }), /*#__PURE__*/React.createElement(Card, {
@@ -2811,203 +3686,88 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       tone: tone(e.outcome)
     }, e.outcome)))))))));
   }
-  window.BA.pages = Object.assign(window.BA.pages || {}, {
-    Audit
-  });
-})();
-})();
-
-/* ---- pages/Usage.jsx ---- */
-(function () {
-/* Usage: LLM calls, tokens, $ and replay share, per day and per task. */
-(function () {
-  const {
-    Card,
-    Seg,
-    Empty,
-    Loading,
-    ErrorLine,
-    PageHead,
-    Stat,
-    ShareBar,
-    useAsync
-  } = window.BA.ui;
-  const {
-    fmtUsd,
-    fmtTokens,
-    replayShare,
-    usageTotals
-  } = window.BA.view;
-  const pct = x => x == null ? '–' : `${Math.round(x * 100)}%`;
-  function DayBars({
-    rows
+  function Activity({
+    api,
+    live,
+    go,
+    params,
+    setParams
   }) {
-    const max = Math.max(...rows.map(r => r.cost_usd), 0.0001);
-    return /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'flex',
-        alignItems: 'flex-end',
-        gap: 4,
-        height: 120,
-        padding: '0 14px 10px'
-      }
-    }, rows.map(r => /*#__PURE__*/React.createElement("div", {
-      key: r.key,
-      title: `${r.label} · ${fmtUsd(r.cost_usd)} · ${r.llm_calls} calls · ${pct(replayShare(r))} replay`,
-      style: {
-        flex: 1,
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'flex-end',
-        height: '100%'
-      }
-    }, /*#__PURE__*/React.createElement("div", {
-      style: {
-        height: `${Math.max(2, r.cost_usd / max * 100)}%`,
-        background: r.cost_usd ? 'var(--tier-top)' : 'var(--border-hairline)',
-        borderRadius: '2px 2px 0 0',
-        transformOrigin: 'bottom',
-        animation: 'ba-meter-fill var(--dur-meter) var(--ease-out)'
-      }
-    }))));
-  }
-  function UsageTable({
-    rows,
-    first
-  }) {
-    return /*#__PURE__*/React.createElement("div", {
-      className: "ba-table-wrap"
-    }, /*#__PURE__*/React.createElement("table", {
-      className: "ba-table"
-    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, first), /*#__PURE__*/React.createElement("th", {
-      className: "num"
-    }, "Runs"), /*#__PURE__*/React.createElement("th", {
-      className: "num"
-    }, "LLM calls"), /*#__PURE__*/React.createElement("th", {
-      className: "num"
-    }, "Tokens in"), /*#__PURE__*/React.createElement("th", {
-      className: "num"
-    }, "Tokens out"), /*#__PURE__*/React.createElement("th", {
-      className: "num"
-    }, "$"), /*#__PURE__*/React.createElement("th", null, "Replay vs LLM steps"))), /*#__PURE__*/React.createElement("tbody", null, rows.map(r => {
-      const share = replayShare(r);
-      return /*#__PURE__*/React.createElement("tr", {
-        key: r.key
-      }, /*#__PURE__*/React.createElement("td", {
-        style: {
-          minWidth: 180
-        }
-      }, first === 'Day' ? /*#__PURE__*/React.createElement("span", {
-        className: "mono"
-      }, r.label) : r.label), /*#__PURE__*/React.createElement("td", {
-        className: "num"
-      }, r.runs), /*#__PURE__*/React.createElement("td", {
-        className: "num"
-      }, r.llm_calls), /*#__PURE__*/React.createElement("td", {
-        className: "num"
-      }, fmtTokens(r.input_tokens)), /*#__PURE__*/React.createElement("td", {
-        className: "num"
-      }, fmtTokens(r.output_tokens)), /*#__PURE__*/React.createElement("td", {
-        className: "num"
-      }, fmtUsd(r.cost_usd)), /*#__PURE__*/React.createElement("td", {
-        style: {
-          minWidth: 150
-        }
-      }, /*#__PURE__*/React.createElement("div", {
-        style: {
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8
-        }
-      }, /*#__PURE__*/React.createElement(ShareBar, {
-        share: share,
-        width: 90
-      }), /*#__PURE__*/React.createElement("span", {
-        className: "mono",
-        style: {
-          fontSize: 'var(--fs-micro)',
-          color: 'var(--text-mid)'
-        }
-      }, pct(share), " \xB7 ", r.replay_steps, "/", r.replay_steps + r.llm_steps))));
-    }))));
-  }
-  function Usage({
-    api
-  }) {
-    const [days, setDays] = React.useState(14);
-    const res = useAsync(() => api.usage(days), [api, days]);
-    const u = res.data;
-    const t = u ? usageTotals(u.by_day) : null;
+    const view = params.view === 'audit' ? 'audit' : 'recaps';
+    const [q, setQ] = React.useState('');
+    const [kind, setKind] = React.useState('');
+    const [outcome, setOutcome] = React.useState('');
+    const dq = useDebounced(q, 250);
     return /*#__PURE__*/React.createElement("div", {
       className: "ba-page"
     }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Usage",
-      sub: "host-mode runs are paid by your subscription; $ counts standalone API calls only"
+      title: "Activity",
+      sub: view === 'recaps' ? 'what each finished task did, what it cost, and the flow it was saved as' : 'append-only; every action the agent took or was stopped from taking'
     }, /*#__PURE__*/React.createElement(Seg, {
-      value: days,
-      onChange: setDays,
+      value: view,
+      onChange: v => setParams(v === 'audit' ? {
+        view: v
+      } : {}),
       items: [{
-        value: 7,
-        label: '7d'
+        value: 'recaps',
+        label: 'Recaps'
       }, {
-        value: 14,
-        label: '14d'
-      }, {
-        value: 30,
-        label: '30d'
+        value: 'audit',
+        label: 'Audit log'
       }]
-    })), /*#__PURE__*/React.createElement(ErrorLine, {
-      error: res.error,
-      onRetry: res.reload
-    }), !u ? /*#__PURE__*/React.createElement(Loading, null) : /*#__PURE__*/React.createElement("div", {
-      className: "ba-grid"
-    }, /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement("div", {
+    })), /*#__PURE__*/React.createElement("div", {
       style: {
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
-        gap: 16
+        display: 'flex',
+        gap: 8,
+        marginBottom: 12,
+        flexWrap: 'wrap'
       }
-    }, /*#__PURE__*/React.createElement(Stat, {
-      label: "runs",
-      value: t.runs
-    }), /*#__PURE__*/React.createElement(Stat, {
-      label: "llm calls",
-      value: t.llm_calls
-    }), /*#__PURE__*/React.createElement(Stat, {
-      label: "tokens in / out",
-      value: `${fmtTokens(t.input_tokens)} / ${fmtTokens(t.output_tokens)}`
-    }), /*#__PURE__*/React.createElement(Stat, {
-      label: "spend",
-      value: fmtUsd(t.cost_usd),
-      tone: "accent"
-    }), /*#__PURE__*/React.createElement(Stat, {
-      label: "replay share",
-      value: pct(replayShare(t)),
-      sub: `${t.replay_steps} replayed · ${t.llm_steps} llm steps`,
-      tone: "ok"
-    }))), /*#__PURE__*/React.createElement(Card, {
-      title: "Per day",
-      meta: `$ per day, last ${days}d`,
-      pad: false
-    }, u.by_day.length === 0 ? /*#__PURE__*/React.createElement(Empty, null, "no usage yet") : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    }, /*#__PURE__*/React.createElement(Input, {
+      placeholder: view === 'recaps' ? 'filter by task, flow or id' : 'search summary, origin, run id',
+      value: q,
+      onChange: e => setQ(e.target.value),
       style: {
-        paddingTop: 14
-      }
-    }, /*#__PURE__*/React.createElement(DayBars, {
-      rows: u.by_day
-    })), /*#__PURE__*/React.createElement(UsageTable, {
-      rows: u.by_day.slice().reverse(),
-      first: "Day"
-    }))), /*#__PURE__*/React.createElement(Card, {
-      title: "Per task",
-      pad: false
-    }, u.by_task.length === 0 ? /*#__PURE__*/React.createElement(Empty, null, "no runs in this window") : /*#__PURE__*/React.createElement(UsageTable, {
-      rows: u.by_task,
-      first: "Task"
-    }))));
+        flex: '1 1 260px',
+        width: 'auto'
+      },
+      "aria-label": "Filter"
+    }), view === 'audit' && /*#__PURE__*/React.createElement(Select, {
+      value: kind,
+      onChange: e => setKind(e.target.value),
+      options: KINDS.map(k => ({
+        value: k,
+        label: k || 'all kinds'
+      })),
+      style: {
+        width: 150
+      },
+      "aria-label": "Kind"
+    }), view === 'audit' && /*#__PURE__*/React.createElement(Select, {
+      value: outcome,
+      onChange: e => setOutcome(e.target.value),
+      options: OUTCOMES.map(k => ({
+        value: k,
+        label: k || 'all outcomes'
+      })),
+      style: {
+        width: 150
+      },
+      "aria-label": "Outcome"
+    })), view === 'recaps' ? /*#__PURE__*/React.createElement(Recaps, {
+      api: api,
+      live: live,
+      go: go,
+      q: dq,
+      focus: params.recap
+    }) : /*#__PURE__*/React.createElement(Audit, {
+      api: api,
+      q: dq,
+      kind: kind,
+      outcome: outcome
+    }));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
-    Usage
+    Activity
   });
 })();
 })();
@@ -3019,8 +3779,8 @@ function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t =
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
-/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults,
-   and the buttons the guard has learned per site. */
+/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, and allowlist defaults.
+   The buttons the guard learned per site live on Approvals. */
 (function () {
   const {
     Button,
@@ -3029,15 +3789,13 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     Input,
     Select,
     Dot,
-    Empty,
     Loading,
     ErrorLine,
     PageHead,
     useAsync
   } = window.BA.ui;
   const {
-    settingsErrors,
-    learnedRow
+    settingsErrors
   } = window.BA.view;
   const KINDS = ['anthropic', 'openai', 'openrouter', 'ollama', 'gemini'];
   const TIERS = [['cheap', 'single actions, form fills'], ['top', 'planning, recovery'], ['vision', 'screenshots when the AX tree is not enough']];
@@ -3088,57 +3846,6 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       "aria-label": `${tier} model`,
       onChange: e => onChange(`${pid}/${e.target.value}`)
     })));
-  }
-
-  // What each button did when clicked, and whether the user overrode it. Forget makes it unknown again.
-  function Remembered({
-    api,
-    toast
-  }) {
-    const res = useAsync(() => api.learned(), [api]);
-    const [busy, setBusy] = React.useState(null);
-    const forget = async l => {
-      setBusy(l.key);
-      try {
-        await api.forgetLearned(l.key);
-        res.setData(res.data.filter(x => x.key !== l.key));
-        toast(`forgot ${l.name}`);
-      } catch (e) {
-        toast(e.message, 'danger');
-      }
-      setBusy(null);
-    };
-    return /*#__PURE__*/React.createElement(Card, {
-      title: "Remembered buttons",
-      meta: "learned from what each click sent; forget one to ask about it again",
-      pad: false
-    }, !res.data ? /*#__PURE__*/React.createElement("div", {
-      style: {
-        padding: 12
-      }
-    }, /*#__PURE__*/React.createElement(ErrorLine, {
-      error: res.error,
-      onRetry: res.reload
-    }), !res.error && /*#__PURE__*/React.createElement(Loading, null)) : res.data.length === 0 ? /*#__PURE__*/React.createElement(Empty, null, "nothing remembered yet") : /*#__PURE__*/React.createElement("div", {
-      className: "ba-table-wrap"
-    }, /*#__PURE__*/React.createElement("table", {
-      className: "ba-table"
-    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "Site"), /*#__PURE__*/React.createElement("th", null, "Button"), /*#__PURE__*/React.createElement("th", null, "What it did"), /*#__PURE__*/React.createElement("th", null, "Your choice"), /*#__PURE__*/React.createElement("th", null))), /*#__PURE__*/React.createElement("tbody", null, res.data.map(l => {
-      const r = learnedRow(l);
-      return /*#__PURE__*/React.createElement("tr", {
-        key: l.key
-      }, /*#__PURE__*/React.createElement("td", {
-        className: "mono"
-      }, r.site), /*#__PURE__*/React.createElement("td", {
-        className: "mono"
-      }, r.button), /*#__PURE__*/React.createElement("td", null, r.did), /*#__PURE__*/React.createElement("td", null, r.choice), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(Button, {
-        size: "sm",
-        variant: "ghost",
-        onClick: () => forget(l),
-        disabled: busy === l.key,
-        "aria-label": `Forget ${l.name} on ${r.site}`
-      }, "Forget")));
-    })))));
   }
   function Settings({
     api,
@@ -3331,10 +4038,23 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
           ask_on_new_origin: e.target.checked
         })
       }))
-    }), "Ask before visiting an origin outside the list (otherwise block it)"))), /*#__PURE__*/React.createElement(Remembered, {
-      api: api,
-      toast: toast
-    })));
+    }), "Ask before visiting an origin outside the list (otherwise block it)"))), /*#__PURE__*/React.createElement(Card, {
+      title: "Token usage",
+      meta: "for the Overview page"
+    }, /*#__PURE__*/React.createElement("label", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        fontSize: 'var(--fs-sm)'
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      checked: draft.read_agent_logs !== false,
+      onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+        read_agent_logs: e.target.checked
+      }))
+    }), "Read token usage from my agents' logs (Claude Code, Codex). Only usage numbers and the first words of each request are read; nothing is stored. Off: tokens are estimated from what Druzhe sent."))));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
     Settings
@@ -3345,7 +4065,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 /* ---- pages/Welcome.jsx ---- */
 (function () {
 /* Welcome: the first run. Connects every coding agent found (MCP server + Druzhe skill) by itself,
-   then shows "Connected to your agents" and the extension. AgentsCard is reused by Connection. */
+   then shows "Connected to your agents" and the extension. AgentsCard is reused by Agents. */
 (function () {
   const {
     Button,
@@ -3676,7 +4396,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }, /*#__PURE__*/React.createElement(Button, {
       variant: "primary",
       disabled: state === 'connecting',
-      onClick: () => go('live')
+      onClick: () => go('overview')
     }, "Open the dashboard")));
   }
   window.BA.ui = Object.assign(window.BA.ui, {
@@ -3690,10 +4410,10 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 })();
 })();
 
-/* ---- pages/Connection.jsx ---- */
+/* ---- pages/Agents.jsx ---- */
 (function () {
-/* Connection: how the daemon reaches Chrome (auto-connect or extension), status, tabs, extension setup,
-   and the coding agents Druzhe is connected to (the Welcome page's card). */
+/* Agents: the coding agents Druzhe is connected to (the Welcome page's card), and how the daemon
+   reaches Chrome (auto-connect or extension): status, tabs, extension setup. */
 (function () {
   const {
     Button,
@@ -3795,7 +4515,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       tone: "danger"
     }, "Disconnected");
   }
-  function Connection({
+  function Agents({
     api,
     live,
     toast
@@ -3806,10 +4526,12 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     if (!c) return /*#__PURE__*/React.createElement("div", {
       className: "ba-page"
     }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Connection"
-    }), /*#__PURE__*/React.createElement(Empty, null, "no connection info yet"), /*#__PURE__*/React.createElement(AgentsCard, {
+      title: "Agents"
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid"
+    }, /*#__PURE__*/React.createElement(AgentsCard, {
       agents: agents
-    }));
+    }), /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Empty, null, "no Chrome connection info yet"))));
     const setMode = async mode => {
       if (mode === c.mode) return;
       setBusy(true);
@@ -3830,9 +4552,15 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     return /*#__PURE__*/React.createElement("div", {
       className: "ba-page"
     }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Connection",
-      sub: "your own Chrome, with your logins; the daemon keeps one connection open"
-    }, /*#__PURE__*/React.createElement(StatusBadge, {
+      title: "Agents",
+      sub: "the agents that use Druzhe, and your own Chrome with your logins"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 'var(--fs-micro)',
+        color: 'var(--text-lo)'
+      }
+    }, "chrome"), /*#__PURE__*/React.createElement(StatusBadge, {
       status: c.status
     })), /*#__PURE__*/React.createElement("div", {
       className: "ba-grid",
@@ -3935,7 +4663,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }, "Attach"))))));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
-    Connection
+    Agents
   });
 })();
 })();
@@ -3947,7 +4675,7 @@ function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t =
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
-/* Shell: nav + top bar, URL routing (?page=&flow=), theme, live state fed by /api/events, boot. */
+/* Shell: nav + top bar, URL routing (?page= plus page params), theme, live state fed by /api/events, boot. */
 (function () {
   const {
     Dot,
@@ -3959,45 +4687,40 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
   } = window.BA.view;
   const P = window.BA.pages;
   const PAGES = [{
+    id: 'overview',
+    label: 'Overview',
+    glyph: '◫',
+    C: P.Overview
+  }, {
     id: 'live',
     label: 'Live run',
     glyph: '▶',
     C: P.LiveRun
   }, {
-    id: 'confirm',
-    label: 'Confirmations',
+    id: 'approvals',
+    label: 'Approvals',
     glyph: '⚠',
-    C: P.Confirmations
-  }, {
-    id: 'recaps',
-    label: 'Recaps',
-    glyph: '✓',
-    C: P.Recaps
+    C: P.Approvals
   }, {
     id: 'flows',
     label: 'Flows',
     glyph: '↻',
     C: P.Flows
   }, {
-    id: 'audit',
-    label: 'Audit log',
+    id: 'activity',
+    label: 'Activity',
     glyph: '≡',
-    C: P.Audit
+    C: P.Activity
   }, {
-    id: 'usage',
-    label: 'Usage',
-    glyph: '$',
-    C: P.Usage
+    id: 'agents',
+    label: 'Agents',
+    glyph: '⇄',
+    C: P.Agents
   }, {
     id: 'settings',
     label: 'Settings',
     glyph: '⚙',
     C: P.Settings
-  }, {
-    id: 'connection',
-    label: 'Connection',
-    glyph: '⇄',
-    C: P.Connection
   },
   // Not in the nav: the first run opens it (GET /api/agents `first_run`).
   {
@@ -4007,6 +4730,17 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     C: P.Welcome,
     hidden: true
   }];
+  // Pages that were merged, so old links still land somewhere sensible.
+  const MOVED = {
+    confirm: ['approvals'],
+    recaps: ['activity'],
+    audit: ['activity', {
+      view: 'audit'
+    }],
+    connection: ['agents'],
+    usage: ['overview']
+  };
+  const PARAMS = ['flow', 'period', 'view', 'recap'];
   function store(kind) {
     try {
       return window[kind];
@@ -4023,9 +4757,14 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
   }
   function readRoute() {
     const q = new URLSearchParams(location.search);
-    const page = PAGES.some(p => p.id === q.get('page')) ? q.get('page') : 'live';
     const params = {};
-    if (q.get('flow')) params.flow = q.get('flow');
+    for (const k of PARAMS) if (q.get(k)) params[k] = q.get(k);
+    const moved = MOVED[q.get('page')];
+    if (moved) return {
+      page: moved[0],
+      params: _objectSpread(_objectSpread({}, moved[1]), params)
+    };
+    const page = PAGES.some(p => p.id === q.get('page')) ? q.get('page') : 'overview';
     return {
       page,
       params
@@ -4033,8 +4772,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
   }
   function writeRoute(page, params) {
     const q = new URLSearchParams(location.search);
-    for (const k of ['page', 'flow']) q.delete(k);
-    if (page !== 'live') q.set('page', page);
+    for (const k of ['page'].concat(PARAMS)) q.delete(k);
+    if (page !== 'overview') q.set('page', page);
     for (const [k, v] of Object.entries(params || {})) q.set(k, v);
     const s = q.toString();
     history.pushState(null, '', location.pathname + (s ? '?' + s : ''));
@@ -4216,7 +4955,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }, /*#__PURE__*/React.createElement("span", {
       className: "glyph",
       "aria-hidden": "true"
-    }, p.glyph), p.label, p.id === 'confirm' && pending > 0 && /*#__PURE__*/React.createElement("span", {
+    }, p.glyph), p.label, p.id === 'approvals' && pending > 0 && /*#__PURE__*/React.createElement("span", {
       className: "count",
       style: {
         color: 'var(--warn)'
@@ -4242,7 +4981,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }, mock ? 'mock data' : location.host || 'file'), conn && /*#__PURE__*/React.createElement("button", {
       type: "button",
       className: "ba-btn ghost sm",
-      onClick: () => go('connection'),
+      onClick: () => go('agents'),
       title: "Chrome connection"
     }, /*#__PURE__*/React.createElement(Dot, {
       tone: tone(conn.status)
@@ -4270,8 +5009,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }), pending > 0 && /*#__PURE__*/React.createElement(Button, {
       size: "sm",
       variant: "primary",
-      onClick: () => go('confirm')
-    }, pending, " to confirm"), /*#__PURE__*/React.createElement(Button, {
+      onClick: () => go('approvals')
+    }, pending, " to approve"), /*#__PURE__*/React.createElement(Button, {
       size: "sm",
       variant: "ghost",
       onClick: () => setTheme(theme === 'dark' ? 'light' : 'dark'),

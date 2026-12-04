@@ -18,17 +18,20 @@ leaves out the manifest `key`, which the store does not accept).
 Druzhe lets an AI agent do real tasks in the Chrome you already use, with your logins, while you
 watch and stay in charge.
 
-- Works with the AI you already pay for: run Druzhe as a tool inside Claude, Codex, ChatGPT or
-  Gemini, or standalone with your own API keys.
-- Asks before anything irreversible. Before a submit, publish, payment or delete, you see what will
-  be sent (the site, the method and the fields) and approve or deny it.
+- Works with the AI you already pay for: Druzhe is a tool inside Claude Code, Codex, Gemini CLI,
+  Antigravity and other MCP apps, or runs standalone with your own API keys.
+- Nothing leaves without your yes. When a click would send data (a payment, a post, a form), the
+  request is held and you see exactly what would go out: the site, the method and every field with
+  your real values. Approve or deny it.
 - Side panel: follow every step live, stop at any moment, or take over the tab and hand it back.
 - Learns as it goes: a finished task is saved as a flow that replays later with no AI calls, on
   demand or on a schedule.
 - Local by design: the extension talks only to the Druzhe program on your computer, never to a
   server of ours.
 
-Needs the Druzhe program (`brew install druzhe`, then `druzhe connect`).
+After install, a setup page checks for the Druzhe program and shows the install command for your
+system if it's missing; it updates by itself once Druzhe is linked. Needs the free Druzhe program: `brew install turman17/tap/druzhe`, then run `druzhe`, which connects
+your AI apps. Source and docs: https://github.com/turman17/druzhe
 
 ## Permissions and why
 | Permission | Why |
@@ -48,18 +51,19 @@ allows, with the user's approval for irreversible actions.
 
 **Data use disclosures**: handles website content and user activity in allowed tabs, only to
 provide the agent's function, passed to the local Druzhe program; not sold, not used for ads or
-creditworthiness. Privacy policy: `docs/privacy.md` (publish it at a public URL, e.g. the GitHub
-Pages site or the raw file on GitHub).
+creditworthiness. Privacy policy: https://github.com/turman17/druzhe/blob/main/docs/privacy.md (live once the
+repository is public).
 
 ## Images
+All in `extension/store/`, cut from a real run on the offline Larchwick demo site:
 - Store icon 128×128: `extension/static/icons/idle-128.png`.
-- Screenshots, 1280×800, from the playground Chrome on the offline fixtures (`scripts/e2e.sh` serves them):
-  1. Side panel during a run on `fixtures/sites/editor`: steps, current caption, Stop.
-  2. Approval in the side panel with "Will send" (title and tags of the story).
-  3. The page with the companion dock, cursor trail and spotlight ring.
-  4. Recap card with "Saved as flow" next to the dashboard flows library.
-  5. Popup: status and "Open side panel".
-- Small promo tile 440×280: the teal mark and "Druzhe: your browser agent, your approval".
+- Small promo tile 440×280: `promo-small.png`.
+- Screenshots 1280×800:
+  1. `1-agent.png`: Druzhe at work on the results page (cursor, ring, dock).
+  2. `2-approval.png`: "Confirm and pay" held next to the side panel's "Will send".
+  3. `3-connected.png`: the dashboard after install, "Connected to your agents".
+  4. `4-booked.png`: the booking confirmed after you approve.
+  5. `5-welcome-missing.png`: the setup page when the Druzhe program isn't installed yet.
 
 ## Publishing steps (owner)
 1. Register at the Chrome Web Store developer dashboard (one-time fee) with the owner's account.

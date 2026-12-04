@@ -31,6 +31,11 @@ export function needsSetup(lastError: string | undefined): boolean {
   return lastError !== undefined && /native messaging host (is )?(not found|forbidden)/i.test(lastError);
 }
 
+/** Why setup is needed: no host manifest at all, or one that does not list this extension's id. */
+export function setupKind(lastError: string | undefined): "missing" | "forbidden" {
+  return lastError !== undefined && /forbidden/i.test(lastError) ? "forbidden" : "missing";
+}
+
 export class Connection {
   status: ConnStatus = "connecting";
   /** Chrome's message for the last failed connect, shown with `setup` and `offline`. */
@@ -54,6 +59,13 @@ export class Connection {
   connect(): void {
     this.attempt = 0;
     this.open(true);
+  }
+
+  /** Tries again now if a failed connect is waiting out its backoff; a live port is left alone. */
+  nudge(): void {
+    if (this.port !== undefined || this.status === "connecting") return;
+    this.attempt = 0;
+    this.open(false);
   }
 
   /** Only reaches the daemon while connected; the bridge has nowhere to put it otherwise. */

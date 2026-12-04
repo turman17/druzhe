@@ -34,7 +34,7 @@ use crate::handover::Attention;
 use crate::lock;
 use crate::record::{self, Live};
 
-/// Where a command streams progress events (`bagent run` steps) to the client.
+/// Where a command streams progress events (`druzhe run` steps) to the client.
 pub type Events = mpsc::UnboundedSender<Value>;
 
 /// How long an action waits for another client's action or run on the tab to finish.
@@ -328,11 +328,11 @@ impl TabHost for ServiceTabs {
 }
 
 /// Loopback ports of our own services, which the agent, the screencast and recordings never
-/// reach: the dashboard (this process's, or the one `bagent ui` announced).
+/// reach: the dashboard (this process's, or the one `druzhe ui` announced).
 #[derive(Default)]
 struct Fence {
     ui_port: Mutex<Option<u16>>,
-    /// Where `bagent ui` announces its port to other processes.
+    /// Where `druzhe ui` announces its port to other processes.
     announced: PathBuf,
 }
 
@@ -429,15 +429,15 @@ pub struct Service {
     /// Steps, recaps and the user's Stop and Take over.
     activity: Arc<Activity>,
     next_run: AtomicU64,
-    /// Overlay on the attached tab outside `bagent run`: set while an MCP host drives.
+    /// Overlay on the attached tab outside `druzhe run`: set while an MCP host drives.
     host_overlay: AtomicBool,
-    /// What runs this service: "daemon", "ui" (`bagent ui`) or "mcp" (`bagent mcp`).
+    /// What runs this service: "daemon", "ui" (`druzhe ui`) or "mcp" (`druzhe mcp`).
     mode: Mutex<&'static str>,
-    /// The dashboard URL (with its token) under `bagent ui`, for the extension's welcome.
+    /// The dashboard URL (with its token) under `druzhe ui`, for the extension's welcome.
     dashboard_url: Mutex<Option<String>>,
     /// Ref generation of the attached tab (see `Counted`).
     generation: Arc<AtomicU64>,
-    /// One action or run at a time on the tab, across MCP, CLI, dashboard and `bagent run`.
+    /// One action or run at a time on the tab, across MCP, CLI, dashboard and `druzhe run`.
     action: Arc<tokio::sync::Mutex<()>>,
     /// What holds `action`, for the busy error.
     holder: Mutex<String>,
@@ -460,6 +460,7 @@ impl Service {
             record::recordings_dir(&p.paths),
         );
         let relay = Arc::new(ExtRelay::new(RelayConfig::default()));
+        relay.on_status_ask(crate::agents::relay_status);
         let audit = Arc::new(p.audit);
         let runs = Arc::default();
         let activity = Arc::new(Activity::new(
@@ -514,6 +515,7 @@ impl Service {
         };
         let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
         let hub = ConfirmHub::new(timeout, fallbacks(timeout));
+        hub.log_answers(paths.answers_log());
         let mut svc = Self::from_parts(Parts {
             paths,
             config,
@@ -589,7 +591,7 @@ impl Service {
         self.vault.keys()
     }
 
-    /// Reported by `status`, so `bagent mcp` knows whether it may replace this process, and
+    /// Reported by `status`, so `druzhe mcp` knows whether it may replace this process, and
     /// told to the extension.
     pub fn set_mode(&self, mode: &'static str) {
         *lock(&self.mode) = mode;
@@ -762,7 +764,7 @@ impl Service {
             Command::LearnedList => Ok(json!({"learned": self.learned.list()})),
             Command::LearnedForget { key } => {
                 if !self.learned.forget(&key)? {
-                    bail!("nothing remembered as {key:?}; see `bagent learned list`");
+                    bail!("nothing remembered as {key:?}; see `druzhe learned list`");
                 }
                 Ok(json!({"forgotten": key}))
             }
@@ -771,7 +773,7 @@ impl Service {
                     .await
             }
             Command::Run(args) => {
-                let _busy = self.exclusive("a `bagent run` task").await?;
+                let _busy = self.exclusive("a `druzhe run` task").await?;
                 crate::run::run(self, id, args, events).await
             }
         }
@@ -805,7 +807,7 @@ impl Service {
     }
 
     /// The extension as status reports it: connected only while a link is up and has said
-    /// hello; `host_installed` once `bagent setup` wrote a host manifest.
+    /// hello; `host_installed` once `druzhe setup` wrote a host manifest.
     pub fn extension_status(&self) -> Value {
         let ext = self.relay.extension_info();
         json!({
@@ -851,7 +853,7 @@ impl Service {
             ChromeMode::Extension => bail!("extension not connected: {}", extension_hint()),
             ChromeMode::Auto => match bagent_cdp::discover(dir) {
                 Ok(ws) => Ok(Source::Direct(ws)),
-                // Without `bagent setup` no extension can link: fail at once.
+                // Without `druzhe setup` no extension can link: fail at once.
                 Err(_) if crate::setup::host_installed() && ext_ready().await => {
                     Ok(Source::Extension)
                 }
@@ -905,7 +907,7 @@ impl Service {
             {
                 bail!(
                     "tab not allowed: open your own with tab_open, have the user attach it \
-                     (`bagent attach --tab {}`), or set `[chrome] any_tab = true`",
+                     (`druzhe attach --tab {}`), or set `[chrome] any_tab = true`",
                     tab.id
                 );
             }
@@ -969,7 +971,7 @@ impl Service {
         if let Some(c) = conn.as_ref() {
             return match (&c.source, &c.cdp) {
                 (Some(s), Some(cdp)) => Ok((s.clone(), cdp.clone())),
-                _ => bail!("tabs need a Chrome connection; run `bagent attach`"),
+                _ => bail!("tabs need a Chrome connection; run `druzhe attach`"),
             };
         }
         let source = self.source(&AttachArgs::default()).await?;
@@ -1104,7 +1106,7 @@ impl Service {
             if matches!(source, Source::Direct(_)) && !self.any_tab(&source) {
                 bail!(
                     "tab not allowed: open your own with tab_open, have the user attach it \
-                     (`bagent attach --tab {id}`), or set `[chrome] any_tab = true`"
+                     (`druzhe attach --tab {id}`), or set `[chrome] any_tab = true`"
                 );
             }
             let t = self.attach_tab(&source, &cdp, tab, None).await?;
@@ -1216,7 +1218,7 @@ impl Service {
         let c = conn.as_mut().ok_or_else(|| anyhow!("not connected"))?;
         self.prune(c);
         let (Some(source), Some(cdp)) = (&c.source, &c.cdp) else {
-            bail!("tab listing needs a Chrome connection; run `bagent attach`");
+            bail!("tab listing needs a Chrome connection; run `druzhe attach`");
         };
         let mut tabs = self.visible(self.list_tabs(source, cdp.as_ref()).await?);
         let any = self.any_tab(source);
@@ -1503,7 +1505,7 @@ impl Service {
         self.store
             .get(name)
             .await?
-            .ok_or_else(|| anyhow!("no flow named {name:?}; see `bagent flow list`"))
+            .ok_or_else(|| anyhow!("no flow named {name:?}; see `druzhe flow list`"))
     }
 
     async fn flow_list(&self) -> Result<Value> {
@@ -1631,7 +1633,7 @@ impl Service {
         }
     }
 
-    /// Stops run `run_id` (a replay or `bagent run`) before its next step; false if no such
+    /// Stops run `run_id` (a replay or `druzhe run`) before its next step; false if no such
     /// run is in flight.
     pub fn cancel_run(&self, run_id: &str) -> bool {
         lock(&self.runs)
@@ -1681,7 +1683,7 @@ impl Service {
     }
 
     /// Replays with zero LLM calls. A failed step is healed with a model when tiers are
-    /// configured (`bagent flow run`, the dashboard), else returned to the caller to heal.
+    /// configured (`druzhe flow run`, the dashboard), else returned to the caller to heal.
     /// The MCP host (request ids from [`HOST_ID_PREFIX`]) always heals itself: it is the
     /// brain there, and the daemon never spends the user's API keys on its behalf.
     async fn flow_run(
@@ -1951,7 +1953,7 @@ fn extension_hint() -> &'static str {
     if crate::setup::host_installed() {
         "open Chrome with the Druzhe extension loaded (its popup shows the link state)"
     } else {
-        "run `bagent setup`, then load the Druzhe extension in Chrome"
+        "run `druzhe setup`, then load the Druzhe extension in Chrome"
     }
 }
 
@@ -2903,7 +2905,7 @@ mod tests {
             ..args(true)
         };
         assert_eq!(s.attach(own).await.unwrap()["tab"]["id"], "T1");
-        // The user's own `bagent attach --tab` hands the tab over.
+        // The user's own `druzhe attach --tab` hands the tab over.
         assert_eq!(s.attach(args(false)).await.unwrap()["tab"]["id"], "U");
         // Once handed over, the host may come back to it.
         assert_eq!(s.attach(args(true)).await.unwrap()["tab"]["id"], "U");
@@ -3006,7 +3008,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_reports_the_mode() {
-        // M13: `bagent mcp` must tell a dashboard from a plain daemon.
+        // M13: `druzhe mcp` must tell a dashboard from a plain daemon.
         let (s, _, _) = svc("mode", Decision::Deny).await;
         let mode =
             || async { call(&s, json!({"action": "status"})).await.data.unwrap()["mode"].clone() };

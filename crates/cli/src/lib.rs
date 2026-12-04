@@ -14,12 +14,14 @@ pub mod daemon;
 pub mod fetchira;
 pub mod handover;
 pub mod mcp;
+pub mod overview;
 pub mod record;
 pub mod run;
 pub mod service;
 pub mod setup;
 pub mod skills;
 pub mod ui;
+pub mod usage_logs;
 
 #[cfg(test)]
 mod testkit;

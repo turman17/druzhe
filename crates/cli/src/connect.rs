@@ -83,7 +83,7 @@ pub fn pick_tab<'a>(
         if let Some(t) = s.parse::<usize>().ok().and_then(|i| tabs.get(i)) {
             return Ok(t);
         }
-        bail!("no tab {s:?}; see `bagent tabs`");
+        bail!("no tab {s:?}; see `druzhe tabs`");
     }
     if tabs.is_empty() {
         bail!("Chrome has no open tabs");

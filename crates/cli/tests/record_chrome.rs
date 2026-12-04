@@ -214,7 +214,7 @@ async fn host_overlay_follows_the_service_setting() {
         vault: Vault::from_toml("").unwrap(),
         confirm: Arc::new(Deny),
     });
-    // As `bagent mcp` does at start, before any tab is attached.
+    // As `druzhe mcp` does at start, before any tab is attached.
     svc.set_host_overlay(true).await;
     svc.attach(AttachArgs {
         ws_url: Some(chrome.ws_url().to_string()),

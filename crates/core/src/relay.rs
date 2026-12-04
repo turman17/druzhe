@@ -157,6 +157,13 @@ pub enum RelayMsg {
     },
     /// Extension -> daemon: stop the current task (side panel or the page dock's Stop).
     Stop,
+    /// Extension -> daemon: ask for `Status`, for the extension's welcome page.
+    StatusAsk,
+    /// Daemon -> extension: the Druzhe version and the coding agents it found.
+    Status {
+        version: String,
+        agents: Vec<AgentStatus>,
+    },
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
     Pong,
@@ -224,6 +231,21 @@ pub struct TabInfo {
     pub group: bool,
 }
 
+/// One coding agent as `Status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatus {
+    /// Display name, e.g. `Claude Code`.
+    pub name: String,
+    /// The agent is installed.
+    pub present: bool,
+    /// The `druzhe` MCP server is registered; none for an agent that gets only the skill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<bool>,
+    /// The Druzhe skill is installed; none for an agent that gets no skill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdpError {
     pub code: i64,
@@ -287,6 +309,30 @@ mod tests {
         rt(
             RelayMsg::ActivateTab { tab_id: 8 },
             json!({"type": "activate_tab", "tab_id": 8}),
+        );
+        rt(RelayMsg::StatusAsk, json!({"type": "status_ask"}));
+        rt(
+            RelayMsg::Status {
+                version: "0.3.0".into(),
+                agents: vec![
+                    AgentStatus {
+                        name: "Claude Code".into(),
+                        present: true,
+                        mcp: Some(true),
+                        skill: Some(false),
+                    },
+                    AgentStatus {
+                        name: "Cursor".into(),
+                        present: false,
+                        mcp: None,
+                        skill: Some(false),
+                    },
+                ],
+            },
+            json!({"type": "status", "version": "0.3.0", "agents": [
+                {"name": "Claude Code", "present": true, "mcp": true, "skill": false},
+                {"name": "Cursor", "present": false, "skill": false},
+            ]}),
         );
         rt(
             RelayMsg::Policy { any_tab: false },

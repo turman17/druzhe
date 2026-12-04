@@ -59,10 +59,25 @@ impl Paths {
         self.data_dir.join("audit.jsonl")
     }
 
-    /// One line per `bagent run`, with its full model usage (the flow `runs` table keeps
+    /// One line per `druzhe run`, with its full model usage (the flow `runs` table keeps
     /// only replays, and only healed steps' costs).
     pub fn agent_runs(&self) -> PathBuf {
         self.data_dir.join("agent-runs.jsonl")
+    }
+
+    /// One line per MCP tool call: agent, session, time and output size (no arguments).
+    pub fn calls_log(&self) -> PathBuf {
+        self.data_dir.join("calls.jsonl")
+    }
+
+    /// How long each confirmation took the user to answer.
+    pub fn answers_log(&self) -> PathBuf {
+        self.data_dir.join("answers.jsonl")
+    }
+
+    /// Token usage parsed from the agents' session logs, by file and modified time.
+    pub fn usage_cache(&self) -> PathBuf {
+        self.data_dir.join("usage-cache.json")
     }
 
     pub fn log_file(&self) -> PathBuf {
@@ -205,6 +220,22 @@ impl Default for DaemonConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsageConfig {
+    /// Read token usage from the agents' own session logs (model, usage and tool names
+    /// only); off, the dashboard estimates it from what Druzhe sent.
+    pub read_agent_logs: bool,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self {
+            read_agent_logs: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     /// `anthropic`, `openai` (any OpenAI-compatible API), `openrouter`, `gemini`, or
@@ -243,6 +274,7 @@ pub struct Config {
     pub daemon: DaemonConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub tiers: Tiers,
+    pub usage: UsageConfig,
 }
 
 impl Config {
@@ -259,7 +291,7 @@ impl Config {
         Ok(toml::from_str(s)?)
     }
 
-    /// TOML for `bagent config show`, with literal API keys replaced by `***`.
+    /// TOML for `druzhe config show`, with literal API keys replaced by `***`.
     pub fn redacted_toml(&self) -> Result<String> {
         let mut c = self.clone();
         for p in c.providers.values_mut() {
