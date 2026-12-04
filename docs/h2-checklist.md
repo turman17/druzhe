@@ -10,7 +10,7 @@ you really want to happen (a real publish, a real application); otherwise Deny.
 
 ## 1. Setup (about 10 minutes)
 
-1. `cargo install --path crates/cli --locked`, then `bagent --version` prints `bagent 0.1.0`.
+1. `cargo install --path crates/cli --locked`, then `druzhe --version` prints `druzhe 0.1.0`.
 2. In your everyday Chrome (144+), open `chrome://inspect/#remote-debugging` and turn the toggle
    on. Chrome then shows an **Allow** prompt on each new connection; click it when it appears.
 3. Log in to the sites you will use (Medium or Substack, and the job board) in that Chrome.
@@ -41,7 +41,7 @@ you really want to happen (a real publish, a real application); otherwise Deny.
    claude mcp add --transport stdio --scope user bagent -- bagent mcp
    ```
 
-   Close `bagent ui` first if it is running: only one process may drive Chrome.
+   Close `druzhe ui` first if it is running: only one process may drive Chrome.
 
 ## 2. How approvals reach you
 
@@ -109,7 +109,7 @@ new conversation each run. Method details: [bench.md](bench.md#claude-in-chrome-
 - Interactive runs: `/cost` (API key) or the claude.ai usage meter (subscription), before and
   after each run.
 - bagent's own audit trail: `~/.local/share/browser-agent/audit.jsonl` (each action and each
-  approve/deny), or the dashboard (`bagent ui`, after the MCP session ends).
+  approve/deny), or the dashboard (`druzhe ui`, after the MCP session ends).
 
 ## 6. Where results go
 

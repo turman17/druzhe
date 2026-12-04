@@ -1,4 +1,4 @@
-//! `bagent setup`: registers `bagent` as Chrome's native messaging host for the extension.
+//! `druzhe setup`: registers `bagent` as Chrome's native messaging host for the extension.
 //! It writes a wrapper script into the data dir and `com.druzhe.bridge.json` (pointing at it)
 //! into each browser's `NativeMessagingHosts` dir. macOS and Linux only. `druzhe connect`
 //! does that and registers the MCP server with each installed host app, asking for each.
@@ -301,7 +301,7 @@ fn sh_quote(s: &str) -> String {
 
 fn wrapper_script(exe: &Path, exports: &[(String, String)]) -> String {
     let mut out = String::from(
-        "#!/bin/sh\n# Written by `bagent setup`: Chrome starts this as the native messaging host.\n",
+        "#!/bin/sh\n# Written by `druzhe setup`: Chrome starts this as the native messaging host.\n",
     );
     for (k, v) in exports {
         out.push_str(&format!("export {k}={}\n", sh_quote(v)));

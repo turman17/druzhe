@@ -1,5 +1,5 @@
 //! The daemon process: a Unix socket (0600) speaking the JSON-lines API, a pid file, and
-//! an idle exit. Clients autostart it as a detached `bagent daemon` when the socket is dead.
+//! an idle exit. Clients autostart it as a detached `druzhe daemon` when the socket is dead.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -273,7 +273,7 @@ impl Client {
     }
 }
 
-/// Starts `bagent daemon` in a new session with no stdio, so it outlives the CLI, a Ctrl-C
+/// Starts `druzhe daemon` in a new session with no stdio, so it outlives the CLI, a Ctrl-C
 /// in the terminal does not reach it, and it has no controlling terminal to prompt on.
 fn spawn_daemon() -> Result<()> {
     let exe = std::env::current_exe()?;

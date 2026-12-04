@@ -1,4 +1,4 @@
-//! `bagent run`: the standalone agent inside the daemon, on the daemon's Chrome connection
+//! `druzhe run`: the standalone agent inside the daemon, on the daemon's Chrome connection
 //! and confirmation chain. Providers come from the config (`env:` keys) or, with none
 //! configured, from the usual API key variables. Each tier's provider and the browser are
 //! wrapped in meters so every action streams with the tier, model, tokens and $ behind it.
@@ -230,7 +230,7 @@ fn router(config: &Config, args: &RunArgs, meter: &Arc<Mutex<Meter>>) -> Result<
     Ok(router)
 }
 
-/// The configured tiers for healing a replayed flow outside `bagent run` (`flow run`); an
+/// The configured tiers for healing a replayed flow outside `druzhe run` (`flow run`); an
 /// error when no provider or API key is set.
 pub(crate) fn heal_router(config: &Config) -> Result<Router> {
     router(config, &RunArgs::default(), &Arc::default())
@@ -796,7 +796,7 @@ fn usage_json(m: &Metrics) -> Value {
     })
 }
 
-/// `bagent run` in the terminal: prints steps as they stream, then the summary.
+/// `druzhe run` in the terminal: prints steps as they stream, then the summary.
 pub async fn cli(paths: &Paths, args: RunArgs, json: bool) -> Result<i32> {
     let mut client = Client::connect_or_spawn(paths).await?;
     let resp = client

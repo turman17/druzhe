@@ -37,12 +37,12 @@ cargo test --locked --workspace -- --ignored
 # One block per scenario: run the CLI against "$FIXTURE_BASE_URL/<site>/" and assert the
 # outcome (confirmation page, published URL, captcha handover, banner dismissed).
 #
-# Learn -> replay -> heal with the `script` provider (no API key): `bagent run` learns flow
+# Learn -> replay -> heal with the `script` provider (no API key): `druzhe run` learns flow
 # ats-cli on ats/, replays it with 0 LLM calls, then replays it on ats-v2/ (new ids and
 # labels), where the stored locator fails and the step heals. The form URL is the `form`
 # var, so the same flow runs on both pages.
 cargo build --locked -q -p bagent
-bagent="$PWD/target/debug/bagent"
+bagent="$PWD/target/debug/druzhe"
 # Short: the daemon socket lives under it and must fit in sun_path.
 c=$(mktemp -d /tmp/bgc.XXXXXX)
 "$CHROME_PATH" --headless=new --no-sandbox --disable-gpu --no-first-run \
@@ -143,7 +143,7 @@ trap 'kill "$server" 2>/dev/null || true' EXIT
 # ---- end learned approvals -------------------------------------------------------------
 
 # ---- extension over native messaging (ADR 0010) ----------------------------------------
-# The real Druzhe extension in Chrome: `bagent setup` registers the host in the profile, the
+# The real Druzhe extension in Chrome: `druzhe setup` registers the host in the profile, the
 # extension links with no pairing, actions land in the page,
 # the agent works only in its own tabs (two, switching between them), a user tab is refused,
 # and a restarted daemon is relinked with no clicks. Branded Chrome ignores --load-extension,
@@ -156,8 +156,8 @@ else
   mkdir -p "$x/c" "$x/d" "$x/r"
   # Chrome starts the native host itself; macOS privacy blocks it from launching a binary
   # under ~/Documents (dyld hangs opening it), so the host runs from a copy here.
-  cp "$bagent" "$x/bagent"
-  bagent="$x/bagent"
+  cp "$bagent" "$x/druzhe"
+  bagent="$x/druzhe"
   printf '[chrome]\nmode = "extension"\n' >"$x/c/config.toml"
   export BAGENT_CONFIG_DIR="$x/c" BAGENT_DATA_DIR="$x/d" BAGENT_RUNTIME_DIR="$x/r"
   "$bagent" setup --user-data-dir "$x/profile" >/dev/null
@@ -207,14 +207,14 @@ fi
 # ---- end extension ---------------------------------------------------------------------
 
 # ---- host mode (opt-in: HOST_E2E=1; spends Claude subscription tokens) -------------------
-# A real host: headless `claude -p` (haiku) with only `bagent mcp` (from PATH, so run
+# A real host: headless `claude -p` (haiku) with only `druzhe mcp` (from PATH, so run
 # `cargo install --path crates/cli --locked` first). Run 1 fills ats/ with profile
 # placeholders, saves the flow and clicks Submit, which must be DENIED: elicitation is not
 # answered headless and the native dialog is a stub on PATH that always says Deny (it never
 # approves). Run 2 only calls flow_run with a new var. Token usage -> docs/bench/<date>-host.md.
 if [ "${HOST_E2E:-0}" = 1 ]; then
   command -v claude >/dev/null || { echo "e2e.sh: HOST_E2E needs the claude CLI" >&2; exit 1; }
-  command -v bagent >/dev/null || { echo "e2e.sh: HOST_E2E needs bagent on PATH" >&2; exit 1; }
+  command -v druzhe >/dev/null || { echo "e2e.sh: HOST_E2E needs druzhe on PATH" >&2; exit 1; }
   # Short: the daemon socket lives under it and must fit in sun_path.
   h=$(mktemp -d /tmp/bgh.XXXXXX)
   "$CHROME_PATH" --headless=new --no-sandbox --disable-gpu --no-first-run \
@@ -247,7 +247,7 @@ EOF
     chmod +x "$h/bin/$d"
   done
   cat >"$h/mcp.json" <<EOF
-{"mcpServers": {"bagent": {"command": "$(command -v bagent)", "args": ["mcp"], "env": {
+{"mcpServers": {"druzhe": {"command": "$(command -v druzhe)", "args": ["mcp"], "env": {
   "PATH": "$h/bin:$PATH", "BAGENT_CONFIG_DIR": "$h/c", "BAGENT_DATA_DIR": "$h/d",
   "BAGENT_RUNTIME_DIR": "$h/r", "BAGENT_FETCHIRA": "bagent-no-such-fetchira"}}}}
 EOF
@@ -255,12 +255,12 @@ EOF
   host() {
     (cd "$h/work" && claude -p "$1" --model haiku --output-format json \
       --mcp-config "$h/mcp.json" --strict-mcp-config --setting-sources project \
-      --tools "" --allowedTools 'mcp__bagent__*' --no-session-persistence)
+      --tools "" --allowedTools 'mcp__druzhe__*' --no-session-persistence)
   }
   ats="$FIXTURE_BASE_URL/ats/"
   echo "→ host run 1: record ats/ and try to submit"
-  host "Use only the bagent tools. Open $ats, take a snapshot, then fill these fields with \
-these exact literal values (they are placeholders bagent resolves, type them as written): \
+  host "Use only the druzhe tools. Open $ats, take a snapshot, then fill these fields with \
+these exact literal values (they are placeholders druzhe resolves, type them as written): \
 First Name = {{profile.first_name}}, Last Name = {{profile.last_name}}, \
 Email = {{profile.email}}, Phone = {{profile.phone}}. Fill 'Why do you want to work at Acme \
 Robotics?' with: I build reliable robots. Then call flow_save with name \"ats-apply\" and \
@@ -271,7 +271,7 @@ denied by the user; if so, stop and say DENIED." >"$h/run1.json"
   ! grep -qE '"value":"\{\{profile.*"decision":"denied"' "$h/d/audit.jsonl" || { echo "e2e.sh: a profile fill was refused" >&2; exit 1; }
 
   echo "→ host run 2: flow_run with a new var"
-  host "Call the bagent flow_run tool once with name \"ats-apply\" and vars \
+  host "Call the druzhe flow_run tool once with name \"ats-apply\" and vars \
 {\"why\": \"Robots are my passion.\"}. Do not call any other tool. Reply with the outcome \
 field only." >"$h/run2.json"
   grep -qi done "$h/run2.json" || { echo "e2e.sh: replay did not finish" >&2; cat "$h/run2.json" >&2; exit 1; }
@@ -292,7 +292,7 @@ for name, path in (("record + denied submit", sys.argv[1]), ("flow_run replay", 
                 f"{r.get('duration_ms', 0) / 1000:.1f} |")
 open(sys.argv[3], "w").write(
     "# Host-mode bench (fixtures)\n\nWritten by `HOST_E2E=1 scripts/e2e.sh`: headless "
-    "`claude -p --model haiku` with only `bagent mcp`. Usage is from `--output-format json`; "
+    "`claude -p --model haiku` with only `druzhe mcp`. Usage is from `--output-format json`; "
     "`$` is the API-equivalent cost Claude Code reports. Run 1 fills ats/ with "
     "`{{profile.*}}` placeholders, saves flow `ats-apply` and clicks Submit, which the guard "
     "denies (test stub dialog). Run 2 only calls `flow_run` with a new var: bagent replays "

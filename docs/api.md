@@ -1,11 +1,11 @@
 # Dashboard API (v1)
 
-Contract between `bagent ui` (W1, `crates/cli/src/ui.rs`) and the web UI in `webui/`. The UI's
+Contract between `druzhe ui` (W1, `crates/cli/src/ui.rs`) and the web UI in `webui/`. The UI's
 only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same shapes from
 `webui/mock/*.json`. Field names follow `crates/core` serde output (snake_case).
 
 ## Transport and auth
-- Loopback only. `bagent ui` prints `http://127.0.0.1:<port>/#token=<token>`.
+- Loopback only. `druzhe ui` prints `http://127.0.0.1:<port>/#token=<token>`.
 - The UI reads the token from the URL fragment once, keeps it in `sessionStorage`, strips the
   fragment, and sends `Authorization: Bearer <token>` on every request, SSE included. The token
   is never put in a query string.
@@ -32,7 +32,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/flows/{id}` | | `FlowDetail` |
 | PUT | `/api/flows/{id}/vars` | `{ "defaults": { name: value } }` | `FlowDetail` |
 | DELETE | `/api/flows/{id}` | | `{ "id" }` |
-| GET | `/api/flows/{id}/export` | | `Flow` (core JSON, as `bagent flow export`) |
+| GET | `/api/flows/{id}/export` | | `Flow` (core JSON, as `druzhe flow export`) |
 | POST | `/api/flows/import` | `Flow` | `FlowSummary` (409 if id+version exists) |
 | POST | `/api/flows/{id}/run` | `{ "vars": { name: value } }` | `{ "run_id" }` |
 | GET | `/api/audit?q=&kind=&outcome=&run_id=&since=&limit=200` | | `{ "entries": AuditEntry[], "total" }` |
@@ -174,5 +174,5 @@ skip frames rather than queue them.
 | `frame` | `{ jpeg, width, height, at }`: `jpeg` is base64 JPEG (quality 60, at most 1280 px), `at` unix ms when sent |
 
 ## Recordings
-`bagent run --record`, the MCP tools `record_start { name? }` / `record_stop`, write a GIF (6 fps,
+`druzhe run --record`, the MCP tools `record_start { name? }` / `record_stop`, write a GIF (6 fps,
 at most 960 px wide, at most 90 s) to `data_dir/recordings/<run>.gif`; `record_stop` returns its path.

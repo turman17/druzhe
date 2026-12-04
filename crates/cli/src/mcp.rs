@@ -1,10 +1,10 @@
-//! `bagent mcp`: an MCP server on stdio for host mode (ADR 0001); the host model drives.
+//! `druzhe mcp`: an MCP server on stdio for host mode (ADR 0001); the host model drives.
 //!
 //! Process model: only one process may hold the Chrome connection, so this one runs the
 //! `Service` in-process and also serves the daemon socket, and the CLI shares its connection.
 //! A plain daemon already on the socket is stopped and replaced; so is a dashboard (`bagent
 //! ui`), whose dashboard this process then serves on the same port with the same token;
-//! another MCP session there is an error. `bagent ui` later asks this process to serve the
+//! another MCP session there is an error. `druzhe ui` later asks this process to serve the
 //! dashboard (`ui_start`). In-process is what lets confirmations reach the user by MCP
 //! elicitation, offered next to the dashboard, the popup and the native dialog (first answer
 //! wins); approval is never a tool the model can call.
@@ -1171,7 +1171,7 @@ impl ServerHandler for Mcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(rmcp::model::Implementation::new(
-                "bagent",
+                "druzhe",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(instructions(&self.svc.profile_keys()))
@@ -1323,14 +1323,14 @@ async fn decide(peer: &Peer<RoleServer>, t: &Ticket, timeout: Duration) -> Optio
     }
 }
 
-/// The daemon socket, and the dashboard (port, token) of a `bagent ui` taken over.
+/// The daemon socket, and the dashboard (port, token) of a `druzhe ui` taken over.
 #[derive(Debug)]
 struct Claimed {
     listener: UnixListener,
     dashboard: Option<(u16, Option<String>)>,
 }
 
-/// Takes the daemon socket: stops a plain `bagent daemon` or a dashboard (`bagent ui`)
+/// Takes the daemon socket: stops a plain `druzhe daemon` or a dashboard (`druzhe ui`)
 /// holding it and waits for it to exit (it holds the socket until then). A dashboard's port
 /// and token are read first, to serve it again from here. Refuses another MCP session (each
 /// would hold its own Chrome connection).
@@ -1359,7 +1359,7 @@ async fn claim_socket(paths: &Paths) -> Result<Claimed> {
                 dashboard = port.map(|p| (p, token));
             }
             _ => bail!(
-                "another bagent MCP session (pid {shown}) holds the Chrome connection; \
+                "another Druzhe MCP session (pid {shown}) holds the Chrome connection; \
                  only one session at a time"
             ),
         }
@@ -1367,7 +1367,7 @@ async fn claim_socket(paths: &Paths) -> Result<Claimed> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while pid.is_some_and(daemon::alive) || paths.pid_file().exists() {
             if tokio::time::Instant::now() > deadline {
-                bail!("the running bagent daemon did not stop; run `bagent stop`");
+                bail!("the running Druzhe daemon did not stop; run `druzhe stop`");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1378,7 +1378,7 @@ async fn claim_socket(paths: &Paths) -> Result<Claimed> {
     })
 }
 
-/// `bagent mcp`: serves MCP on stdio until the client disconnects.
+/// `druzhe mcp`: serves MCP on stdio until the client disconnects.
 pub async fn run(paths: Paths, config: Config) -> Result<()> {
     // stdout is the protocol; logs go to stderr, which hosts keep.
     let filter = tracing_subscriber::EnvFilter::try_from_env("BAGENT_LOG")
@@ -1754,7 +1754,7 @@ mod tests {
             data_dir: dir.join("d"),
             runtime_dir: dir.join("r"),
         };
-        // A stand-in `bagent ui` process: a child to stop, its pid file, port and token.
+        // A stand-in `druzhe ui` process: a child to stop, its pid file, port and token.
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -1780,7 +1780,7 @@ mod tests {
                     let resp = json!({"id": req["id"], "success": true, "data": data});
                     w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
                     if req["action"] == "shutdown" {
-                        // As `bagent ui` exits: its files go, then the process.
+                        // As `druzhe ui` exits: its files go, then the process.
                         drop(lines);
                         crate::ui::forget_dashboard(&p);
                         let _ = std::fs::remove_file(p.pid_file());

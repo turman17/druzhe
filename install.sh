@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install Druzhe: download the prebuilt release binaries for this platform (checksum verified),
 # fall back to a source build when run from a checkout, then point at `druzhe connect`.
-# Re-runnable. Installs `druzhe` and its old-name alias `bagent`.
+# Re-runnable. Installs the `druzhe` binary.
 #
 #   curl -fsSL https://raw.githubusercontent.com/turman17/druzhe/main/install.sh | sh
 #
@@ -73,7 +73,7 @@ download_prebuilt() {
   fi
   [ -n "$tag" ] || { echo "    could not resolve latest release (set DRUZHE_VERSION=vX.Y.Z to pin)"; return 1; }
   mkdir -p "$dir"
-  # The release archive is named after the Cargo package (bagent) and holds both binaries.
+  # The release archive is named after the Cargo package (bagent) and holds the druzhe binary.
   url="https://github.com/$REPO/releases/download/$tag/bagent-$triple.tar.xz"
   echo "==> downloading druzhe $tag ($triple)…"
   curl -fsSL "$url" -o "$dir/d.tar.xz" || return 1
@@ -135,7 +135,7 @@ stage_one() {
   fi
   if ! "$tmpbin" --version >/dev/null 2>&1; then
     echo "    new $name failed to start on this system; keeping existing installation" >&2
-    rm -f "$BIN_DST/.druzhe.new.$$" "$BIN_DST/.bagent.new.$$"
+    rm -f "$tmpbin"
     exit 1
   fi
 }
@@ -152,11 +152,9 @@ commit_one() {
 
 install_binaries() {
   mkdir -p "$BIN_DST"
-  # Check both before replacing either, so a failed check never leaves a mixed install.
+  # Check the new binary starts before it replaces the installed one.
   stage_one druzhe
-  stage_one bagent
   commit_one druzhe
-  commit_one bagent
 }
 
 triple="$(target_triple)"

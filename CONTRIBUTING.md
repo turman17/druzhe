@@ -3,7 +3,7 @@
 ## Build
 
 ```sh
-cargo install --path crates/cli --locked          # druzhe (and the bagent alias)
+cargo install --path crates/cli --locked          # installs druzhe
 npm --prefix extension ci && npm --prefix extension run build   # then Load unpacked extension/dist
 ```
 

@@ -1165,7 +1165,7 @@ async fn stop_cancels_the_daemon_run_or_answers_409() {
 
 #[tokio::test]
 async fn usage_counts_every_agent_run_once_with_output_tokens() {
-    // L18: `bagent run` tasks show with their full usage; their replay's runs row (which
+    // L18: `druzhe run` tasks show with their full usage; their replay's runs row (which
     // lacks failed heal attempts) is not counted again.
     let e = env("ui-usage2").await;
     let f = flow("fill", false);
@@ -1257,7 +1257,7 @@ async fn ui_start_serves_the_dashboard_from_the_mcp_process() {
 
     // A plain daemon exits when idle: it does not serve one.
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
-    assert!(r.error.unwrap().contains("bagent stop"));
+    assert!(r.error.unwrap().contains("druzhe stop"));
 
     svc.set_mode("mcp");
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
@@ -1274,7 +1274,7 @@ async fn ui_start_serves_the_dashboard_from_the_mcp_process() {
     // Asked again: the same dashboard.
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
     assert_eq!(r.data.unwrap()["url"], url.as_str());
-    // The process's own `ask_owner` path, as `bagent ui` takes it.
+    // The process's own `ask_owner` path, as `druzhe ui` takes it.
     let got = ask_owner(&paths.socket(), 0).await.unwrap().unwrap();
     assert_eq!(got, url);
 }

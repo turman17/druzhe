@@ -1,4 +1,4 @@
-//! `bagent bench`: learn once, replay the rest, and report what each run cost.
+//! `druzhe bench`: learn once, replay the rest, and report what each run cost.
 
 #[path = "run_support/mod.rs"]
 mod common;

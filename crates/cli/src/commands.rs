@@ -106,7 +106,7 @@ pub enum Cmd {
         /// Use the extension.
         #[arg(long)]
         extension: bool,
-        /// Tab id or index from `bagent tabs`.
+        /// Tab id or index from `druzhe tabs`.
         #[arg(long)]
         tab: Option<String>,
     },
@@ -160,7 +160,7 @@ pub enum Cmd {
         #[arg(short, long)]
         depth: Option<u32>,
     },
-    /// Run one action, e.g. `bagent act click @e3`.
+    /// Run one action, e.g. `druzhe act click @e3`.
     Act {
         /// Origin allowlist for this action (comma-separated); default from config.
         #[arg(long, global = true, value_delimiter = ',')]
@@ -617,7 +617,7 @@ fn run_setup(paths: &Paths, opts: &setup::Options, uninstall: bool) -> Result<i3
     }
     println!(
         "\nNext: load the Druzhe extension in Chrome (chrome://extensions, Developer mode, \
-         Load unpacked: extension/dist), then run `bagent ui`. Its popup shows Connected."
+         Load unpacked: extension/dist), then run `druzhe ui`. Its popup shows Connected."
     );
     Ok(0)
 }

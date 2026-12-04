@@ -1,4 +1,4 @@
-//! `bagent flow run` heals a broken step with a model when tiers are configured; the MCP
+//! `druzhe flow run` heals a broken step with a model when tiers are configured; the MCP
 //! host's replay never does (the host is the brain).
 
 #[path = "run_support/mod.rs"]
@@ -67,7 +67,7 @@ fn run() -> Command {
 
 #[tokio::test]
 async fn flow_run_heals_with_the_configured_tiers() {
-    // M9: `bagent flow run` replayed with NoHeal, so the CLI never healed a step.
+    // M9: `druzhe flow run` replayed with NoHeal, so the CLI never healed a step.
     let h = harness("heal").await;
     let r = h.call(run()).await;
     let d = r.data.unwrap_or_else(|| panic!("{:?}", r.error));

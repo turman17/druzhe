@@ -59,7 +59,7 @@ impl Paths {
         self.data_dir.join("audit.jsonl")
     }
 
-    /// One line per `bagent run`, with its full model usage (the flow `runs` table keeps
+    /// One line per `druzhe run`, with its full model usage (the flow `runs` table keeps
     /// only replays, and only healed steps' costs).
     pub fn agent_runs(&self) -> PathBuf {
         self.data_dir.join("agent-runs.jsonl")
@@ -291,7 +291,7 @@ impl Config {
         Ok(toml::from_str(s)?)
     }
 
-    /// TOML for `bagent config show`, with literal API keys replaced by `***`.
+    /// TOML for `druzhe config show`, with literal API keys replaced by `***`.
     pub fn redacted_toml(&self) -> Result<String> {
         let mut c = self.clone();
         for p in c.providers.values_mut() {

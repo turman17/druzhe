@@ -1,4 +1,4 @@
-//! `bagent bench <tasks.toml>`: runs each task N times through the daemon, the first run
+//! `druzhe bench <tasks.toml>`: runs each task N times through the daemon, the first run
 //! learning a flow and the rest replaying it, and writes a JSON + markdown report. Method and
 //! the manual Claude in Chrome comparison: docs/bench.md.
 
@@ -32,7 +32,7 @@ pub struct BenchFile {
 #[serde(deny_unknown_fields)]
 pub struct BenchTask {
     pub name: String,
-    /// The `bagent run` task text; `${VAR}` takes the environment variable.
+    /// The `druzhe run` task text; `${VAR}` takes the environment variable.
     pub task: String,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
@@ -147,7 +147,7 @@ pub async fn run(
 
 pub fn markdown(date: &str, rows: &[BenchRow]) -> String {
     let mut s = format!(
-        "# Bench {date}\n\nStandalone `bagent run`; run 1 learns the flow, later runs replay it. \
+        "# Bench {date}\n\nStandalone `druzhe run`; run 1 learns the flow, later runs replay it. \
          Method: docs/bench.md.\n\n\
          | task | run | mode | ok | llm calls | input | output | cache read | cache write | $ | wall s | host tokens |\n\
          |---|---|---|---|---|---|---|---|---|---|---|---|\n"
@@ -211,7 +211,7 @@ fn date_from_days(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `bagent bench` in the terminal.
+/// `druzhe bench` in the terminal.
 pub async fn cli(paths: &Paths, file: &Path, out: &Path, json: bool) -> Result<i32> {
     let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
     let spec = BenchFile::parse(&text)?;
