@@ -38,3 +38,7 @@ wiremock = "0.6.5"
 strip = true
 lto = "thin"
 codegen-units = 1
+
+# cargo-dist builds release archives with this profile.
+[profile.dist]
+inherits = "release"
