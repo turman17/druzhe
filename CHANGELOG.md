@@ -4,7 +4,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
-The first release, with the v2 polish: Druzhe's own name, look and installer. Not released yet.
+## [0.1.0] - 2026-12-04
+
+The first public release: Druzhe's own name, look and installer.
 
 ### Added
 - Install in a minute: `brew install turman17/tap/druzhe`, the `install.sh` script, or
