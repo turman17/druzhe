@@ -2,6 +2,8 @@
 
 **A browser agent for your own Chrome that asks before anything leaves it.**
 
+[Website](https://turman17.github.io/Druzhe-website/) · [Install](https://turman17.github.io/Druzhe-website/docs/install/) · [Compare](https://turman17.github.io/Druzhe-website/compare/claude-in-chrome/) · [Changelog](CHANGELOG.md)
+
 [![Release](https://img.shields.io/github/v/release/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/releases)
 [![Downloads](https://img.shields.io/github/downloads/turman17/druzhe/total?style=flat-square&label=downloads&color=0F766E)](https://github.com/turman17/druzhe/releases)
 [![npm installs](https://img.shields.io/npm/dt/druzhe?style=flat-square&label=npm%20installs&color=0F766E)](https://www.npmjs.com/package/druzhe)

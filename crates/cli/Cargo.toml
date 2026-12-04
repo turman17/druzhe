@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 repository = "https://github.com/turman17/druzhe"
-homepage = "https://github.com/turman17/druzhe"
+homepage = "https://turman17.github.io/Druzhe-website/"
 
 # `publish = false` hides the package from dist; the release is binaries only.
 [package.metadata.dist]
