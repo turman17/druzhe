@@ -446,7 +446,7 @@ mod tests {
         // L16: a detached daemon must not prompt on (or read from) the spawning shell.
         let _forks = FORKS.blocking_lock();
         let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "exec 3</dev/tty && echo tty || echo none"])
+        cmd.args(["-c", "(exec 3</dev/tty) 2>/dev/null && echo tty || echo none"])
             .stdin(Stdio::null())
             .stderr(Stdio::null());
         detach(&mut cmd);
