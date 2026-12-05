@@ -443,13 +443,15 @@ impl Env {
             .find(|d| setup::on_path(&argv[0], d.as_os_str()))
             .map(|d| d.join(&argv[0]))
             .ok_or_else(|| anyhow!("{} is not on PATH", argv[0]))?;
-        let out = std::process::Command::new(program)
-            .args(&argv[1..])
-            .env("HOME", &self.home)
-            .env("PATH", &self.path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| anyhow!("run {}: {e}", argv[0]))?;
+        let out = output_retrying_busy(|| {
+            std::process::Command::new(&program)
+                .args(&argv[1..])
+                .env("HOME", &self.home)
+                .env("PATH", &self.path)
+                .stdin(std::process::Stdio::null())
+                .output()
+        })
+        .map_err(|e| anyhow!("run {}: {e}", argv[0]))?;
         if out.status.success() {
             return Ok(());
         }
@@ -483,6 +485,25 @@ pub fn audit_lines(outcomes: &[Outcome]) -> Vec<ToolTiming> {
             })
         })
         .collect()
+}
+
+/// Runs `spawn`, retrying briefly while Linux reports the program as busy (ETXTBSY): a binary
+/// that was just written, e.g. by an installer, can stay open for writing in another process
+/// for a moment.
+fn output_retrying_busy(
+    mut spawn: impl FnMut() -> std::io::Result<std::process::Output>,
+) -> std::io::Result<std::process::Output> {
+    const ETXTBSY: i32 = 26;
+    let mut tries = 0;
+    loop {
+        match spawn() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -706,6 +727,26 @@ mkdir -p "$(dirname "$file")"
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_busy_program_is_retried_until_it_runs() {
+        let mut calls = 0;
+        let out = output_retrying_busy(|| {
+            calls += 1;
+            if calls < 3 {
+                return Err(std::io::Error::from_raw_os_error(26));
+            }
+            std::process::Command::new("true").output()
+        });
+        assert!(out.unwrap().status.success());
+        assert_eq!(calls, 3);
+        let mut calls = 0;
+        let err = output_retrying_busy(|| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(2))
+        });
+        assert!(err.is_err() && calls == 1, "other errors are not retried");
     }
 
     #[test]
