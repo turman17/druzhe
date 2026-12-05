@@ -1,6 +1,6 @@
 // Human checks (a CAPTCHA) the daemon needs the user to solve in a tab, and notices: blocks only the
 // user can fix (file access, a page Chrome keeps from extensions, the allowlist, a tab not handed
-// over). The daemon clears each one itself when it is passed or fixed.
+// over, an upload folder not allowed). The daemon clears each one itself when it is passed or fixed.
 
 import type { RelayMsg } from "./protocol";
 
@@ -54,7 +54,7 @@ export function toastMessage(site: string): string {
 }
 
 /** The notice kinds; anything else (`captcha`, `check`) is a human check. */
-export const NOTICES = ["file_access", "restricted_page", "allowlist", "tab_access"] as const;
+export const NOTICES = ["file_access", "restricted_page", "allowlist", "tab_access", "upload_folder"] as const;
 
 export function isNotice(kind: string): boolean {
   return (NOTICES as readonly string[]).includes(kind);

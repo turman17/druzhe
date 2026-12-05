@@ -34,14 +34,18 @@ const SHORT_PAUSE_MS: u64 = 1000;
 
 const AUTO_ATTACH: &str = "Target.setAutoAttach";
 
+/// The directories uploads may read from, shared between pages and their owner.
+pub type UploadDirs = Arc<std::sync::RwLock<Vec<PathBuf>>>;
+
 struct State {
     page: Page,
     /// Frame ids last registered on `page`, to unregister detached ones.
     synced: HashSet<String>,
     contexts: ContextCache,
     overlay: Option<Overlay>,
-    /// Directories uploads may read from; empty rejects every upload.
-    upload_dirs: Vec<PathBuf>,
+    /// Directories uploads may read from; empty rejects every upload. Shared, so the owner's
+    /// changes apply at the next upload.
+    upload_dirs: UploadDirs,
 }
 
 /// A `Browser` for one page target. Holds the page behind a lock so actions and snapshots run
@@ -229,7 +233,7 @@ impl CdpBrowser {
                 synced: HashSet::new(),
                 contexts: ContextCache::new(),
                 overlay: None,
-                upload_dirs: Vec::new(),
+                upload_dirs: UploadDirs::default(),
             }),
             cdp,
             top,
@@ -245,6 +249,13 @@ impl CdpBrowser {
     /// Sets the directories `Upload` may read files from. Files are checked after resolving
     /// symlinks, so a link inside an allowed directory can't point outside it.
     pub async fn set_upload_dirs(&self, dirs: Vec<PathBuf>) {
+        self.share_upload_dirs(Arc::new(std::sync::RwLock::new(dirs)))
+            .await;
+    }
+
+    /// Like `set_upload_dirs`, but reads `dirs` at each upload: whoever holds it can change
+    /// the list for every page at once.
+    pub async fn share_upload_dirs(&self, dirs: UploadDirs) {
         self.state.lock().await.upload_dirs = dirs;
     }
 
@@ -346,7 +357,14 @@ impl CdpBrowser {
             Action::Type { text, .. } => act::type_into(cdp, frames, node()?, text).await,
             Action::Select { values, .. } => act::select(cdp, node()?, values).await,
             Action::Check { checked, .. } => act::check(cdp, frames, node()?, *checked).await,
-            Action::Upload { paths, .. } => act::upload(cdp, node()?, paths, &st.upload_dirs).await,
+            Action::Upload { paths, .. } => {
+                let dirs = st
+                    .upload_dirs
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                act::upload(cdp, node()?, paths, &dirs).await
+            }
             Action::Press { key } => act::press(cdp, self.top.as_deref(), key).await,
             Action::Scroll { dx, dy, .. } => {
                 act::scroll(cdp, frames, target.as_ref(), *dx, *dy).await

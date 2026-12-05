@@ -1,7 +1,7 @@
 //! `Settings` for the dashboard: a view of config.toml that never carries a secret, and the
 //! write path, which accepts API keys only as `env:NAME` references.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -22,6 +22,9 @@ pub struct Settings {
     /// Also show approvals in a native dialog; absent keeps the current choice.
     #[serde(default)]
     pub native_dialog: Option<bool>,
+    /// Folders `upload` may read from (absolute or `~/`); absent keeps the current list.
+    #[serde(default)]
+    pub upload_dirs: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,11 +95,13 @@ pub fn view(c: &Config) -> Value {
         "allowlist": {"default_origins": c.guard.allowlist, "ask_on_new_origin": false},
         "read_agent_logs": c.usage.read_agent_logs,
         "native_dialog": c.approvals.native_dialog,
+        "upload_dirs": c.guard.upload_dirs,
     })
 }
 
-/// Applies `s` to `c`. Errors are for the user (400).
-pub fn apply(c: &mut Config, s: Settings) -> Result<()> {
+/// Applies `s` to `c`. Errors are for the user (400). `own` are Druzhe's own folders, never
+/// upload folders.
+pub fn apply(c: &mut Config, s: Settings, own: &[PathBuf]) -> Result<()> {
     let mut providers = std::collections::BTreeMap::new();
     for p in s.providers {
         if p.id.is_empty() || p.id.contains('/') {
@@ -140,6 +145,14 @@ pub fn apply(c: &mut Config, s: Settings) -> Result<()> {
         vision: tier("vision", s.tiers.vision)?,
     };
     bagent_guard::OriginAllowlist::new(&s.allowlist.default_origins).context("allowlist")?;
+    if let Some(dirs) = &s.upload_dirs {
+        // A folder already listed stays, even if it is gone; a new one must be a real folder
+        // and never the home folder or the root.
+        let home = crate::config::home();
+        for d in dirs.iter().filter(|d| !c.guard.upload_dirs.contains(d)) {
+            crate::config::upload_dir(d, home.as_deref(), own).context("upload folders")?;
+        }
+    }
     c.providers = providers;
     c.tiers = tiers;
     c.guard.allowlist = s.allowlist.default_origins;
@@ -148,6 +161,9 @@ pub fn apply(c: &mut Config, s: Settings) -> Result<()> {
     }
     if let Some(on) = s.native_dialog {
         c.approvals.native_dialog = on;
+    }
+    if let Some(dirs) = s.upload_dirs {
+        c.guard.upload_dirs = dirs;
     }
     Ok(())
 }
@@ -215,9 +231,9 @@ mod tests {
     #[test]
     fn apply_takes_env_refs_only() {
         let mut c = Config::default();
-        assert!(apply(&mut c, settings(body(json!("sk-literal")))).is_err());
-        assert!(apply(&mut c, settings(body(json!("env:")))).is_err());
-        apply(&mut c, settings(body(json!("env:ANTHROPIC_API_KEY")))).unwrap();
+        assert!(apply(&mut c, settings(body(json!("sk-literal"))), &[]).is_err());
+        assert!(apply(&mut c, settings(body(json!("env:"))), &[]).is_err());
+        apply(&mut c, settings(body(json!("env:ANTHROPIC_API_KEY"))), &[]).unwrap();
         assert_eq!(
             c.providers["anthropic"].api_key.as_deref(),
             Some("env:ANTHROPIC_API_KEY")
@@ -231,11 +247,39 @@ mod tests {
         let mut c =
             Config::parse("[providers.anthropic]\nkind = \"anthropic\"\napi_key = \"sk-x\"\n")
                 .unwrap();
-        apply(&mut c, settings(body(Value::Null))).unwrap();
+        apply(&mut c, settings(body(Value::Null)), &[]).unwrap();
         assert_eq!(c.providers["anthropic"].api_key.as_deref(), Some("sk-x"));
         let mut b = body(Value::Null);
         b["tiers"]["cheap"] = json!("nope/model");
-        assert!(apply(&mut c, settings(b)).is_err());
+        assert!(apply(&mut c, settings(b), &[]).is_err());
+    }
+
+    #[test]
+    fn upload_folders_are_checked_when_added_and_kept_when_absent() {
+        let dir = std::env::temp_dir().join(format!("bagent-ui-updirs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = Config::parse("[guard]\nupload_dirs = [\"~/gone\"]").unwrap();
+        apply(&mut c, settings(body(Value::Null)), &[]).unwrap();
+        assert_eq!(c.guard.upload_dirs, [PathBuf::from("~/gone")]);
+        let with = |dirs: Value| {
+            let mut b = body(Value::Null);
+            b["upload_dirs"] = dirs;
+            settings(b)
+        };
+        for bad in [
+            json!(["/"]),
+            json!(["~"]),
+            json!(["relative"]),
+            json!(["/no/such/dir"]),
+        ] {
+            assert!(apply(&mut c, with(bad.clone()), &[]).is_err(), "{bad}");
+        }
+        assert_eq!(view(&c)["upload_dirs"], json!(["~/gone"]));
+        apply(&mut c, with(json!(["~/gone", dir])), &[]).unwrap();
+        assert_eq!(c.guard.upload_dirs, [PathBuf::from("~/gone"), dir.clone()]);
+        apply(&mut c, with(json!([dir])), &[]).unwrap();
+        assert_eq!(c.guard.upload_dirs, std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

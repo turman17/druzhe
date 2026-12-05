@@ -49,6 +49,8 @@ pub enum Notice {
     Allowlist,
     /// The agent wants a tab the user has not handed over.
     TabAccess,
+    /// An upload reads a file from a folder outside `guard.upload_dirs`.
+    UploadFolder,
 }
 
 impl Notice {
@@ -58,10 +60,12 @@ impl Notice {
             Notice::RestrictedPage => "restricted_page",
             Notice::Allowlist => "allowlist",
             Notice::TabAccess => "tab_access",
+            Notice::UploadFolder => "upload_folder",
         }
     }
 
-    /// Fixed text plus the site's host: never anything from the page.
+    /// Fixed text plus the site's host (for `UploadFolder`, the folder "Allow this folder"
+    /// adds, empty when none may be): never anything from the page.
     pub fn message(self, site: &str) -> String {
         match self {
             Notice::FileAccess => {
@@ -73,6 +77,12 @@ impl Notice {
             }
             Notice::Allowlist => format!("Blocked by your allowlist: {site}."),
             Notice::TabAccess => "Druzhe wants to use this tab.".into(),
+            Notice::UploadFolder if site.is_empty() => {
+                "Move the file into a folder like ~/Downloads, or add a folder in Settings.".into()
+            }
+            Notice::UploadFolder => {
+                format!("Druzhe may only upload files from folders you allow: {site}.")
+            }
         }
     }
 }
@@ -101,7 +111,8 @@ pub struct Item {
     pub message: String,
     /// The extension's tab id (none in direct mode).
     pub tab_id: Option<i64>,
-    /// For an `allowlist` notice: the pattern "Allow this site" adds. Kept here, so the user's
+    /// For an `allowlist` notice: the pattern "Allow this site" adds; for `upload_folder`, the
+    /// folder "Allow this folder" adds. Kept here, so the user's
     /// fix can only add what was blocked.
     #[serde(skip)]
     pub allow: Option<String>,
@@ -376,6 +387,28 @@ pub(crate) fn site(url: &str) -> String {
         .ok()
         .and_then(|u| u.host_str().map(String::from))
         .unwrap_or_else(|| url.to_string())
+}
+
+/// Longest folder a notice shows; a longer one keeps its end.
+const MAX_FOLDER: usize = 80;
+
+/// `dir` for a notice: `~` for `home`, no control characters, at most `MAX_FOLDER`
+/// characters. The path comes from the agent's request, never from the page.
+pub(crate) fn folder_label(dir: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let shown = match home.and_then(|h| dir.strip_prefix(h).ok()) {
+        Some(rest) => std::path::Path::new("~").join(rest),
+        None => dir.to_path_buf(),
+    };
+    let clean: Vec<char> = shown
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if clean.len() <= MAX_FOLDER {
+        return clean.into_iter().collect();
+    }
+    let tail: String = clean[clean.len() - (MAX_FOLDER - 1)..].iter().collect();
+    format!("…{tail}")
 }
 
 /// A failed snapshot (the page navigating) is not a pass; the next poll looks again.
@@ -714,6 +747,33 @@ mod tests {
         assert_eq!(
             recv().await,
             serde_json::json!({"type": "attention_clear", "id": m["id"]})
+        );
+    }
+
+    #[test]
+    fn a_folder_label_uses_tilde_and_drops_control_characters() {
+        use std::path::Path;
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            folder_label(Path::new("/Users/me/Downloads"), Some(home)),
+            "~/Downloads"
+        );
+        assert_eq!(
+            folder_label(Path::new("/srv/x\u{1b}[2J\n"), Some(home)),
+            "/srv/x[2J"
+        );
+        let long = format!("/srv/{}", "a".repeat(200));
+        let l = folder_label(Path::new(&long), None);
+        assert_eq!(l.chars().count(), MAX_FOLDER);
+        assert!(l.starts_with('…') && l.ends_with("aaa"), "{l}");
+        assert_eq!(
+            Notice::UploadFolder.message("~/cv"),
+            "Druzhe may only upload files from folders you allow: ~/cv."
+        );
+        assert!(
+            Notice::UploadFolder
+                .message("")
+                .starts_with("Move the file")
         );
     }
 }

@@ -213,3 +213,9 @@ test('outcome shares and the empty overview', () => {
   assert.ok(v.overviewEmpty({ tiles: { tasks: { total: 0 } }, tasks: [] }));
   assert.ok(!v.overviewEmpty({ tiles: { tasks: { total: 1 } }, tasks: [{}] }));
 });
+
+test('uploadDirError: absolute or ~/ folders, never the root or the home folder', () => {
+  for (const ok of ['~/Documents/cv', '/srv/uploads', '~/Downloads/']) assert.equal(v.uploadDirError(ok), null, ok);
+  for (const bad of ['', '  ', 'cv', './cv', '/', '//', '~', '~/']) assert.ok(v.uploadDirError(bad), bad);
+  assert.deepEqual(Object.keys(v.settingsErrors({ providers: [], tiers: {}, upload_dirs: ['~/cv', '/'] })), ['upload:/']);
+});

@@ -2034,6 +2034,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn no_tool_can_answer_a_notice_or_add_an_upload_folder() {
+        // Only the user's channels (the extension, the dashboard) fix notices.
+        let dir = temp_dir("mcp-no-fix");
+        let (m, _) = mcp_in(&dir, Decision::Approve).await;
+        for t in Mcp::tool_router().list_all() {
+            let n = t.name.to_ascii_lowercase();
+            for w in [
+                "attention",
+                "notice",
+                "fix",
+                "upload_dir",
+                "folder",
+                "setting",
+                "config",
+            ] {
+                assert!(!n.contains(w), "tool {n} looks like a fix");
+            }
+        }
+        for action in ["attention_fix", "upload_dir_add", "allow_folder"] {
+            let a = ActArgs {
+                action: action.into(),
+                ..ActArgs::default()
+            };
+            assert!(a.to_action().is_err(), "{action}");
+        }
+        drop(m);
+        assert!(!dir.join("c").join("config.toml").exists());
+    }
+
     #[test]
     fn tab_tools_are_served_and_instructed() {
         let names: Vec<String> = Mcp::tool_router()

@@ -1,9 +1,9 @@
 //! Form controls: fill, type, select, check and file upload.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bagent_cdp::CdpTransport;
-use bagent_core::{Error, FILES_NOT_ATTACHED, Result};
+use bagent_core::{Error, FILES_NOT_ATTACHED, Result, upload_file};
 use serde_json::{Value, json};
 
 use super::{Frames, call, call_node, click, keys};
@@ -239,40 +239,6 @@ pub async fn check(
     Ok(())
 }
 
-/// File name of `p` for error messages: full paths (and vault-resolved values) stay out of
-/// errors, which reach the model and the run log.
-fn file_name(p: &str) -> String {
-    Path::new(p)
-        .file_name()
-        .map_or_else(|| "(file)".into(), |n| n.to_string_lossy().into_owned())
-}
-
-/// Canonical path of `p` if it is a file inside one of `allowed` (after resolving symlinks).
-fn allowed_file(p: &str, allowed: &[PathBuf]) -> Result<PathBuf> {
-    if allowed.is_empty() {
-        return Err(Error::Other(
-            "file upload is disabled: no upload directories are configured".into(),
-        ));
-    }
-    let name = file_name(p);
-    let abs = Path::new(p)
-        .canonicalize()
-        .map_err(|_| Error::NotFound(format!("file {name:?} not found")))?;
-    let inside = allowed
-        .iter()
-        .filter_map(|d| d.canonicalize().ok())
-        .any(|d| abs.starts_with(d));
-    if !inside {
-        return Err(Error::Other(format!(
-            "file {name:?} is outside the allowed upload directories"
-        )));
-    }
-    if !abs.is_file() {
-        return Err(Error::NotFound(format!("{name:?} is not a file")));
-    }
-    Ok(abs)
-}
-
 /// Puts local files into a file input (the element, its label's control, or a descendant).
 /// Every file must resolve to a path inside one of `allowed`. An input left with fewer files
 /// than given is an error (`FILES_NOT_ATTACHED`), never a silent success.
@@ -287,7 +253,7 @@ pub async fn upload(
     }
     let mut files = Vec::with_capacity(paths.len());
     for p in paths {
-        files.push(allowed_file(p, allowed)?.to_string_lossy().into_owned());
+        files.push(upload_file(p, allowed)?.to_string_lossy().into_owned());
     }
     let input = call_node(cdp, node, FILE_INPUT_JS).await?.ok_or_else(|| {
         Error::Other(

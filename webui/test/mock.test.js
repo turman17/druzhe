@@ -211,3 +211,16 @@ test('attention fix and decline: only open notices, which then resolve', async (
   assert.deepEqual(await api2.declineAttention(4), { declined: 4 });
   assert.deepEqual(await api2.attention(), []);
 });
+
+test('upload folders: "Allow this folder" adds the offered folder; none offered is a 400', async () => {
+  const offered = { id: 4, kind: 'upload_folder', site: '~/Downloads', message: 'Druzhe may only upload files from folders you allow: ~/Downloads.', tab_id: 7 };
+  const none = { id: 5, kind: 'upload_folder', site: '', message: 'Move the file into a folder like ~/Downloads, or add a folder in Settings.', tab_id: 7 };
+  const api = createClient({ fetch: createMockFetch({ ...fixtures, attention: [offered, none] }, { stepMs: 0 }) });
+  await assert.rejects(api.fixAttention(5), /no folder to allow/);
+  assert.deepEqual(await api.fixAttention(4), { fixed: 4 });
+  assert.deepEqual((await api.settings()).upload_dirs, ['~/Documents/cv', '~/Downloads']);
+  const s = await api.settings();
+  await assert.rejects(api.saveSettings({ ...s, upload_dirs: ['/'] }), (e) => e.status === 400);
+  const saved = await api.saveSettings({ ...s, upload_dirs: ['~/Downloads'] });
+  assert.deepEqual(saved.upload_dirs, ['~/Downloads']);
+});

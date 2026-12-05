@@ -154,6 +154,17 @@
     return s == null || s === '' || ENV_REF.test(s);
   }
 
+  // A folder for guard.upload_dirs as typed: absolute or ~/, never the root or the home folder.
+  // The daemon also checks it exists and is not a folder holding the home folder.
+  function uploadDirError(dir) {
+    const d = String(dir || '').trim();
+    if (!d) return 'enter a folder';
+    if (!d.startsWith('/') && !d.startsWith('~/') && d !== '~') return 'use an absolute path or one starting with ~/';
+    const bare = d.replace(/\/+$/, '');
+    if (bare === '' || bare === '~') return 'too broad: pick a folder inside your home folder';
+    return null;
+  }
+
   function settingsErrors(s) {
     const errs = {};
     const ids = new Set();
@@ -167,6 +178,10 @@
       if (v === 'auto') continue;
       const id = String(v || '').split('/')[0];
       if (!v || !String(v).includes('/') || !ids.has(id)) errs['tier:' + tier] = 'pick auto or <provider>/<model>';
+    }
+    for (const d of (s && s.upload_dirs) || []) {
+      const e = uploadDirError(d);
+      if (e) errs['upload:' + d] = e;
     }
     return errs;
   }
@@ -391,7 +406,7 @@
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
-    sumTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
+    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
     agentState, agentParts, welcomeState, agentErrors,
     PERIODS, agentColor, approx, fmtPct, fmtMinutes, fmtWhen, chartAgents, stackDays, niceMax, overviewEmpty, outcomeShares,

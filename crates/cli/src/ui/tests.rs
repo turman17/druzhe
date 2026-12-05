@@ -718,10 +718,27 @@ async fn settings_round_trip_rejects_literal_keys() {
     body["providers"][0]["api_key"] = json!("env:ANTHROPIC_API_KEY");
     // The guard's pattern syntax: a scheme-less `*.` wildcard, not `https://*.x`.
     body["allowlist"]["default_origins"][3] = json!("*.substack.com");
+    // Upload folders: never the root, only existing folders.
+    body["upload_dirs"] = json!(["/"]);
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body.clone())).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("too broad"), "{v}");
+    // Nor Druzhe's own folders.
+    body["upload_dirs"] = json!([e.paths.data_dir]);
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body.clone())).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    let uploads = e.paths.data_dir.parent().unwrap().join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    body["upload_dirs"] = json!([uploads]);
     // The guard has no ask-on-new-origin mode; the flag reads back false.
     let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     same_shape(&v, &mock("settings"), "Settings");
+    assert_eq!(v["upload_dirs"], json!([uploads]));
+    assert_eq!(
+        e.ui.svc.live_config().guard.upload_dirs,
+        std::slice::from_ref(&uploads)
+    );
     let written = Config::load(&e.paths.config_file()).unwrap();
     assert_eq!(
         written.tiers.top.as_deref(),
@@ -807,6 +824,8 @@ async fn saved_allowlist_applies_without_a_restart() {
         p["api_key"] = Value::Null;
     }
     body["allowlist"]["default_origins"] = json!(["only.test"]);
+    // The mock's upload folders exist only on some machines; absent keeps the current list.
+    body.as_object_mut().unwrap().remove("upload_dirs");
     let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     let r = e.ui.svc.handle(press_tab("1-2")).await;

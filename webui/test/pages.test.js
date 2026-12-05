@@ -100,7 +100,12 @@ test('LiveRun: the attention banner shows each notice with its fix, and the chec
     assert.ok(out.includes(message) && out.includes('Fix it in the Druzhe extension.'), kind);
     assert.ok(!out.includes('Allow this site') && !out.includes('Done, continue'), kind);
   }
-  for (const kind of ['allowlist', 'restricted_page', 'file_access', 'tab_access']) assert.ok(at(kind, 'm').includes('Not now'), kind);
+  for (const kind of ['allowlist', 'restricted_page', 'file_access', 'tab_access', 'upload_folder']) assert.ok(at(kind, 'm').includes('Not now'), kind);
+  const folder = at('upload_folder', 'Druzhe may only upload files from folders you allow: docs.test.');
+  assert.ok(folder.includes('Allow this folder') && !folder.includes('Fix it in the Druzhe extension.'));
+  const at2 = (site, message) => render(LR, 'LiveRun', { api, live: { run: null, confirmations: [], recaps: [], attention: [{ id: 4, kind: 'upload_folder', site, message, tab_id: 7 }] } });
+  const none = at2('', 'Move the file into a folder like ~/Downloads, or add a folder in Settings.');
+  assert.ok(none.includes('Move the file') && none.includes('Not now') && !none.includes('Allow this folder') && !none.includes('Fix it in'));
   const check = at('captcha', 'm');
   assert.ok(check.includes('solve the check on') && check.includes('Open docs.test') && !check.includes('Not now'));
   // A check and a notice open at once are both shown.
@@ -109,4 +114,14 @@ test('LiveRun: the attention banner shows each notice with its fix, and the chec
     { id: 4, kind: 'allowlist', site: 'docs.test', message: 'Blocked by your allowlist: docs.test.', tab_id: 7 },
   ] } });
   assert.ok(both.includes('shop.test') && both.includes('Allow this site'));
+});
+
+test('Settings: the upload folders card lists each folder with a remove button and an add field', () => {
+  const S = load(['pages/Settings.jsx']);
+  const out = render(S, 'UploadFolders', { dirs: ['~/Documents/cv', '/srv/uploads'], onChange: () => {} });
+  for (const s of ['Upload folders', '~/Documents/cv', '[aria-label=Remove ~/Documents/cv]', '[aria-label=Remove /srv/uploads]', '[aria-label=Upload folder]', 'Add folder']) {
+    assert.ok(out.includes(s), `missing ${s}`);
+  }
+  const empty = render(S, 'UploadFolders', { dirs: [], onChange: () => {} });
+  assert.ok(empty.includes('No folders yet'));
 });

@@ -156,6 +156,17 @@
     return s == null || s === '' || ENV_REF.test(s);
   }
 
+  // A folder for guard.upload_dirs as typed: absolute or ~/, never the root or the home folder.
+  // The daemon also checks it exists and is not a folder holding the home folder.
+  function uploadDirError(dir) {
+    const d = String(dir || '').trim();
+    if (!d) return 'enter a folder';
+    if (!d.startsWith('/') && !d.startsWith('~/') && d !== '~') return 'use an absolute path or one starting with ~/';
+    const bare = d.replace(/\/+$/, '');
+    if (bare === '' || bare === '~') return 'too broad: pick a folder inside your home folder';
+    return null;
+  }
+
   function settingsErrors(s) {
     const errs = {};
     const ids = new Set();
@@ -169,6 +180,10 @@
       if (v === 'auto') continue;
       const id = String(v || '').split('/')[0];
       if (!v || !String(v).includes('/') || !ids.has(id)) errs['tier:' + tier] = 'pick auto or <provider>/<model>';
+    }
+    for (const d of (s && s.upload_dirs) || []) {
+      const e = uploadDirError(d);
+      if (e) errs['upload:' + d] = e;
     }
     return errs;
   }
@@ -393,7 +408,7 @@
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
-    sumTotals, filterAudit, validKeyRef, settingsErrors, tone, applyEvent,
+    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
     agentState, agentParts, welcomeState, agentErrors,
     PERIODS, agentColor, approx, fmtPct, fmtMinutes, fmtWhen, chartAgents, stackDays, niceMax, overviewEmpty, outcomeShares,
@@ -860,7 +875,9 @@
           emit('attention_resolved', a);
           return json(200, { declined: a.id });
         }
-        if (a.kind !== 'allowlist' && a.kind !== 'restricted_page') return err(400, `a ${a.kind} notice is fixed in Chrome, not with a button`);
+        if (a.kind === 'upload_folder' && !a.site) return err(400, 'no folder to allow: the file is in your home folder or the root');
+        if (a.kind === 'upload_folder') s.settings.upload_dirs = (s.settings.upload_dirs || []).concat([a.site]);
+        else if (a.kind !== 'allowlist' && a.kind !== 'restricted_page') return err(400, `a ${a.kind} notice is fixed in Chrome, not with a button`);
         emit('attention_resolved', a);
         return json(200, { fixed: a.id });
       }],
@@ -2419,11 +2436,14 @@ window.BA.ui = {
     }, "Run a saved flow \u2192")));
   }
 
-  // Notices the dashboard can fix with its one button; the others are fixed in Chrome.
+  // Notices the dashboard can fix with its one button (an upload folder only when one is offered);
+  // the ones fixed in Chrome say so.
   const FIX_HERE = {
     allowlist: 'Allow this site',
-    restricted_page: 'Done, continue'
+    restricted_page: 'Done, continue',
+    upload_folder: 'Allow this folder'
   };
+  const IN_CHROME = ['file_access', 'tab_access'];
 
   // A human check (CAPTCHA) the agent cannot pass: the user solves it in the tab, the run goes on by itself.
   // A notice (a block only the user can fix) shows the daemon's fixed message and its fix.
@@ -2434,7 +2454,7 @@ window.BA.ui = {
   }) {
     if (!attention) return null;
     const check = attention.kind === 'captcha' || attention.kind === 'check';
-    const fix = FIX_HERE[attention.kind];
+    const fix = attention.kind === 'upload_folder' && !attention.site ? null : FIX_HERE[attention.kind];
     const answer = call => async () => {
       try {
         await call(attention.id);
@@ -2457,7 +2477,7 @@ window.BA.ui = {
       className: "ba-dot",
       "data-tone": "warn",
       "data-pulse": ""
-    }), check ? /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: solve the check on ", /*#__PURE__*/React.createElement("strong", null, attention.site), ". It continues by itself.") : /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: ", attention.message, fix ? '' : ' Fix it in the Druzhe extension.'), check && /*#__PURE__*/React.createElement("a", {
+    }), check ? /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: solve the check on ", /*#__PURE__*/React.createElement("strong", null, attention.site), ". It continues by itself.") : /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: ", attention.message, IN_CHROME.includes(attention.kind) ? ' Fix it in the Druzhe extension.' : ''), check && /*#__PURE__*/React.createElement("a", {
       className: "ba-btn primary sm",
       href: `https://${attention.site}`,
       target: "_blank",
@@ -3847,7 +3867,8 @@ function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t =
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
-/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, and allowlist defaults.
+/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults
+   and the folders uploads may read from.
    The buttons the guard learned per site live on Approvals. */
 (function () {
   const {
@@ -3863,7 +3884,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     useAsync
   } = window.BA.ui;
   const {
-    settingsErrors
+    settingsErrors,
+    uploadDirError
   } = window.BA.view;
   const KINDS = ['anthropic', 'openai', 'openrouter', 'ollama', 'gemini'];
   const TIERS = [['cheap', 'single actions, form fills'], ['top', 'planning, recovery'], ['vision', 'screenshots when the AX tree is not enough']];
@@ -3914,6 +3936,64 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       "aria-label": `${tier} model`,
       onChange: e => onChange(`${pid}/${e.target.value}`)
     })));
+  }
+
+  // guard.upload_dirs: the only folders `upload` may read files from. Saved with the other settings.
+  function UploadFolders({
+    dirs,
+    onChange
+  }) {
+    const [next, setNext] = React.useState('');
+    const list = dirs || [];
+    const error = next.trim() ? uploadDirError(next) || (list.includes(next.trim()) ? 'already listed' : null) : null;
+    const add = () => {
+      onChange(list.concat([next.trim()]));
+      setNext('');
+    };
+    return /*#__PURE__*/React.createElement(Card, {
+      title: "Upload folders",
+      meta: "uploads may only read files from these folders"
+    }, list.length === 0 ? /*#__PURE__*/React.createElement("div", {
+      className: "ba-hint"
+    }, "No folders yet: every upload asks you to allow its folder first.") : list.map(d => /*#__PURE__*/React.createElement("div", {
+      key: d,
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        padding: '4px 0'
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, d), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      "aria-label": `Remove ${d}`,
+      style: {
+        marginLeft: 'auto'
+      },
+      onClick: () => onChange(list.filter(x => x !== d))
+    }, "\u2715"))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'start',
+        marginTop: 8
+      }
+    }, /*#__PURE__*/React.createElement(Field, {
+      error: error,
+      hint: "absolute or ~/ path to an existing folder; not your whole home folder"
+    }, /*#__PURE__*/React.createElement(Input, {
+      mono: true,
+      value: next,
+      placeholder: "~/Documents/cv",
+      "aria-label": "Upload folder",
+      onChange: e => setNext(e.target.value)
+    })), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      onClick: add,
+      disabled: !next.trim() || !!error
+    }, "Add folder")));
   }
   function Settings({
     api,
@@ -4106,7 +4186,12 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
           ask_on_new_origin: e.target.checked
         })
       }))
-    }), "Ask before visiting an origin outside the list (otherwise block it)"))), /*#__PURE__*/React.createElement(Card, {
+    }), "Ask before visiting an origin outside the list (otherwise block it)"))), /*#__PURE__*/React.createElement(UploadFolders, {
+      dirs: draft.upload_dirs,
+      onChange: upload_dirs => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+        upload_dirs
+      }))
+    }), /*#__PURE__*/React.createElement(Card, {
       title: "Token usage",
       meta: "for the Overview page"
     }, /*#__PURE__*/React.createElement("label", {
@@ -4141,7 +4226,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     }), "Also ask in a system dialog. Off: approvals appear in the extension (side panel, popup and a Chrome notification) and on this dashboard; the system dialog only shows when neither is open."))));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
-    Settings
+    Settings,
+    UploadFolders
   });
 })();
 })();
