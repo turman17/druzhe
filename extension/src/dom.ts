@@ -119,8 +119,12 @@ export class Requests {
       case "attention":
         return [
           el("h1", {}, "Needs you"),
-          el("p", { className: "summary" }, `Solve the check on ${b.site}. Druzhe continues by itself.`),
-          ...(b.tabId !== null ? [this.act("Go to tab", "primary", { kind: "go_to_tab", tabId: b.tabId })] : []),
+          el("p", { className: "summary" }, b.text),
+          ...(b.decline !== undefined
+            ? [el("div", { className: "actions" }, this.act(b.decline.label, "secondary", b.decline.req), ...(b.fix !== undefined ? [this.act(b.fix.label, "primary", b.fix.req)] : []))]
+            : b.fix !== undefined
+              ? [this.act(b.fix.label, "primary", b.fix.req)]
+              : []),
         ];
     }
   }

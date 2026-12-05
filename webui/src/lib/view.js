@@ -254,10 +254,16 @@
       }
       case 'confirmation_resolved':
         return { ...state, confirmations: (state.confirmations || []).filter((c) => c.id !== data.id) };
-      case 'attention':
-        return { ...state, attention: data };
-      case 'attention_resolved':
-        return state.attention && state.attention.id === data.id ? { ...state, attention: null } : state;
+      // Open human checks and notices, oldest first.
+      case 'attention': {
+        const list = state.attention || [];
+        if (list.some((a) => a.id === data.id)) return state;
+        return { ...state, attention: list.concat([data]) };
+      }
+      case 'attention_resolved': {
+        const list = state.attention || [];
+        return list.some((a) => a.id === data.id) ? { ...state, attention: list.filter((a) => a.id !== data.id) } : state;
+      }
       case 'connection':
         return { ...state, connection: data };
       case 'run_recap':

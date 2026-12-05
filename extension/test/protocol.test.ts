@@ -36,6 +36,14 @@ describe("protocol", () => {
     expect(() => parseObj({ type, nonce: "n", proof: "p", code: "1", token: "t" })).toThrow();
   });
 
+  it("parses file access and a notice's fix", () => {
+    expect(parseObj({ type: "hello", ext_version: "0.4.0", file_access: true })).toEqual({ type: "hello", ext_version: "0.4.0", file_access: true });
+    expect(parseObj({ type: "file_access", allowed: false })).toEqual({ type: "file_access", allowed: false });
+    expect(parseObj({ type: "attention_fix", id: 3 })).toEqual({ type: "attention_fix", id: 3 });
+    expect(parseObj({ type: "attention_decline", id: 3 })).toEqual({ type: "attention_decline", id: 3 });
+    expect(() => parseObj({ type: "file_access", allowed: "yes" })).toThrow();
+  });
+
   it("drops a hello nonce", () => {
     expect(parseObj({ type: "hello", nonce: "n", ext_version: "0.2.0" })).toEqual({ type: "hello", ext_version: "0.2.0" });
   });

@@ -30,7 +30,8 @@ export interface CdpError {
 }
 
 export type RelayMsg =
-  | { type: "hello"; ext_version: string }
+  | { type: "hello"; ext_version: string; file_access?: boolean }
+  | { type: "file_access"; allowed: boolean }
   | { type: "attach"; tab_id: number }
   | { type: "attached"; tab_id: number }
   | { type: "detached"; tab_id?: number; reason: string }
@@ -51,6 +52,8 @@ export type RelayMsg =
   | { type: "confirm_answer"; id: number; approve: boolean; remember?: "allow" | "ask" }
   | { type: "attention"; id: number; kind: string; tab_id: number | null; site: string; message: string }
   | { type: "attention_clear"; id: number }
+  | { type: "attention_fix"; id: number }
+  | { type: "attention_decline"; id: number }
   | { type: "run_step"; task_id: string; summary: string; status: string; tab_id: number | null; ts_ms: number }
   | {
       type: "run_recap";
@@ -170,8 +173,12 @@ export function parseMsg(text: string): RelayMsg {
 export function parseObj(value: unknown): RelayMsg {
   const o = obj(value, "frame must be an object");
   switch (o.type) {
-    case "hello":
-      return { type: "hello", ext_version: str(o, "ext_version") };
+    case "hello": {
+      const file_access = optBool(o, "file_access");
+      return { type: "hello", ext_version: str(o, "ext_version"), ...(file_access !== undefined && { file_access }) };
+    }
+    case "file_access":
+      return { type: "file_access", allowed: typeof o.allowed === "boolean" ? o.allowed : fail("allowed must be a boolean") };
     case "attach":
       return { type: "attach", tab_id: int(o, "tab_id") };
     case "attached":
@@ -238,6 +245,10 @@ export function parseObj(value: unknown): RelayMsg {
       };
     case "attention_clear":
       return { type: "attention_clear", id: int(o, "id") };
+    case "attention_fix":
+      return { type: "attention_fix", id: int(o, "id") };
+    case "attention_decline":
+      return { type: "attention_decline", id: int(o, "id") };
     case "run_step":
       return {
         type: "run_step",

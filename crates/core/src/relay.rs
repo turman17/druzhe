@@ -13,6 +13,13 @@ pub enum RelayMsg {
     /// Extension -> daemon when its port opens, and again on every `HostStatus { daemon: true }`.
     Hello {
         ext_version: String,
+        /// Chrome's "Allow access to file URLs" for the extension, which file uploads need.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_access: Option<bool>,
+    },
+    /// Extension -> daemon, after `Welcome` and when it changes: "Allow access to file URLs".
+    FileAccess {
+        allowed: bool,
     },
     /// Daemon -> extension: attach `chrome.debugger` to a tab.
     Attach {
@@ -117,6 +124,16 @@ pub enum RelayMsg {
     },
     /// Daemon -> extension: attention `id` is over (solved, timed out or withdrawn).
     AttentionClear {
+        id: u64,
+    },
+    /// Extension -> daemon: the user pressed the fix button of attention `id` ("Done,
+    /// continue" or "Allow this site"). What it does is the daemon's to decide by the kind.
+    AttentionFix {
+        id: u64,
+    },
+    /// Extension -> daemon: the user pressed "Not now" on attention `id`: the action waiting
+    /// on it fails as declined.
+    AttentionDecline {
         id: u64,
     },
     /// Daemon -> extension: one step of the current task ran (for the side panel).
@@ -279,8 +296,28 @@ mod tests {
         rt(
             RelayMsg::Hello {
                 ext_version: "0.1.0".into(),
+                file_access: None,
             },
             json!({"type": "hello", "ext_version": "0.1.0"}),
+        );
+        rt(
+            RelayMsg::Hello {
+                ext_version: "0.4.0".into(),
+                file_access: Some(false),
+            },
+            json!({"type": "hello", "ext_version": "0.4.0", "file_access": false}),
+        );
+        rt(
+            RelayMsg::FileAccess { allowed: true },
+            json!({"type": "file_access", "allowed": true}),
+        );
+        rt(
+            RelayMsg::AttentionFix { id: 9 },
+            json!({"type": "attention_fix", "id": 9}),
+        );
+        rt(
+            RelayMsg::AttentionDecline { id: 9 },
+            json!({"type": "attention_decline", "id": 9}),
         );
         rt(
             RelayMsg::Attach { tab_id: 7 },

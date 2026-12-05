@@ -64,7 +64,7 @@
   function App({ api, mock, hasToken }) {
     const [route, setRoute] = React.useState(readRoute);
     const [theme, setTheme] = React.useState(readTheme);
-    const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null, attention: null, recaps: [] });
+    const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null, attention: [], recaps: [] });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
     const [toastMsg, setToastMsg] = React.useState(null);
 

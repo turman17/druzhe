@@ -11,8 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, Element, Flow, Hold, Postcondition, Snapshot,
-    SnapshotOpts, Target,
+    ActOutcome, Action, Browser, Confirm, Element, FILES_NOT_ATTACHED, Flow, Hold, Postcondition,
+    Snapshot, SnapshotOpts, Target,
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
@@ -30,7 +30,7 @@ use crate::api::{Command, Request, Response};
 use crate::config::{ChromeMode, Config, Paths};
 use crate::confirm::ConfirmHub;
 use crate::connect::{self, Tab};
-use crate::handover::Attention;
+use crate::handover::{Attention, Fix, NOTICE_TIMEOUT, Notice};
 use crate::lock;
 use crate::record::{self, Live};
 
@@ -39,6 +39,31 @@ pub type Events = mpsc::UnboundedSender<Value>;
 
 /// How long an action waits for another client's action or run on the tab to finish.
 const ACTION_WAIT: Duration = Duration::from_secs(30);
+
+/// What the agent is told after the user did a step by hand on a page Chrome keeps from
+/// extensions.
+pub const DONE_BY_HAND: &str = "Chrome doesn't let extensions control this page, so the user \
+    did this step by hand and pressed \"Done, continue\": don't repeat it; take a new snapshot \
+    or switch to another tab and go on";
+
+/// Starts the guard's refusal of an origin outside the allowlist (`OriginAllowlist::check_url`).
+const ORIGIN_BLOCKED: &str = "origin not in allowlist: ";
+
+/// Starts the extension's refusal of a tab the user has not handed over (the router's
+/// `NOT_ALLOWED`).
+const EXT_NOT_ALLOWED: &str = "tab not allowed";
+
+/// The extension's errors on a page Chrome keeps from extensions (chrome://, the Web Store).
+fn restricted(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    [
+        "cannot be scripted",
+        "cannot access a chrome",
+        "cannot access contents of",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
@@ -441,8 +466,10 @@ pub struct Service {
     action: Arc<tokio::sync::Mutex<()>>,
     /// What holds `action`, for the busy error.
     holder: Mutex<String>,
-    /// The human check the user is solving now (`handover`).
+    /// The human check the user is solving now (`handover`), and notices.
     attention: Arc<Attention>,
+    /// How long an action waits for the user to fix a notice.
+    notice_timeout: Mutex<Duration>,
 }
 
 impl Service {
@@ -498,6 +525,7 @@ impl Service {
             generation: Arc::default(),
             action: Arc::default(),
             holder: Mutex::default(),
+            notice_timeout: Mutex::new(NOTICE_TIMEOUT),
         }
     }
 
@@ -730,14 +758,27 @@ impl Service {
                 }
                 // Stop cancels the act like a run, which withdraws its open question.
                 let stop = self.stoppable_act();
-                let g = self
-                    .guard(&allow)?
-                    .cancel_on(stop.cancel.clone())
-                    .wrap(self.browser().await?, task_id(id, "act"));
-                match g.act(&step).await {
+                let task = task_id(id, "act");
+                let (step, allow_, cancel, task_) = (&step, &allow, &stop.cancel, &task);
+                let res = self
+                    .fixable(
+                        &task,
+                        &allow,
+                        None,
+                        self.notice_timeout(),
+                        move || async move {
+                            let g = self
+                                .guard(allow_)?
+                                .cancel_on(cancel.clone())
+                                .wrap(self.browser().await?, task_.clone());
+                            Ok(g.act(step).await?)
+                        },
+                    )
+                    .await;
+                match res {
                     Ok(out) => Ok(serde_json::to_value(out)?),
                     Err(_) if stop.cancel.load(Ordering::SeqCst) => bail!(activity::STOPPED),
-                    Err(e) => Err(e.into()),
+                    Err(e) => Err(e),
                 }
             }
             Command::Read { target } => self.read(target.as_ref()).await,
@@ -1058,6 +1099,13 @@ impl Service {
 
     /// `open_tab` for a caller that already holds the tab (`exclusive`).
     async fn open_tab_held(&self, url: &str) -> Result<Value> {
+        self.fixable("tab_open", &[], None, self.notice_timeout(), move || {
+            self.open_tab_once(url)
+        })
+        .await
+    }
+
+    async fn open_tab_once(&self, url: &str) -> Result<Value> {
         self.guard(&[])?.check_url(url)?;
         let mut conn = self.conn.lock().await;
         let (source, cdp) = self.ensure_link(&mut conn).await?;
@@ -1092,6 +1140,19 @@ impl Service {
 
     /// `switch_tab` for a caller that already holds the tab (`exclusive`).
     async fn switch_tab_held(&self, id: &str) -> Result<Value> {
+        self.switch_tab_within(id, self.notice_timeout()).await
+    }
+
+    /// `switch_tab_held`, waiting up to `timeout` for the user to hand the tab over.
+    async fn switch_tab_within(&self, id: &str, timeout: Duration) -> Result<Value> {
+        let tab = id.parse().ok();
+        self.fixable("tab_switch", &[], tab, timeout, move || {
+            self.switch_tab_once(id)
+        })
+        .await
+    }
+
+    async fn switch_tab_once(&self, id: &str) -> Result<Value> {
         let mut conn = self.conn.lock().await;
         if let Some(c) = conn.as_mut() {
             self.prune(c);
@@ -1493,6 +1554,249 @@ impl Service {
         Ok(solved)
     }
 
+    /// How long an action waits for the user to fix a notice.
+    fn notice_timeout(&self) -> Duration {
+        *lock(&self.notice_timeout)
+    }
+
+    /// Runs `op`; when it fails on a block only the user can fix (see `Notice`) and the
+    /// extension is linked to say so, shows the notice, waits up to `timeout` for the fix and
+    /// runs `op` once more. `tab` is the tab `op` is about (a switch), else the current one.
+    /// Not fixed in time, or declined: the error says what the user was shown.
+    async fn fixable<T, F: Future<Output = Result<T>>>(
+        &self,
+        task_id: &str,
+        allow: &[String],
+        tab: Option<i64>,
+        timeout: Duration,
+        op: impl Fn() -> F,
+    ) -> Result<T> {
+        let e = match op().await {
+            Err(e) => e,
+            ok => return ok,
+        };
+        let Some((notice, site, pattern)) = self.blocker(&e, allow, tab).await else {
+            return Err(e);
+        };
+        let began = Instant::now();
+        let tab_id = tab.or_else(|| ext_tab(&self.conn));
+        let stop = self.stoppable_act();
+        let relay = self.relay.clone();
+        let fixed = move || match notice {
+            Notice::FileAccess => relay.file_access() == Some(true),
+            Notice::TabAccess => {
+                relay.any_tab() || tab.is_some_and(|t| relay.user_tabs().contains(&t))
+            }
+            // Only the user's button ends these.
+            Notice::RestrictedPage | Notice::Allowlist => false,
+        };
+        let (fix, item) = self
+            .attention
+            .notice(
+                notice,
+                &site,
+                pattern,
+                tab_id,
+                task_id,
+                timeout,
+                &stop.cancel,
+                fixed,
+            )
+            .await;
+        match fix {
+            Fix::Stopped => bail!(activity::STOPPED),
+            Fix::TimedOut => Err(e.context(format!(
+                "the user was shown \"{}\" in the Druzhe extension and hasn't fixed it yet",
+                item.message
+            ))),
+            Fix::Declined => Err(e.context(format!(
+                "the user declined \"{}\" in the Druzhe extension (\"Not now\"); don't retry \
+                 this step",
+                item.message
+            ))),
+            Fix::Fixed if notice == Notice::RestrictedPage => bail!(DONE_BY_HAND),
+            Fix::Fixed => {
+                if notice == Notice::FileAccess {
+                    // A nested notice (the tab handed over again) gets only the time left.
+                    let left = timeout.saturating_sub(began.elapsed());
+                    self.relink(tab_id, left).await.with_context(|| {
+                        format!(
+                            "the user fixed \"{}\", but Druzhe could not get back to the tab",
+                            item.message
+                        )
+                    })?;
+                }
+                op().await
+            }
+        }
+    }
+
+    /// The notice for `e`, its site and, for the allowlist, the pattern its fix adds; none
+    /// when the agent can recover by itself or no extension is linked to show it. Only the
+    /// typed error decides, never text further up the chain (page or agent text).
+    async fn blocker(
+        &self,
+        e: &anyhow::Error,
+        allow: &[String],
+        tab: Option<i64>,
+    ) -> Option<(Notice, String, Option<String>)> {
+        use bagent_core::Error as E;
+        if !self.relay.is_connected() {
+            return None;
+        }
+        let err = e.downcast_ref::<E>()?;
+        // The guard's origin block.
+        if let E::Denied(m) = err
+            && let Some(url) = m.strip_prefix(ORIGIN_BLOCKED)
+        {
+            // A request's own `allow` is not the user's allowlist; an empty one blocks only
+            // non-web URLs, which no allowlist entry fixes.
+            if !allow.is_empty() || !self.allowlist(&[]).is_ok_and(|a| a.is_restricted()) {
+                return None;
+            }
+            let u = reqwest::Url::parse(url).ok()?;
+            if !matches!(u.scheme(), "http" | "https") {
+                return None;
+            }
+            let host = u.host_str()?.to_string();
+            let pattern = match u.port() {
+                Some(port) => format!("{}://{host}:{port}", u.scheme()),
+                None => host.clone(),
+            };
+            return Some((Notice::Allowlist, host, Some(pattern)));
+        }
+        let on_extension = self
+            .conn
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.source == Some(Source::Extension));
+        if !on_extension {
+            return None;
+        }
+        // The extension's own refusals are `Extension` errors, which only the relay makes.
+        let notice = match err {
+            E::Refused(m) if m.starts_with(FILES_NOT_ATTACHED) => {
+                (self.relay.file_access() == Some(false)).then_some(Notice::FileAccess)?
+            }
+            E::Extension(m) if m.starts_with(EXT_NOT_ALLOWED) && tab.is_some() => Notice::TabAccess,
+            E::Extension(m) if restricted(m) => Notice::RestrictedPage,
+            E::Cdp { message, .. } if restricted(message) => Notice::RestrictedPage,
+            _ => return None,
+        };
+        Some((notice, self.tab_site(tab).await, None))
+    }
+
+    /// The host of extension tab `tab`, else of the current tab; empty when unknown.
+    async fn tab_site(&self, tab: Option<i64>) -> String {
+        let url = match tab {
+            Some(id) => self
+                .relay
+                .list_tabs()
+                .await
+                .ok()
+                .and_then(|tabs| tabs.into_iter().find(|t| t.id == id))
+                .map(|t| t.url),
+            None => {
+                let page = self
+                    .conn
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|c| c.cur())
+                    .map(|t| t.browser.clone());
+                match page {
+                    Some(p) => p.url().await.ok(),
+                    None => None,
+                }
+            }
+        };
+        url.map(|u| crate::handover::site(&u)).unwrap_or_default()
+    }
+
+    /// Turning file access on reloads the extension, which drops its link and debugger
+    /// sessions: waits for the link, then switches back to `tab` if it was lost, with
+    /// `timeout` for a notice on the way.
+    async fn relink(&self, tab: Option<i64>, timeout: Duration) -> Result<()> {
+        self.relay.wait_connected(EXTENSION_GRACE).await;
+        let Some(tab) = tab.map(|t| t.to_string()) else {
+            return Ok(());
+        };
+        let lost = {
+            let mut conn = self.conn.lock().await;
+            if let Some(c) = conn.as_mut() {
+                self.prune(c);
+            }
+            !conn
+                .as_ref()
+                .is_some_and(|c| c.current.as_ref() == Some(&tab))
+        };
+        if lost {
+            Box::pin(self.switch_tab_within(&tab, timeout)).await?;
+        }
+        Ok(())
+    }
+
+    /// The user pressed a notice's fix button (the extension's `attention_fix`, or the
+    /// dashboard): "Allow this site" adds the blocked origin to the allowlist first. Only the
+    /// user's channels call this; the agent has no way to.
+    pub fn fix_attention(&self, id: u64) -> Result<()> {
+        let item = self.open_notice(id)?;
+        match item.kind.as_str() {
+            "allowlist" => self.allow_site(item.allow.as_deref().context("no site to allow")?)?,
+            "restricted_page" => {}
+            other => bail!("a {other} notice is fixed in Chrome, not with a button"),
+        }
+        self.attention.fix(id);
+        Ok(())
+    }
+
+    /// The user pressed "Not now" on a notice (the extension's `attention_decline`, or the
+    /// dashboard): the action waiting on it fails as declined.
+    pub fn decline_attention(&self, id: u64) -> Result<()> {
+        self.open_notice(id)?;
+        self.attention.decline(id);
+        Ok(())
+    }
+
+    /// Open notice `id`; a human check (a CAPTCHA) is not one.
+    fn open_notice(&self, id: u64) -> Result<crate::handover::Item> {
+        self.attention
+            .get(id)
+            .filter(|i| i.kind != "captcha" && i.kind != "check")
+            .ok_or_else(|| anyhow!("no open notice {id}"))
+    }
+
+    /// Adds `pattern` to `guard.allowlist` in config.toml (saved like the dashboard's
+    /// settings), applies it, and writes an audit line.
+    fn allow_site(&self, pattern: &str) -> Result<()> {
+        let path = self.paths.config_file();
+        let mut c = if path.exists() {
+            Config::load(&path)?
+        } else {
+            self.live_config()
+        };
+        if !c.guard.allowlist.iter().any(|p| p == pattern) {
+            c.guard.allowlist.push(pattern.to_string());
+        }
+        crate::ui::settings::save(&path, &c)?;
+        self.reload_config(c);
+        self.record_timing(ToolTiming {
+            ts_ms: crate::now_ms(),
+            task_id: format!("user:{pattern}"),
+            tool: "allowlist_add".into(),
+            duration_ms: 0,
+            error: None,
+        });
+        tracing::info!(pattern, "the user allowed a site");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_notice_timeout(&self, t: Duration) {
+        *lock(&self.notice_timeout) = t;
+    }
+
     /// `handover` for a standalone run's guard, which already holds the tab.
     pub fn handover_hook(&self) -> Arc<dyn Handover> {
         Arc::new(GuardHandover {
@@ -1570,6 +1874,16 @@ impl Service {
                         svc.takeover(tab_id, on).await;
                     }
                     bagent_core::relay::RelayMsg::Stop => svc.activity.stop(),
+                    bagent_core::relay::RelayMsg::AttentionFix { id } => {
+                        if let Err(e) = svc.fix_attention(id) {
+                            tracing::warn!("notice fix: {e:#}");
+                        }
+                    }
+                    bagent_core::relay::RelayMsg::AttentionDecline { id } => {
+                        if let Err(e) = svc.decline_attention(id) {
+                            tracing::warn!("notice decline: {e:#}");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3067,5 +3381,563 @@ mod tests {
         let e = anyhow::Error::from(bagent_core::Error::Transport("closed".into()));
         assert!(is_disconnect(&e.context("snapshot")));
         assert!(!is_disconnect(&anyhow!("other")));
+    }
+
+    /// A service with a fake extension linked: what the daemon sends comes out of the
+    /// receiver, and what the test sends goes to the daemon.
+    async fn linked(
+        name: &str,
+        allowlist: &[&str],
+        hello: Value,
+    ) -> (
+        Service,
+        Arc<FakeBrowser>,
+        Paths,
+        mpsc::UnboundedSender<Value>,
+        mpsc::UnboundedReceiver<Value>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (s, fake, paths) = svc(name, Decision::Approve).await;
+        let mut c = s.live_config();
+        c.guard.allowlist = allowlist.iter().map(|p| p.to_string()).collect();
+        s.reload_config(c);
+        s.set_notice_timeout(Duration::from_secs(10));
+        s.attention.set_poll(Duration::from_millis(10));
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(theirs);
+        let relay = s.relay.clone();
+        tokio::spawn(async move { relay.serve(r, w).await });
+        let (r, mut w) = tokio::io::split(ours);
+        let (to_daemon, mut outbox) = mpsc::unbounded_channel::<Value>();
+        let (inbox, from_daemon) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Some(m) = outbox.recv().await {
+                w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&l).unwrap();
+                if m["type"] != "ping" && inbox.send(m).is_err() {
+                    return;
+                }
+            }
+        });
+        to_daemon.send(hello).unwrap();
+        assert!(s.relay.wait_connected(Duration::from_secs(5)).await);
+        (s, fake, paths, to_daemon, from_daemon)
+    }
+
+    /// The next message of `kind` from the daemon, skipping others.
+    async fn next_of(rx: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.expect("link closed");
+                if m["type"] == kind {
+                    return m;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {kind}"))
+    }
+
+    fn hello() -> Value {
+        json!({"type": "hello", "ext_version": "0.4.0"})
+    }
+
+    fn navigate(url: &str) -> Value {
+        json!({"id": "mcp-1", "action": "act", "step": {"action": "navigate", "url": url}})
+    }
+
+    #[tokio::test]
+    async fn a_blocked_site_is_allowed_only_by_the_users_fix_and_retried() {
+        let (s, fake, paths, _tx, mut rx) = linked("notice-allow", &["shop.test"], hello()).await;
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let act =
+            tokio::spawn(async move { call(&s2, navigate("https://docs.test:8443/a")).await });
+        let m = next_of(&mut rx, "attention").await;
+        assert_eq!(
+            (
+                m["kind"].as_str(),
+                m["site"].as_str(),
+                m["message"].as_str()
+            ),
+            (
+                Some("allowlist"),
+                Some("docs.test"),
+                Some("Blocked by your allowlist: docs.test.")
+            )
+        );
+        // Nothing is added until the user says so, and only for the open notice.
+        assert!(!paths.config_file().exists());
+        let id = m["id"].as_u64().unwrap();
+        assert!(s.fix_attention(id + 1).is_err());
+        s.fix_attention(id).unwrap();
+        let r = act.await.unwrap();
+        assert!(r.success, "{r:?}");
+        assert_eq!(*lock(&fake.url), "https://docs.test:8443/a");
+        assert_eq!(next_of(&mut rx, "attention_clear").await["id"], id);
+        let saved = Config::load(&paths.config_file()).unwrap();
+        assert_eq!(
+            saved.guard.allowlist,
+            ["shop.test", "https://docs.test:8443"]
+        );
+        assert_eq!(s.live_config().guard.allowlist, saved.guard.allowlist);
+        let lines = audit_lines(&paths.audit_log());
+        let added = lines
+            .iter()
+            .find(|l| l["tool"] == "allowlist_add")
+            .expect("no audit line");
+        assert_eq!(added["task_id"], "user:https://docs.test:8443");
+        // The fix arrives from the extension too.
+        let (s, _, paths, tx, mut rx) = linked("notice-allow-ext", &["shop.test"], hello()).await;
+        let s = Arc::new(s);
+        let workers = s.start_workers();
+        let s2 = s.clone();
+        let act = tokio::spawn(async move { call(&s2, navigate("https://docs.test/")).await });
+        let id = next_of(&mut rx, "attention").await["id"].clone();
+        tx.send(json!({"type": "attention_fix", "id": id})).unwrap();
+        assert!(act.await.unwrap().success);
+        assert_eq!(
+            Config::load(&paths.config_file()).unwrap().guard.allowlist,
+            ["shop.test", "docs.test"]
+        );
+        workers.iter().for_each(|w| w.abort());
+    }
+
+    #[tokio::test]
+    async fn an_unfixed_notice_tells_the_agent_what_the_user_was_shown() {
+        let (s, _, paths, _tx, mut rx) = linked("notice-timeout", &["shop.test"], hello()).await;
+        s.set_notice_timeout(Duration::from_millis(80));
+        let r = call(&s, navigate("https://docs.test/")).await;
+        let e = r.error.unwrap();
+        assert!(
+            e.contains(
+                "the user was shown \"Blocked by your allowlist: docs.test.\" in the Druzhe \
+                 extension and hasn't fixed it yet"
+            ),
+            "{e}"
+        );
+        assert!(e.contains("origin not in allowlist"), "{e}");
+        next_of(&mut rx, "attention_clear").await;
+        assert_eq!(s.attention().open(), []);
+        assert!(!paths.config_file().exists());
+    }
+
+    #[tokio::test]
+    async fn no_notice_without_an_extension_or_for_the_requests_own_allowlist() {
+        let (s, _, paths) = svc("notice-none", Decision::Approve).await;
+        let mut c = s.live_config();
+        c.guard.allowlist = vec!["shop.test".into()];
+        s.reload_config(c);
+        let r = call(&s, navigate("https://docs.test/")).await;
+        assert!(r.error.unwrap().contains("origin not in allowlist"));
+        let (s, _, _, _tx, _rx) = linked("notice-own", &[], hello()).await;
+        let r = call(
+            &s,
+            json!({"id": "mcp-1", "action": "act", "allow": ["shop.test"],
+                   "step": {"action": "navigate", "url": "https://docs.test/"}}),
+        )
+        .await;
+        assert!(r.error.unwrap().contains("origin not in allowlist"));
+        assert!(
+            !audit_lines(&paths.audit_log())
+                .iter()
+                .any(|l| l["tool"] == "notice")
+        );
+    }
+
+    /// Makes `s` an extension connection with no tab yet.
+    async fn on_extension(s: &Service) {
+        *s.conn.lock().await = Some(Conn {
+            source: Some(Source::Extension),
+            cdp: Some(s.relay.clone()),
+            chrome_version: None,
+            tabs: HashMap::new(),
+            current: None,
+        });
+    }
+
+    /// Answers the daemon like the extension: `tabs` for list_tabs, `attach` as given, and
+    /// an empty result for every CDP command.
+    fn extension(
+        tx: mpsc::UnboundedSender<Value>,
+        mut rx: mpsc::UnboundedReceiver<Value>,
+        url: &'static str,
+        attach: Value,
+    ) -> mpsc::UnboundedReceiver<Value> {
+        let (seen, out) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                let reply = match m["type"].as_str() {
+                    Some("list_tabs") => Some(json!({"type": "tabs", "tabs": [
+                        {"id": 5, "url": url, "title": "T", "active": true}]})),
+                    Some("attach") => Some(attach.clone()),
+                    Some("cdp") => Some(json!({"type": "cdp_result", "id": m["id"], "result": {}})),
+                    _ => None,
+                };
+                if let Some(r) = reply {
+                    tx.send(r).unwrap();
+                }
+                let _ = seen.send(m);
+            }
+        });
+        out
+    }
+
+    #[tokio::test]
+    async fn a_tab_not_handed_over_waits_for_the_user_then_switches() {
+        let (s, _, _, tx, rx) = linked("notice-tab", &[], hello()).await;
+        on_extension(&s).await;
+        let mut seen = extension(
+            tx.clone(),
+            rx,
+            "https://mail.test/inbox",
+            json!({"type": "error", "message": "tab not allowed: ask the user to attach it in the Druzhe popup, or turn on Any tab"}),
+        );
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let switch = tokio::spawn(async move {
+            call(
+                &s2,
+                json!({"id": "mcp-1", "action": "tab_switch", "tab_id": "5"}),
+            )
+            .await
+        });
+        let m = next_of(&mut seen, "attention").await;
+        assert_eq!(
+            (
+                m["kind"].as_str(),
+                m["tab_id"].as_i64(),
+                m["site"].as_str(),
+                m["message"].as_str()
+            ),
+            (
+                Some("tab_access"),
+                Some(5),
+                Some("mail.test"),
+                Some("Druzhe wants to use this tab.")
+            )
+        );
+        // The agent cannot fix it with a button: it takes the user's hand-over.
+        assert!(s.fix_attention(m["id"].as_u64().unwrap()).is_err());
+        tx.send(json!({"type": "attached", "tab_id": 5})).unwrap();
+        let r = switch.await.unwrap();
+        assert!(r.success, "{r:?}");
+        assert_eq!(s.current_tab_id().await.as_deref(), Some("5"));
+        next_of(&mut seen, "attention_clear").await;
+    }
+
+    #[tokio::test]
+    async fn a_page_chrome_keeps_from_extensions_is_done_by_hand() {
+        let (s, _, _, tx, rx) = linked("notice-restricted", &[], hello()).await;
+        on_extension(&s).await;
+        let mut seen = extension(
+            tx,
+            rx,
+            "https://chromewebstore.google.com/detail/x",
+            json!({"type": "error", "message": "attach: The extensions gallery cannot be scripted."}),
+        );
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let switch = tokio::spawn(async move {
+            call(
+                &s2,
+                json!({"id": "mcp-1", "action": "tab_switch", "tab_id": "5"}),
+            )
+            .await
+        });
+        let m = next_of(&mut seen, "attention").await;
+        assert_eq!(
+            (m["kind"].as_str(), m["site"].as_str()),
+            (Some("restricted_page"), Some("chromewebstore.google.com"))
+        );
+        s.fix_attention(m["id"].as_u64().unwrap()).unwrap();
+        let e = switch.await.unwrap().error.unwrap();
+        assert!(e.contains("the user did this step by hand"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_upload_asks_for_file_access_then_runs_once_more() {
+        let (s, _, _, tx, mut rx) = linked(
+            "notice-files",
+            &[],
+            json!({"type": "hello", "ext_version": "0.4.0", "file_access": false}),
+        )
+        .await;
+        on_extension(&s).await;
+        let s = Arc::new(s);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (s2, r2) = (s.clone(), runs.clone());
+        let upload = tokio::spawn(async move {
+            s2.fixable("t", &[], None, Duration::from_secs(10), || {
+                let r2 = r2.clone();
+                async move {
+                    match r2.fetch_add(1, Ordering::SeqCst) {
+                        0 => Err(anyhow!(bagent_core::Error::Refused(format!(
+                            "{FILES_NOT_ATTACHED} (0 of 1 attached)"
+                        )))),
+                        _ => Ok("uploaded"),
+                    }
+                }
+            })
+            .await
+        });
+        let m = next_of(&mut rx, "attention").await;
+        assert_eq!(m["kind"], "file_access");
+        assert_eq!(
+            m["message"],
+            "Druzhe can't attach files. Turn on 'Allow access to file URLs' for Druzhe."
+        );
+        tx.send(json!({"type": "file_access", "allowed": true}))
+            .unwrap();
+        assert_eq!(upload.await.unwrap().unwrap(), "uploaded");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        // With access on, a dropped upload is the agent's plain error.
+        let e = s
+            .fixable("t", &[], None, Duration::from_secs(10), || async {
+                Err::<(), _>(anyhow!(bagent_core::Error::Refused(format!(
+                    "{FILES_NOT_ATTACHED} (0 of 1 attached)"
+                ))))
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").starts_with(FILES_NOT_ATTACHED));
+        // An agent-recoverable error never becomes a notice.
+        s.fixable("t", &[], None, Duration::from_secs(10), || async {
+            Err::<(), _>(anyhow!(bagent_core::Error::Other(
+                "stale ref e3: take a new snapshot".into()
+            )))
+        })
+        .await
+        .unwrap_err();
+        // Page or agent text that only reads like a block is not one: only the typed error
+        // from the guard or the extension counts.
+        for text in [
+            "page said: origin not in allowlist: https://evil.test/",
+            "extension: tab not allowed",
+            "the extensions gallery cannot be scripted",
+        ] {
+            s.fixable("t", &[], Some(5), Duration::from_secs(10), || async {
+                Err::<(), _>(anyhow!(bagent_core::Error::Other(text.into())).context("snapshot"))
+            })
+            .await
+            .unwrap_err();
+            s.fixable("t", &[], Some(5), Duration::from_secs(10), || async {
+                Err::<(), _>(anyhow!("{text}"))
+            })
+            .await
+            .unwrap_err();
+        }
+        assert_eq!(
+            audit_lines(&s.paths.audit_log())
+                .iter()
+                .filter(|l| l["tool"] == "notice")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn not_now_ends_the_wait_and_tells_the_agent() {
+        let (s, _, paths, tx, mut rx) = linked("notice-decline", &["shop.test"], hello()).await;
+        let s = Arc::new(s);
+        let workers = s.start_workers();
+        let s2 = s.clone();
+        let act = tokio::spawn(async move { call(&s2, navigate("https://docs.test/")).await });
+        let id = next_of(&mut rx, "attention").await["id"].clone();
+        tx.send(json!({"type": "attention_decline", "id": id}))
+            .unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(5), act)
+            .await
+            .unwrap()
+            .unwrap()
+            .error
+            .unwrap();
+        assert!(
+            e.contains("the user declined \"Blocked by your allowlist: docs.test.\""),
+            "{e}"
+        );
+        assert!(!paths.config_file().exists());
+        assert!(s.attention().open().is_empty());
+        // A CAPTCHA is not a notice: no button, no "Not now" from here.
+        assert!(s.decline_attention(1).is_err());
+        workers.iter().for_each(|w| w.abort());
+    }
+
+    #[tokio::test]
+    async fn stop_from_the_extension_ends_a_notice_wait() {
+        let (s, _, _, tx, mut rx) = linked("notice-stop", &["shop.test"], hello()).await;
+        let s = Arc::new(s);
+        let workers = s.start_workers();
+        let s2 = s.clone();
+        let act = tokio::spawn(async move { call(&s2, navigate("https://docs.test/")).await });
+        next_of(&mut rx, "attention").await;
+        tx.send(json!({"type": "stop"})).unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), act)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.error.as_deref(), Some(activity::STOPPED));
+        next_of(&mut rx, "attention_clear").await;
+        workers.iter().for_each(|w| w.abort());
+    }
+
+    #[tokio::test]
+    async fn a_notice_and_a_captcha_are_open_side_by_side() {
+        let (s, fake, paths, _tx, mut rx) = linked("notice-both", &["shop.test"], hello()).await;
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let act = tokio::spawn(async move { call(&s2, navigate("https://docs.test/")).await });
+        let id = next_of(&mut rx, "attention").await["id"].as_u64().unwrap();
+        // A standalone run's guard hands a CAPTCHA over while the notice is open.
+        fake.captcha.store(true, Ordering::SeqCst);
+        let hook = s.handover_hook();
+        let f2 = fake.clone();
+        let check = tokio::spawn(async move {
+            hook.handover(f2.as_ref(), CaptchaKind::Recaptcha, "run-1")
+                .await
+        });
+        next_of(&mut rx, "attention").await;
+        assert_eq!(s.attention().open().len(), 2);
+        // The CAPTCHA passing clears only itself; the notice still takes its fix.
+        fake.captcha.store(false, Ordering::SeqCst);
+        assert!(check.await.unwrap());
+        assert_eq!(
+            s.attention()
+                .open()
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            [id]
+        );
+        s.fix_attention(id).unwrap();
+        assert!(act.await.unwrap().success);
+        assert!(
+            Config::load(&paths.config_file())
+                .unwrap()
+                .guard
+                .allowlist
+                .contains(&"docs.test".to_string())
+        );
+        assert!(s.attention().open().is_empty());
+    }
+
+    /// A Chrome tab over CDP whose file input holds `held` files after an upload.
+    struct UploadPage {
+        held: Arc<AtomicUsize>,
+        log: Mutex<Vec<String>>,
+        events: tokio::sync::broadcast::Sender<bagent_cdp::Event>,
+    }
+
+    #[async_trait::async_trait]
+    impl CdpTransport for UploadPage {
+        async fn send(
+            &self,
+            _: Option<&str>,
+            method: &str,
+            p: Value,
+        ) -> bagent_core::Result<Value> {
+            lock(&self.log).push(format!("{method} {p}"));
+            let func = p["functionDeclaration"].as_str().unwrap_or_default();
+            Ok(match method {
+                "Page.getFrameTree" => json!({"frameTree": {"frame":
+                    {"id": "TOP", "url": "https://jobs.test/apply", "loaderId": "L"}}}),
+                "Runtime.evaluate" if p["expression"] == "location.href" => {
+                    json!({"result": {"value": "https://jobs.test/apply"}})
+                }
+                "Runtime.callFunctionOn" if func.contains("__bagentHeld;") => {
+                    json!({"result": {"value": self.held.load(Ordering::SeqCst)}})
+                }
+                "DOM.describeNode" => json!({"node": {"backendNodeId": 42}}),
+                "DOM.resolveNode" => json!({"object": {"objectId": "input1"}}),
+                // `#cv` matches one element.
+                "Runtime.getProperties" => {
+                    json!({"result": [{"name": "0", "value": {"objectId": "input1"}}]})
+                }
+                _ => json!({"result": {"objectId": "input1"}}),
+            })
+        }
+        fn events(&self) -> tokio::sync::broadcast::Receiver<bagent_cdp::Event> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_through_the_guard_that_holds_no_files_asks_for_file_access() {
+        let (s, _, paths, tx, mut rx) = linked(
+            "notice-upload",
+            &[],
+            json!({"type": "hello", "ext_version": "0.4.0", "file_access": false}),
+        )
+        .await;
+        // The extension has tab 5 attached; the daemon drives it over CDP.
+        tx.send(json!({"type": "attached", "tab_id": 5})).unwrap();
+        for _ in 0..200 {
+            if s.relay.attached_tabs() == [5] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let page = Arc::new(UploadPage {
+            held: Arc::default(),
+            log: Mutex::default(),
+            events: tokio::sync::broadcast::channel(16).0,
+        });
+        let b = Arc::new(CdpBrowser::attach(page.clone(), None).await.unwrap());
+        let dir = paths.data_dir.join("uploads");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cv = dir.join("cv.pdf");
+        std::fs::write(&cv, "x").unwrap();
+        b.set_upload_dirs(vec![dir]).await;
+        let tab = TabConn {
+            tab: None,
+            owner: Some(Owner::User),
+            cdp: Some(page.clone()),
+            session: None,
+            browser: s.counted(b.clone(), "5"),
+            page: Some(b),
+        };
+        *s.conn.lock().await = Some(Conn {
+            source: Some(Source::Extension),
+            cdp: Some(s.relay.clone()),
+            chrome_version: None,
+            tabs: HashMap::from([("5".to_string(), tab)]),
+            current: Some("5".into()),
+        });
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let cv = cv.to_string_lossy().into_owned();
+        let act = tokio::spawn(async move {
+            call(
+                &s2,
+                json!({"id": "mcp-1", "action": "act", "step":
+                    {"action": "upload", "target": {"locator": {"css": "#cv"}}, "paths": [cv]}}),
+            )
+            .await
+        });
+        let m = next_of(&mut rx, "attention").await;
+        assert_eq!(
+            (m["kind"].as_str(), m["tab_id"].as_i64()),
+            (Some("file_access"), Some(5))
+        );
+        // The user turns access on; this time the input takes the file.
+        page.held.store(1, Ordering::SeqCst);
+        tx.send(json!({"type": "file_access", "allowed": true}))
+            .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), act)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r.success, "{r:?}");
+        let sets = lock(&page.log)
+            .iter()
+            .filter(|l| l.starts_with("DOM.setFileInputFiles"))
+            .count();
+        assert_eq!(sets, 2, "uploaded, then once more after the fix");
     }
 }

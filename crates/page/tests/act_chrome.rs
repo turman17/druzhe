@@ -320,6 +320,22 @@ async fn form_controls() {
     .await
     .unwrap();
     e.until(text_in("#files", "cv.pdf,letter.txt")).await;
+
+    // A page that takes the file and clears the input at once still got it.
+    let cover = dir.join("cover.txt");
+    std::fs::write(&cover, "x").unwrap();
+    e.act(Action::Upload {
+        target: css("#cover"),
+        paths: vec![cover.to_string_lossy().into_owned()],
+    })
+    .await
+    .unwrap();
+    e.until(text_in("#cover-name", "cover.txt")).await;
+    assert_eq!(
+        e.eval("document.getElementById('cover').files.length")
+            .await,
+        0
+    );
 }
 
 trait LabelOf {

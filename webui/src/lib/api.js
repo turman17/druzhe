@@ -202,6 +202,10 @@
       learned: () => request('GET', '/api/learned'),
       forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
       attention: () => request('GET', '/api/attention'),
+      // A notice's fix button: "Allow this site" (adds it to the allowlist) or "Done, continue".
+      fixAttention: (id) => request('POST', `/api/attention/${seg(id)}/fix`, {}),
+      // "Not now" on a notice: the waiting action fails as declined.
+      declineAttention: (id) => request('POST', `/api/attention/${seg(id)}/decline`, {}),
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),

@@ -463,7 +463,7 @@ async fn send_raw_stream(app: &Router) -> EventLog {
 #[tokio::test]
 async fn attention_is_served_and_streamed_until_resolved() {
     let e = env("ui-attention").await;
-    assert_eq!(get_ok(&e.app, "/api/attention").await, Value::Null);
+    assert_eq!(get_ok(&e.app, "/api/attention").await, json!([]));
     let events = send_raw_stream(&e.app).await;
     let svc = e.ui.svc.clone();
     svc.attention().set_poll(Duration::from_millis(10));
@@ -475,12 +475,12 @@ async fn attention_is_served_and_streamed_until_resolved() {
             .await
             .unwrap()
     });
-    let item = wait_for(&e.app, "/api/attention", |v| !v.is_null()).await;
+    let item = wait_for(&e.app, "/api/attention", |v| v != &json!([])).await;
     assert_eq!(
         item,
-        json!({"id": 1, "kind": "captcha", "site": "shop.test",
+        json!([{"id": 1, "kind": "captcha", "site": "shop.test",
                "message": "Solve the check on shop.test. Druzhe continues by itself.",
-               "tab_id": null})
+               "tab_id": null}])
     );
     events.collect_until(&["attention"]).await;
     e.fake
@@ -488,7 +488,7 @@ async fn attention_is_served_and_streamed_until_resolved() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(waiting.await.unwrap());
     events.collect_until(&["attention_resolved"]).await;
-    assert_eq!(get_ok(&e.app, "/api/attention").await, Value::Null);
+    assert_eq!(get_ok(&e.app, "/api/attention").await, json!([]));
 }
 
 #[tokio::test]

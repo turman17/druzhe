@@ -75,6 +75,11 @@ async function userTab(tabId = 7) {
 }
 
 describe("Router", () => {
+  it("reports file access in its hello once known", () => {
+    expect(router.hello()).toEqual({ type: "hello", ext_version: "0.2.0" });
+    expect(router.hello(false)).toEqual({ type: "hello", ext_version: "0.2.0", file_access: false });
+  });
+
   it("says a plain hello with the extension version", () => {
     expect(router.hello()).toEqual({ type: "hello", ext_version: "0.2.0" });
   });

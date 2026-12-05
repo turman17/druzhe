@@ -8,7 +8,7 @@
 
 mod agents;
 mod runs;
-mod settings;
+pub(crate) mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -202,6 +202,8 @@ impl Ui {
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/tabs/{id}/attach", post(attach))
             .route("/api/attention", get(attention))
+            .route("/api/attention/{id}/fix", post(attention_fix))
+            .route("/api/attention/{id}/decline", post(attention_decline))
             .route("/api/agents", get(agents::agents_get))
             .route("/api/agents/connect", post(agents::agents_connect))
             .route("/api/agents/disconnect", post(agents::agents_disconnect))
@@ -1305,8 +1307,25 @@ async fn attach(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult 
 }
 
 /// The human check the user is asked to solve now, or null.
-async fn attention(State(ui): State<Arc<Ui>>) -> Json<Option<crate::handover::Item>> {
-    Json(ui.svc.attention().current())
+/// Every open handover and notice, oldest first.
+async fn attention(State(ui): State<Arc<Ui>>) -> Json<Vec<crate::handover::Item>> {
+    Json(ui.svc.attention().open())
+}
+
+/// The fix button of a notice on the dashboard ("Allow this site", "Done, continue").
+async fn attention_fix(State(ui): State<Arc<Ui>>, Path(id): Path<u64>) -> ApiResult {
+    ui.svc
+        .fix_attention(id)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Json(json!({"fixed": id})))
+}
+
+/// "Not now" on a notice from the dashboard: the waiting action fails as declined.
+async fn attention_decline(State(ui): State<Arc<Ui>>, Path(id): Path<u64>) -> ApiResult {
+    ui.svc
+        .decline_attention(id)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Json(json!({"declined": id})))
 }
 
 async fn events(State(ui): State<Arc<Ui>>) -> impl IntoResponse {

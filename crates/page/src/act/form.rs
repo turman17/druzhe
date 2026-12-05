@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use bagent_cdp::CdpTransport;
-use bagent_core::{Error, Result};
+use bagent_core::{Error, FILES_NOT_ATTACHED, Result};
 use serde_json::{Value, json};
 
 use super::{Frames, call, call_node, click, keys};
@@ -113,6 +113,35 @@ const FILE_INPUT_JS: &str = r#"function() {
     const win = this.ownerDocument.defaultView;
     const f = (n) => n instanceof win.HTMLInputElement && n.type === 'file' ? n : null;
     return f(this) || f(this.control) || (this.querySelector && this.querySelector('input[type=file]')) || null;
+}"#;
+
+/// Before setting files: records how many files the input held when its `change` fired, in the
+/// capture phase on the window (before the page's handlers, which may clear the input) and on
+/// the input itself (a `change` inside a shadow root never reaches the window).
+const ARM_FILES_JS: &str = r#"function() {
+    const el = this, win = el.ownerDocument.defaultView;
+    const seen = (e) => {
+        if (e.target !== el) return;
+        el.__bagentHeld = Math.max(el.__bagentHeld || 0, el.files ? el.files.length : 0);
+    };
+    if (el.__bagentDisarm) el.__bagentDisarm();
+    delete el.__bagentHeld;
+    win.addEventListener('change', seen, true);
+    el.addEventListener('change', seen, true);
+    el.__bagentDisarm = () => {
+        win.removeEventListener('change', seen, true);
+        el.removeEventListener('change', seen, true);
+        delete el.__bagentDisarm;
+    };
+}"#;
+
+/// After setting files: how many the input took, as seen at its `change`, else as it holds now.
+const FILE_COUNT_JS: &str = r#"function() {
+    const now = this.files ? this.files.length : 0;
+    const held = this.__bagentHeld;
+    if (this.__bagentDisarm) this.__bagentDisarm();
+    delete this.__bagentHeld;
+    return Math.max(now, held || 0);
 }"#;
 
 /// Replaces the element's value: inputs and textareas via the native setter plus
@@ -245,7 +274,8 @@ fn allowed_file(p: &str, allowed: &[PathBuf]) -> Result<PathBuf> {
 }
 
 /// Puts local files into a file input (the element, its label's control, or a descendant).
-/// Every file must resolve to a path inside one of `allowed`.
+/// Every file must resolve to a path inside one of `allowed`. An input left with fewer files
+/// than given is an error (`FILES_NOT_ATTACHED`), never a silent success.
 pub async fn upload(
     cdp: &dyn CdpTransport,
     node: &ResolvedNode,
@@ -279,12 +309,23 @@ pub async fn upload(
             )));
         }
     }
+    call(cdp, &input, ARM_FILES_JS, json!([])).await?;
     cdp.send(
         input.session.as_deref(),
         "DOM.setFileInputFiles",
         json!({"files": files, "backendNodeId": input.backend_node_id}),
     )
     .await?;
+    let held = call(cdp, &input, FILE_COUNT_JS, json!([])).await?;
+    let held = held.as_u64().unwrap_or(0) as usize;
+    // Nothing landed, so nothing went out: the guard passes this through even after an
+    // approval, and the action may run again once the user fixes the cause.
+    if held < files.len() {
+        return Err(Error::Refused(format!(
+            "{FILES_NOT_ATTACHED} ({held} of {} attached)",
+            files.len()
+        )));
+    }
     Ok(())
 }
 
@@ -400,6 +441,18 @@ mod tests {
         d
     }
 
+    /// A page whose file input holds `held` files after `DOM.setFileInputFiles`.
+    fn input_page_holding(held: u64) -> Fake {
+        Fake::new(move |_, m, p| match m {
+            "Runtime.callFunctionOn" if p["functionDeclaration"] == FILE_COUNT_JS => {
+                Ok(json!({"result": {"value": held}}))
+            }
+            "Runtime.callFunctionOn" => Ok(json!({"result": {"objectId": "input1"}})),
+            "DOM.describeNode" => Ok(json!({"node": {"backendNodeId": 42}})),
+            _ => Ok(json!({})),
+        })
+    }
+
     fn input_page() -> Fake {
         Fake::new(|_, m, _| match m {
             "Runtime.callFunctionOn" => Ok(json!({"result": {"objectId": "input1"}})),
@@ -428,7 +481,7 @@ mod tests {
         let dir = temp_dir("ok");
         let file = dir.join("cv.txt");
         std::fs::write(&file, "x").unwrap();
-        let f = input_page();
+        let f = input_page_holding(1);
         upload(
             &f,
             &node(),
@@ -440,6 +493,27 @@ mod tests {
         let set = f.calls("DOM.setFileInputFiles");
         assert_eq!(set[0].1["backendNodeId"], 42);
         assert!(set[0].1["files"][0].as_str().unwrap().ends_with("cv.txt"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_the_input_did_not_take_is_an_error() {
+        let dir = temp_dir("dropped");
+        let file = dir.join("cv.txt");
+        std::fs::write(&file, "x").unwrap();
+        let f = input_page_holding(0);
+        let e = upload(
+            &f,
+            &node(),
+            &[file.to_string_lossy().into()],
+            std::slice::from_ref(&dir),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.starts_with(FILES_NOT_ATTACHED), "{e}");
+        assert!(e.contains("0 of 1"), "{e}");
+        assert_eq!(f.calls("DOM.setFileInputFiles").len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

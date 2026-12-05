@@ -1,9 +1,13 @@
 //! Handing a human check (a CAPTCHA) to the user. Druzhe never solves one: it tells the user on
 //! every channel (the extension's popup and toast, the dashboard, a system notification when
 //! no extension is linked), waits until the page stops showing the check, then clears it.
+//!
+//! Notices ride the same path: a block only the user can fix (see [`Notice`]) is shown with
+//! one fix button and a "Not now", and the action waits until it is fixed or declined.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +17,7 @@ use bagent_guard::{AuditLog, ToolTiming, detect_captcha};
 use bagent_relay::ExtRelay;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 use crate::lock;
 
@@ -30,28 +34,92 @@ const MAX_MESSAGE: usize = 160;
 const NOTIFY_TITLE: &str = "Druzhe needs you";
 const NOTIFY_BODY: &str = "Solve the check in Chrome. Druzhe continues by itself.";
 
+/// How long an action waits for the user to fix a notice.
+pub const NOTICE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A block only the user can fix. Agent-recoverable errors (a stale ref, a timeout) are never
+/// notices: they only reach the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// An upload did not land while "Allow access to file URLs" is off for the extension.
+    FileAccess,
+    /// Chrome refuses extensions on the page (chrome://, the Web Store).
+    RestrictedPage,
+    /// The guard blocked an origin outside the user's allowlist.
+    Allowlist,
+    /// The agent wants a tab the user has not handed over.
+    TabAccess,
+}
+
+impl Notice {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Notice::FileAccess => "file_access",
+            Notice::RestrictedPage => "restricted_page",
+            Notice::Allowlist => "allowlist",
+            Notice::TabAccess => "tab_access",
+        }
+    }
+
+    /// Fixed text plus the site's host: never anything from the page.
+    pub fn message(self, site: &str) -> String {
+        match self {
+            Notice::FileAccess => {
+                "Druzhe can't attach files. Turn on 'Allow access to file URLs' for Druzhe.".into()
+            }
+            Notice::RestrictedPage => {
+                "Chrome doesn't let extensions control this page. Please do this step yourself."
+                    .into()
+            }
+            Notice::Allowlist => format!("Blocked by your allowlist: {site}."),
+            Notice::TabAccess => "Druzhe wants to use this tab.".into(),
+        }
+    }
+}
+
+/// How a notice ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fix {
+    Fixed,
+    /// The user pressed "Not now".
+    Declined,
+    TimedOut,
+    /// The user pressed Stop.
+    Stopped,
+}
+
 /// What the user is asked to do: the relay's `Attention`, and the dashboard's
 /// `GET /api/attention` and `attention` / `attention_resolved` events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Item {
     pub id: u64,
-    /// `captcha`, or `check` for another human check the host asked for.
+    /// `captcha`, `check` for another human check the host asked for, or a notice's kind
+    /// (`Notice::kind`).
     pub kind: String,
     /// The page's host, e.g. `www.example.com`.
     pub site: String,
     pub message: String,
     /// The extension's tab id (none in direct mode).
     pub tab_id: Option<i64>,
+    /// For an `allowlist` notice: the pattern "Allow this site" adds. Kept here, so the user's
+    /// fix can only add what was blocked.
+    #[serde(skip)]
+    pub allow: Option<String>,
 }
 
-/// The open handover, and where it is announced.
+/// The open handovers and notices, and where they are announced.
 pub struct Attention {
     relay: Arc<ExtRelay>,
     audit: Arc<AuditLog>,
-    current: Mutex<Option<Item>>,
+    /// Open items by id, oldest first.
+    open: Mutex<BTreeMap<u64, Item>>,
     events: broadcast::Sender<(&'static str, Value)>,
     next: AtomicU64,
     poll: Mutex<Duration>,
+    /// The user's answers to open notices (true: fixed, false: "Not now"), and the wake-up
+    /// for their waits.
+    answers: Mutex<HashMap<u64, bool>>,
+    wake: Notify,
     /// Runs `<program> <title> <body>` instead of the platform's notifier (tests).
     notifier: Mutex<Option<PathBuf>>,
 }
@@ -61,17 +129,24 @@ impl Attention {
         Self {
             relay,
             audit,
-            current: Mutex::default(),
+            open: Mutex::default(),
             events: broadcast::channel(16).0,
             next: AtomicU64::new(1),
             poll: Mutex::new(POLL),
+            answers: Mutex::default(),
+            wake: Notify::new(),
             notifier: Mutex::default(),
         }
     }
 
-    /// The open handover, if any.
-    pub fn current(&self) -> Option<Item> {
-        lock(&self.current).clone()
+    /// Every open handover and notice, oldest first.
+    pub fn open(&self) -> Vec<Item> {
+        lock(&self.open).values().cloned().collect()
+    }
+
+    /// Open item `id`, if it still is.
+    pub fn get(&self, id: u64) -> Option<Item> {
+        lock(&self.open).get(&id).cloned()
     }
 
     /// `attention` and `attention_resolved` events, each with its `Item` as JSON.
@@ -113,6 +188,7 @@ impl Attention {
             site,
             message,
             tab_id,
+            allow: None,
         };
         self.raise(&item);
         self.timing(task_id, "handover", Duration::ZERO, None);
@@ -138,8 +214,88 @@ impl Attention {
         solved
     }
 
+    /// Shows `notice` for `site` on tab `tab_id` and waits up to `timeout` until `fixed()`
+    /// holds, the user presses its fix button ([`Attention::fix`]) or "Not now"
+    /// ([`Attention::decline`]), or `stop` is set. `allow`
+    /// is the pattern an allowlist fix adds.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn notice(
+        &self,
+        notice: Notice,
+        site: &str,
+        allow: Option<String>,
+        tab_id: Option<i64>,
+        task_id: &str,
+        timeout: Duration,
+        stop: &AtomicBool,
+        fixed: impl Fn() -> bool,
+    ) -> (Fix, Item) {
+        let item = Item {
+            id: self.next.fetch_add(1, Ordering::SeqCst),
+            kind: notice.kind().into(),
+            site: site.into(),
+            message: notice.message(site),
+            tab_id,
+            allow,
+        };
+        self.raise(&item);
+        self.timing(task_id, "notice", Duration::ZERO, None);
+        let began = Instant::now();
+        let every = *lock(&self.poll);
+        let answer = || lock(&self.answers).get(&item.id).copied();
+        let ended = tokio::time::timeout(timeout, async {
+            loop {
+                // Registered before the checks, so an answer between them still wakes us.
+                let woken = self.wake.notified();
+                tokio::pin!(woken);
+                woken.as_mut().enable();
+                match answer() {
+                    Some(false) => return Fix::Declined,
+                    Some(true) => return Fix::Fixed,
+                    None if fixed() => return Fix::Fixed,
+                    None => {}
+                }
+                if stop.load(Ordering::SeqCst) {
+                    return Fix::Stopped;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(every) => {}
+                    () = woken => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(Fix::TimedOut);
+        self.resolve(&item);
+        let (tool, error) = match ended {
+            Fix::Fixed => ("notice_fixed", None),
+            Fix::Declined => ("notice_declined", Some("declined by the user".to_string())),
+            Fix::TimedOut => ("notice_timeout", Some("not fixed in time".to_string())),
+            Fix::Stopped => ("notice_stopped", Some("stopped by the user".to_string())),
+        };
+        self.timing(task_id, tool, began.elapsed(), error);
+        (ended, item)
+    }
+
+    /// The user pressed the fix button of open notice `id`: its wait ends as fixed.
+    pub fn fix(&self, id: u64) {
+        self.answer(id, true);
+    }
+
+    /// The user pressed "Not now" on open notice `id`: its wait ends as declined.
+    pub fn decline(&self, id: u64) {
+        self.answer(id, false);
+    }
+
+    fn answer(&self, id: u64, fixed: bool) {
+        if lock(&self.open).contains_key(&id) {
+            lock(&self.answers).insert(id, fixed);
+            self.wake.notify_waiters();
+        }
+    }
+
     fn raise(&self, item: &Item) {
-        *lock(&self.current) = Some(item.clone());
+        lock(&self.open).insert(item.id, item.clone());
         let _ = self.events.send(("attention", to_json(item)));
         self.relay.attention(RelayMsg::Attention {
             id: item.id,
@@ -155,12 +311,8 @@ impl Attention {
     }
 
     fn resolve(&self, item: &Item) {
-        {
-            let mut cur = lock(&self.current);
-            if cur.as_ref().is_some_and(|c| c.id == item.id) {
-                *cur = None;
-            }
-        }
+        lock(&self.open).remove(&item.id);
+        lock(&self.answers).remove(&item.id);
         self.relay.attention_clear(item.id);
         let _ = self.events.send(("attention_resolved", to_json(item)));
     }
@@ -219,7 +371,7 @@ fn to_json(item: &Item) -> Value {
 }
 
 /// The host of `url`, or the URL itself when it has none.
-fn site(url: &str) -> String {
+pub(crate) fn site(url: &str) -> String {
     reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(String::from))
@@ -241,7 +393,6 @@ mod tests {
     use super::*;
     use crate::testkit::{FakeBrowser, audit_lines, temp_dir};
     use bagent_relay::RelayConfig;
-    use std::sync::atomic::AtomicBool;
 
     fn attention(name: &str) -> (Arc<Attention>, PathBuf) {
         let audit = temp_dir(name).join("audit.jsonl");
@@ -298,7 +449,7 @@ mod tests {
                 "message": "Solve the check on www.shop.test. Druzhe continues by itself.",
                 "tab_id": 7})
         );
-        assert_eq!(a.current().map(|i| i.id), Some(1));
+        assert_eq!(a.open().iter().map(|i| i.id).collect::<Vec<_>>(), [1]);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             !waiting.is_finished(),
@@ -309,7 +460,7 @@ mod tests {
         assert!(waiting.await.unwrap());
         let (name, resolved) = events.recv().await.unwrap();
         assert_eq!((name, resolved), ("attention_resolved", raised));
-        assert_eq!(a.current(), None);
+        assert_eq!(a.open(), []);
         let tools: Vec<_> = audit_lines(&audit)
             .iter()
             .map(|l| l["tool"].as_str().unwrap().to_string())
@@ -342,7 +493,7 @@ mod tests {
             )
             .await;
         assert!(!solved);
-        assert_eq!(a.current(), None);
+        assert_eq!(a.open(), []);
         let lines = audit_lines(&audit);
         assert_eq!(lines[1]["tool"], "handover_timeout");
         assert_eq!(lines[1]["error"], "not solved in time");
@@ -381,6 +532,140 @@ mod tests {
         assert!(!done.load(Ordering::SeqCst));
         *lock(&page.url) = "https://bank.test/home".into();
         assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_notice_waits_for_its_condition_and_clears() {
+        let (a, audit) = attention("notice-cond");
+        let mut events = a.subscribe();
+        let ok = Arc::new(AtomicBool::new(false));
+        let (a2, ok2) = (a.clone(), ok.clone());
+        let waiting = tokio::spawn(async move {
+            let stop = AtomicBool::new(false);
+            a2.notice(
+                Notice::TabAccess,
+                "mail.test",
+                None,
+                Some(3),
+                "t",
+                NOTICE_TIMEOUT,
+                &stop,
+                || ok2.load(Ordering::SeqCst),
+            )
+            .await
+        });
+        let (name, raised) = events.recv().await.unwrap();
+        assert_eq!(name, "attention");
+        assert_eq!(
+            raised,
+            serde_json::json!({"id": 1, "kind": "tab_access", "site": "mail.test",
+                "message": "Druzhe wants to use this tab.", "tab_id": 3})
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        ok.store(true, Ordering::SeqCst);
+        let (fix, item) = waiting.await.unwrap();
+        assert_eq!(fix, Fix::Fixed);
+        assert_eq!(events.recv().await.unwrap().0, "attention_resolved");
+        assert_eq!(a.open(), []);
+        assert_eq!(item.kind, "tab_access");
+        let tools: Vec<_> = audit_lines(&audit)
+            .iter()
+            .map(|l| l["tool"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(tools, ["notice", "notice_fixed"]);
+    }
+
+    #[tokio::test]
+    async fn a_notice_ends_on_the_fix_button_on_stop_and_on_timeout() {
+        let (a, audit) = attention("notice-end");
+        // The fix button: the wait wakes at once, not on the next poll.
+        a.set_poll(Duration::from_secs(60));
+        let mut events = a.subscribe();
+        let a2 = a.clone();
+        let waiting = tokio::spawn(async move {
+            let stop = AtomicBool::new(false);
+            a2.notice(
+                Notice::Allowlist,
+                "docs.test",
+                Some("docs.test".into()),
+                None,
+                "t",
+                NOTICE_TIMEOUT,
+                &stop,
+                || false,
+            )
+            .await
+        });
+        let (_, raised) = events.recv().await.unwrap();
+        assert_eq!(raised["message"], "Blocked by your allowlist: docs.test.");
+        assert!(
+            raised.get("allow").is_none(),
+            "the pattern stays in the daemon"
+        );
+        a.fix(raised["id"].as_u64().unwrap());
+        let (fix, item) = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (fix, item.allow.as_deref()),
+            (Fix::Fixed, Some("docs.test"))
+        );
+
+        a.set_poll(Duration::from_millis(10));
+        let stop = AtomicBool::new(true);
+        let (fix, _) = a
+            .notice(
+                Notice::RestrictedPage,
+                "s",
+                None,
+                None,
+                "t",
+                NOTICE_TIMEOUT,
+                &stop,
+                || false,
+            )
+            .await;
+        assert_eq!(fix, Fix::Stopped);
+        let stop = AtomicBool::new(false);
+        let (fix, _) = a
+            .notice(
+                Notice::FileAccess,
+                "s",
+                None,
+                None,
+                "t",
+                Duration::from_millis(40),
+                &stop,
+                || false,
+            )
+            .await;
+        assert_eq!(fix, Fix::TimedOut);
+        assert_eq!(a.open(), []);
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.last().unwrap()["tool"], "notice_timeout");
+        assert_eq!(lines.last().unwrap()["error"], "not fixed in time");
+    }
+
+    #[test]
+    fn notice_messages_are_fixed_text_and_the_host() {
+        assert_eq!(
+            Notice::FileAccess.message("x"),
+            "Druzhe can't attach files. Turn on 'Allow access to file URLs' for Druzhe."
+        );
+        assert_eq!(
+            Notice::RestrictedPage.message("x"),
+            "Chrome doesn't let extensions control this page. Please do this step yourself."
+        );
+        assert_eq!(
+            Notice::Allowlist.message("www.x.test"),
+            "Blocked by your allowlist: www.x.test."
+        );
+        assert_eq!(
+            Notice::TabAccess.message("x"),
+            "Druzhe wants to use this tab."
+        );
     }
 
     #[tokio::test]

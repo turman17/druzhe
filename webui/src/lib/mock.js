@@ -138,7 +138,7 @@
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
     let live = {
-      run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null,
+      run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || [],
       recaps: (s.recaps || []).slice().sort((a, b) => b.ended_at - a.ended_at),
     };
     const subs = new Set();
@@ -228,6 +228,17 @@
         return r ? json(200, { origin: '', steps: [], snapshot: null, has_screenshot: false, ...r }) : err(404, 'run not found');
       }],
       ['GET', /^\/api\/attention$/, () => json(200, live.attention)],
+      ['POST', /^\/api\/attention\/(\d+)\/(fix|decline)$/, (m) => {
+        const a = live.attention.find((x) => String(x.id) === m[1] && x.kind !== 'captcha' && x.kind !== 'check');
+        if (!a) return err(400, `no open notice ${m[1]}`);
+        if (m[2] === 'decline') {
+          emit('attention_resolved', a);
+          return json(200, { declined: a.id });
+        }
+        if (a.kind !== 'allowlist' && a.kind !== 'restricted_page') return err(400, `a ${a.kind} notice is fixed in Chrome, not with a button`);
+        emit('attention_resolved', a);
+        return json(200, { fixed: a.id });
+      }],
       ['GET', /^\/api\/confirmations$/, () => json(200, live.confirmations)],
       ['POST', /^\/api\/confirmations\/([^/]+)$/, (m, q, body) => {
         const c = live.confirmations.find((x) => x.id === m[1]);

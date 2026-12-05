@@ -2,7 +2,7 @@
 // only turn these into DOM.
 
 import type { Approval } from "./approvals";
-import type { Attention } from "./attention";
+import { isNotice, type Attention } from "./attention";
 import type { ConnStatus } from "./connection";
 import type { AgentStatus, Sending } from "./protocol";
 import type { Owner } from "./router";
@@ -57,7 +57,20 @@ export type Body =
   | { kind: "setup"; command: string; reason?: string }
   | { kind: "offline"; command: string; lastSeen?: string }
   | { kind: "connected"; rows: [string, string][]; caption?: string }
-  | { kind: "attention"; id: number; site: string; message: string; tabId: number | null }
+  | {
+      kind: "attention";
+      id: number;
+      /** The attention's kind: `captcha`, `check` or a notice (`file_access`, ...). */
+      notice: string;
+      site: string;
+      /** What the card says: fixed text plus the site, never page text. */
+      text: string;
+      tabId: number | null;
+      /** The one button that fixes it, if there is one here. */
+      fix?: Fix;
+      /** "Not now" for a notice: the waiting action fails as declined. */
+      decline?: Fix;
+    }
   | {
       kind: "approval";
       id: number;
@@ -73,6 +86,33 @@ export type Body =
       /** Deny is focused, so a stray Enter never approves. */
       focus: "deny";
     };
+
+/** A card's one fix button and what it asks the service worker. */
+export interface Fix {
+  label: string;
+  req:
+    | { kind: "go_to_tab"; tabId: number }
+    | { kind: "attach_tab"; tabId: number }
+    | { kind: "open_extension_settings" }
+    | { kind: "fix_attention"; id: number }
+    | { kind: "decline_attention"; id: number };
+}
+
+/** The button that fixes `a`: a tab to go to, a setting to open, or the daemon's fix. */
+export function fixFor(a: Attention): Fix | undefined {
+  switch (a.kind) {
+    case "file_access":
+      return { label: "Open extension settings", req: { kind: "open_extension_settings" } };
+    case "restricted_page":
+      return { label: "Done, continue", req: { kind: "fix_attention", id: a.id } };
+    case "allowlist":
+      return { label: "Allow this site", req: { kind: "fix_attention", id: a.id } };
+    case "tab_access":
+      return a.tabId === null ? undefined : { label: "Hand this tab to Druzhe", req: { kind: "attach_tab", tabId: a.tabId } };
+    default:
+      return a.tabId === null ? undefined : { label: "Go to tab", req: { kind: "go_to_tab", tabId: a.tabId } };
+  }
+}
 
 /** The held request: `POST x.test/editor/publish` and its fields. Page data: render as text only. */
 export interface SendingView {
@@ -143,11 +183,23 @@ export function view(s: PopupState): ViewModel {
       }
       const [check] = s.attention;
       if (check !== undefined) {
+        const text = isNotice(check.kind) ? check.message : `Solve the check on ${check.site}. Druzhe continues by itself.`;
+        const fix = fixFor(check);
+        const decline: Fix | undefined = isNotice(check.kind) ? { label: "Not now", req: { kind: "decline_attention", id: check.id } } : undefined;
         return {
           ...base,
           pill: { tone: "warn", label: "Needs you" },
-          announce: `Needs you: solve the check on ${check.site}`,
-          body: { kind: "attention", id: check.id, site: check.site, message: check.message, tabId: check.tabId },
+          announce: isNotice(check.kind) ? `Needs you: ${check.message}` : `Needs you: solve the check on ${check.site}`,
+          body: {
+            kind: "attention",
+            id: check.id,
+            notice: check.kind,
+            site: check.site,
+            text,
+            tabId: check.tabId,
+            ...(fix !== undefined && { fix }),
+            ...(decline !== undefined && { decline }),
+          },
         };
       }
       return {

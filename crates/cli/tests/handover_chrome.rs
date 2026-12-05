@@ -158,7 +158,7 @@ async fn the_user_solves_the_captcha_and_the_handover_returns_solved() {
         tokio::spawn(async move { s2.handover(None, Duration::from_secs(60), "live").await });
     let mut item = None;
     for _ in 0..100 {
-        item = svc.attention().current();
+        item = svc.attention().open().pop();
         if item.is_some() {
             break;
         }
@@ -200,7 +200,7 @@ async fn the_user_solves_the_captcha_and_the_handover_returns_solved() {
         .unwrap()
         .unwrap();
     assert!(solved);
-    assert!(svc.attention().current().is_none());
+    assert!(svc.attention().open().is_empty());
     let said = std::fs::read_to_string(&notified).expect("no system notification");
     assert_eq!(
         said.trim(),

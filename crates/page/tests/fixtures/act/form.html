@@ -25,6 +25,7 @@
      <label><input type="radio" name="size" value="s" checked> Small</label>
      <label><input type="radio" name="size" value="l"> Large</label></p>
   <p><label>Resume <input id="cv" type="file" multiple></label> <span id="files"></span></p>
+  <p><label>Cover letter <input id="cover" type="file" onchange="read(this.files); this.value=''"></label> <span id="cover-name"></span></p>
   <p><button id="count" type="button">Count</button> <span id="clicks">clicks: 0</span></p>
   <p><span class="wrap"><button id="covered" type="button">Covered</button><span id="overlay"></span></span></p>
   <p><input id="keys" aria-label="Keys"> <span id="keylog"></span></p>
@@ -53,6 +54,10 @@
     document.getElementById('clicks').textContent = 'clicks: ' + (++n);
   };
   document.getElementById('covered').onclick = () => { document.title = 'covered clicked'; };
+  // Like many upload widgets: take the files, then clear the input for the next pick.
+  function read(files) {
+    document.getElementById('cover-name').textContent = Array.from(files).map((f) => f.name).join(',');
+  }
   document.getElementById('cv').onchange = (e) => {
     document.getElementById('files').textContent = Array.from(e.target.files).map((f) => f.name).join(',');
   };

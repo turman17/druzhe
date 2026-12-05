@@ -4,6 +4,16 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+- The extension tells you when only you can unblock a step, with one button to fix it: file
+  uploads need "Allow access to file URLs", a page Chrome won't let extensions control (do the
+  step yourself, then "Done, continue"), a site outside your allowlist ("Allow this site"), or a
+  tab not handed to Druzhe. Druzhe waits up to 2 minutes, then retries once; "Not now" declines.
+
+### Fixed
+- `upload` reported success when the file never reached the page; it now checks the input
+  really holds the files (also for pages that clear the input after reading it).
+
 ### Changed
 - Approvals appear in the extension (popup, side panel, Chrome notification) and on the dashboard
   only. The system dialog shows only when neither can answer; "Also ask in a system dialog" in

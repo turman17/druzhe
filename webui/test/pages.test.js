@@ -86,3 +86,27 @@ test('Agents: the agents card plus Chrome mode and tabs', () => {
   const off = render(BA, 'Agents', { api: {}, live: { confirmations: [], connection: null } });
   assert.ok(off.includes('no Chrome connection info yet'));
 });
+
+test('LiveRun: the attention banner shows each notice with its fix, and the check as before', () => {
+  const LR = load(['pages/LiveRun.jsx']);
+  const api = { runs: () => sync([]) };
+  const at = (kind, message) => render(LR, 'LiveRun', { api, live: { run: null, confirmations: [], recaps: [], attention: [{ id: 4, kind, site: 'docs.test', message, tab_id: 7 }] } });
+  const allow = at('allowlist', 'Blocked by your allowlist: docs.test.');
+  assert.ok(allow.includes('Druzhe needs you: Blocked by your allowlist: docs.test.') && allow.includes('Allow this site'));
+  const hand = at('restricted_page', "Chrome doesn't let extensions control this page. Please do this step yourself.");
+  assert.ok(hand.includes('Please do this step yourself.') && hand.includes('Done, continue'));
+  for (const [kind, message] of [['file_access', "Druzhe can't attach files. Turn on 'Allow access to file URLs' for Druzhe."], ['tab_access', 'Druzhe wants to use this tab.']]) {
+    const out = at(kind, message);
+    assert.ok(out.includes(message) && out.includes('Fix it in the Druzhe extension.'), kind);
+    assert.ok(!out.includes('Allow this site') && !out.includes('Done, continue'), kind);
+  }
+  for (const kind of ['allowlist', 'restricted_page', 'file_access', 'tab_access']) assert.ok(at(kind, 'm').includes('Not now'), kind);
+  const check = at('captcha', 'm');
+  assert.ok(check.includes('solve the check on') && check.includes('Open docs.test') && !check.includes('Not now'));
+  // A check and a notice open at once are both shown.
+  const both = render(LR, 'LiveRun', { api, live: { run: null, confirmations: [], recaps: [], attention: [
+    { id: 3, kind: 'captcha', site: 'shop.test', message: 'm', tab_id: 7 },
+    { id: 4, kind: 'allowlist', site: 'docs.test', message: 'Blocked by your allowlist: docs.test.', tab_id: 7 },
+  ] } });
+  assert.ok(both.includes('shop.test') && both.includes('Allow this site'));
+});

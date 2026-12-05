@@ -146,9 +146,9 @@ test('mock times are rebased to now', async () => {
   assert.equal(fixtures.run.started_at, 1764590400); // fixtures themselves untouched
 });
 
-test('attention: null by default, served when a fixture raises one', async () => {
-  assert.equal(await client().attention(), null);
-  const att = { id: 1, kind: 'captcha', site: 'shop.test', message: 'Solve the check', tab_id: 3 };
+test('attention: none by default, served when a fixture raises some', async () => {
+  assert.deepEqual(await client().attention(), []);
+  const att = [{ id: 1, kind: 'captcha', site: 'shop.test', message: 'Solve the check', tab_id: 3 }];
   const api = createClient({ fetch: createMockFetch({ ...fixtures, attention: att }, { stepMs: 0 }) });
   assert.deepEqual(await api.attention(), att);
 });
@@ -195,4 +195,19 @@ test('agents connect on first run and disconnect by name', async () => {
   await assert.rejects(api.connectAgents(['nope']), (e) => e.status === 400);
   const off = await api.disconnectAgents(['codex']);
   assert.equal(off.agents.find((a) => a.id === 'codex').mcp, false);
+});
+
+test('attention fix and decline: only open notices, which then resolve', async () => {
+  const check = { id: 3, kind: 'captcha', site: 'shop.test', message: 'm', tab_id: 7 };
+  const allow = { id: 4, kind: 'allowlist', site: 'docs.test', message: 'Blocked by your allowlist: docs.test.', tab_id: 7 };
+  const api = createClient({ fetch: createMockFetch({ ...fixtures, attention: [check, allow] }, { stepMs: 0 }) });
+  await assert.rejects(api.fixAttention(5), /no open notice 5/);
+  await assert.rejects(api.declineAttention(3), /no open notice 3/);
+  assert.deepEqual(await api.fixAttention(4), { fixed: 4 });
+  assert.deepEqual(await api.attention(), [check]);
+  const tab = { ...allow, kind: 'tab_access', message: 'Druzhe wants to use this tab.' };
+  const api2 = createClient({ fetch: createMockFetch({ ...fixtures, attention: [tab] }, { stepMs: 0 }) });
+  await assert.rejects(api2.fixAttention(4), /fixed in Chrome/);
+  assert.deepEqual(await api2.declineAttention(4), { declined: 4 });
+  assert.deepEqual(await api2.attention(), []);
 });

@@ -1,5 +1,7 @@
 [
   {"type": "hello", "ext_version": "0.1.0"},
+  {"type": "hello", "ext_version": "0.4.0", "file_access": false},
+  {"type": "file_access", "allowed": true},
   {"type": "attach", "tab_id": 7},
   {"type": "attached", "tab_id": 7},
   {"type": "detached", "tab_id": 7, "reason": "canceled_by_user"},
@@ -14,6 +16,9 @@
   {"type": "confirm_answer", "id": 4, "approve": true, "remember": "allow"},
   {"type": "attention", "id": 9, "kind": "captcha", "tab_id": 7, "site": "x.test", "message": "Solve the check on x.test"},
   {"type": "attention_clear", "id": 9},
+  {"type": "attention", "id": 10, "kind": "allowlist", "tab_id": 7, "site": "x.test", "message": "Blocked by your allowlist: x.test."},
+  {"type": "attention_fix", "id": 10},
+  {"type": "attention_decline", "id": 10},
   {"type": "confirm_ask", "id": 4, "summary": "click \"Publish now\"", "origin": "https://x.test", "reason": "this click sends POST to x.test", "expires_at": 1700000000000, "sending": {"method": "POST", "url": "https://x.test/editor/publish", "fields": [{"name": "title", "value": "Hello"}, {"name": "tags", "value": "Hiking, Weather"}], "truncated": false}},
   {"type": "run_step", "task_id": "act:mcp-3", "summary": "click \"Publish\"", "status": "ok", "tab_id": 7, "ts_ms": 1700000000000},
   {"type": "run_recap", "task_id": "act:mcp-3", "title": "Drafted a story", "steps": 5, "wall_ms": 9000, "tokens": 45000, "cost_usd": 0.03, "flow": "publish-story"},

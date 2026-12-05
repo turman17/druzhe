@@ -14,7 +14,7 @@ pub use browser::{
     ActOutcome, Browser, Confirm, ConfirmRequest, Decision, Effects, Element, Field, Hold,
     Revealed, Sending, SnapshotOpts,
 };
-pub use error::{Error, MAY_HAVE_RUN, Result};
+pub use error::{Error, FILES_NOT_ATTACHED, MAY_HAVE_RUN, Result};
 pub use flow::{Flow, Step, Tier};
 pub use refs::Ref;
 pub use snapshot::{RefInfo, Snapshot};
