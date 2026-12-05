@@ -142,7 +142,7 @@ The first public release: Druzhe's own name, look and installer.
 - Fixture sites and `scripts/e2e.sh`, which covers CLI scenarios and optional host mode.
 
 ### Security
-Hardening from three review waves. The findings are tracked as tasks X1 to X6 in `docs/plans/v1.md`.
+Hardening from three review waves.
 
 Review wave 1 (X1, X2):
 - Replay and heals are judged by the guard. The classifier fails closed: unknown focus, uploads,
