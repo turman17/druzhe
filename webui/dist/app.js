@@ -4054,7 +4054,23 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
         read_agent_logs: e.target.checked
       }))
-    }), "Read token usage from my agents' logs (Claude Code, Codex). Only usage numbers and the first words of each request are read; nothing is stored. Off: tokens are estimated from what Druzhe sent."))));
+    }), "Read token usage from my agents' logs (Claude Code, Codex). Only usage numbers and the first words of each request are read; nothing is stored. Off: tokens are estimated from what Druzhe sent.")), /*#__PURE__*/React.createElement(Card, {
+      title: "Approvals",
+      meta: "where Druzhe asks you"
+    }, /*#__PURE__*/React.createElement("label", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        fontSize: 'var(--fs-sm)'
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      checked: draft.native_dialog === true,
+      onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+        native_dialog: e.target.checked
+      }))
+    }), "Also ask in a system dialog. Off: approvals appear in the extension (side panel, popup and a Chrome notification) and on this dashboard; the system dialog only shows when neither is open."))));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
     Settings

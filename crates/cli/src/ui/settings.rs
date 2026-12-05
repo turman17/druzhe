@@ -19,6 +19,9 @@ pub struct Settings {
     /// Read token usage from the agents' session logs; absent keeps the current choice.
     #[serde(default)]
     pub read_agent_logs: Option<bool>,
+    /// Also show approvals in a native dialog; absent keeps the current choice.
+    #[serde(default)]
+    pub native_dialog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +91,7 @@ pub fn view(c: &Config) -> Value {
         // The guard blocks every origin outside a non-empty allowlist; it never asks.
         "allowlist": {"default_origins": c.guard.allowlist, "ask_on_new_origin": false},
         "read_agent_logs": c.usage.read_agent_logs,
+        "native_dialog": c.approvals.native_dialog,
     })
 }
 
@@ -141,6 +145,9 @@ pub fn apply(c: &mut Config, s: Settings) -> Result<()> {
     c.guard.allowlist = s.allowlist.default_origins;
     if let Some(on) = s.read_agent_logs {
         c.usage.read_agent_logs = on;
+    }
+    if let Some(on) = s.native_dialog {
+        c.approvals.native_dialog = on;
     }
     Ok(())
 }

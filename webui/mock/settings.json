@@ -36,5 +36,6 @@
     ],
     "ask_on_new_origin": true
   },
-  "read_agent_logs": true
+  "read_agent_logs": true,
+  "native_dialog": false
 }

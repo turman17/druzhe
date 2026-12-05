@@ -775,6 +775,20 @@ async fn overview_counts_mcp_calls_and_the_toggle_is_a_setting() {
             .usage
             .read_agent_logs
     );
+
+    // The native dialog is off unless asked for; the switch is saved like the others.
+    assert_eq!(v["native_dialog"], false);
+    let mut body = v.clone();
+    body["native_dialog"] = json!(true);
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["native_dialog"], true);
+    assert!(
+        Config::load(&e.paths.config_file())
+            .unwrap()
+            .approvals
+            .native_dialog
+    );
 }
 
 fn press_tab(id: &str) -> crate::api::Request {
