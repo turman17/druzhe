@@ -4,6 +4,7 @@
 import type { Approval } from "./approvals";
 import { isNotice, type Attention } from "./attention";
 import type { ConnStatus } from "./connection";
+import { OFF_BANNER, approvalsOff, type Permissions } from "./permissions";
 import type { AgentStatus, Sending } from "./protocol";
 import type { Owner } from "./router";
 import { duration, type Recap, type Run } from "./runs";
@@ -43,6 +44,14 @@ export interface PopupState {
   takeover: number[];
   /** The daemon's version and agents, once it answered `status_ask`. */
   daemon?: DaemonStatus;
+  /** The Permissions settings, once the daemon sent them. */
+  permissions?: Permissions;
+  /** Approvals were off when the daemon last said (kept while it is away). */
+  approvalsOff?: boolean;
+  /** Why the last change to them was refused. */
+  permissionsError?: string;
+  /** Only in the reply to the options page's `profile_show`: the value it asked for. */
+  revealed?: { key: string; value: string };
 }
 
 export interface DaemonStatus {
@@ -136,6 +145,8 @@ export interface TabRow {
 
 export interface ViewModel {
   pill: { tone: Tone; label: string };
+  /** Shown above everything while the user's "Don't ask me" is on. */
+  banner?: string;
   /** Read out by the aria-live region when it changes. */
   announce: string;
   body: Body;
@@ -144,7 +155,11 @@ export interface ViewModel {
 }
 
 export function view(s: PopupState): ViewModel {
-  const base = { version: s.version, ...(s.dashboardUrl !== undefined && { dashboardUrl: s.dashboardUrl }) };
+  const base = {
+    version: s.version,
+    ...(s.dashboardUrl !== undefined && { dashboardUrl: s.dashboardUrl }),
+    ...((s.approvalsOff === true || approvalsOff(s.permissions)) && { banner: OFF_BANNER }),
+  };
   switch (s.status) {
     case "connecting":
       return { ...base, pill: { tone: "neutral", label: "Connecting" }, announce: "Connecting", body: { kind: "connecting" } };
@@ -268,6 +283,7 @@ export interface TakeoverRow {
 
 export interface PanelModel {
   pill: ViewModel["pill"];
+  banner?: string;
   announce: string;
   version: string;
   dashboardUrl?: string;
@@ -291,6 +307,7 @@ export function panelView(s: PopupState, currentTabId?: number): PanelModel {
     pill: m.pill,
     announce: m.announce,
     version: m.version,
+    ...(m.banner !== undefined && { banner: m.banner }),
     ...(m.dashboardUrl !== undefined && { dashboardUrl: m.dashboardUrl, flowsUrl: flowsUrl(m.dashboardUrl) }),
   };
   if (s.status !== "connected") return { ...base, alert: m.body, takeover: [] };

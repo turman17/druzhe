@@ -123,6 +123,12 @@ function linked(s: Extract<Step, { kind: "linked" }>): Node[] {
       )),
       inline(numbered(4, el("p", { className: "step-title" }, ...rich(`\`${DASHBOARD}\` opens the dashboard.`)), command(DASHBOARD))),
     ),
+    el(
+      "p",
+      { className: "lead" },
+      "Choose what Druzhe may do without asking, and which agents may act: ",
+      el("button", { className: "secondary fit inline-button", id: "open-options", onclick: () => void requests.send({ kind: "open_options" }) }, "Permissions"),
+    ),
   ];
 }
 

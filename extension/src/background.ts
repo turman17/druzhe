@@ -5,6 +5,7 @@ import { Approvals, indicator, type IconName, type Remember } from "./approvals"
 import { Attentions, notificationText } from "./attention";
 import { Connection, type ConnStatus } from "./connection";
 import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
+import { approvalsOff, parsePermissions, type Permissions } from "./permissions";
 import { Runs } from "./runs";
 import type { DaemonStatus, PopupState, UsableTab } from "./view";
 
@@ -63,10 +64,12 @@ function changed(): void {
     savedOwners = owners;
     chrome.storage.session.set({ [OWNERS]: [...owners] }).catch(() => {});
   }
-  const next = indicator(approvals.list.length, attached.length, attentions.list.length);
+  const off = lastOff;
+  const next = indicator(approvals.list.length, attached.length, attentions.list.length, off);
   if (next.badge !== badge) {
     badge = next.badge;
     chrome.action.setBadgeText({ text: badge }).catch(() => {});
+    chrome.action.setTitle({ title: off ? "Druzhe: approvals off" : "Druzhe" }).catch(() => {});
     if (badge === "") chrome.notifications.clear(NOTIFICATION).catch(() => {});
   }
   if (next.icon === icon) return;
@@ -133,6 +136,16 @@ setInterval(() => {
 }, 2000);
 
 let welcome: { mode?: string; dashboardUrl?: string } = {};
+/** The daemon's Permissions settings, once it sent them, and why the last change failed. */
+let permissions: Permissions | undefined;
+/** Approvals were off when the daemon last said; kept across an unlink and a worker restart, so
+ *  the OFF badge and banner never vanish while the daemon is away. */
+let lastOff = false;
+const APPROVALS_OFF = "approvals_off";
+let permissionsError: string | undefined;
+/** Options pages waiting for a profile value they asked to show, by key. */
+const shows = new Map<string, ((value: string | undefined) => void)[]>();
+const SHOW_TIMEOUT_MS = 5000;
 /** The daemon's answer to `status_ask`; an older daemon never sends one. */
 let daemon: DaemonStatus | undefined;
 let lastSeen: number | undefined;
@@ -152,6 +165,7 @@ const conn = new Connection(
         conn.send(router.policy());
         if (fileAccess !== undefined) conn.send({ type: "file_access", allowed: fileAccess });
         conn.send({ type: "status_ask" });
+        conn.send({ type: "settings_get" });
         // A restarted daemon does not know the tabs we kept attached; let it adopt them again, last one last.
         for (const tabId of router.state.attached) conn.send({ type: "attached", tab_id: tabId });
         runs.resend();
@@ -161,6 +175,22 @@ const conn = new Connection(
       if (m.type === "status") {
         daemon = { version: m.version, agents: m.agents };
         changed();
+        return;
+      }
+      if (m.type === "settings") {
+        permissions = parsePermissions(m.settings);
+        permissionsError = m.error;
+        if (lastOff !== approvalsOff(permissions)) {
+          lastOff = approvalsOff(permissions);
+          chrome.storage.session.set({ [APPROVALS_OFF]: lastOff }).catch(() => {});
+        }
+        // A refused Show answers with settings: release whoever waits.
+        if (m.error !== undefined) for (const key of [...shows.keys()]) answerShow(key, undefined);
+        changed();
+        return;
+      }
+      if (m.type === "profile_value") {
+        answerShow(m.key, m.value);
         return;
       }
       if (m.type === "confirm_ask") {
@@ -207,6 +237,8 @@ const conn = new Connection(
         if (welcome.mode !== undefined) lastSeen = Date.now();
         welcome = {};
         daemon = undefined;
+        permissions = undefined;
+        permissionsError = undefined;
         approvals.clear();
         for (const a of attentions.list) chrome.notifications.clear(ATTENTION + a.id).catch(() => {});
         attentions.clearAll();
@@ -246,7 +278,31 @@ export type PopupRequest =
   /** The welcome page, while it waits for setup: try the bridge now instead of after the backoff. */
   | { kind: "nudge" }
   /** The welcome page, when it opens: ask the daemon for its version and agents again. */
-  | { kind: "status_ask" };
+  | { kind: "status_ask" }
+  /** The gear in the popup and side panel, and the welcome page once linked. */
+  | { kind: "open_options" }
+  /** The options page: ask the daemon for the settings again. */
+  | { kind: "settings_get" }
+  /** The options page: change settings (fields as in `Permissions`; absent ones are kept). */
+  | { kind: "put_settings"; settings: Partial<Permissions> }
+  /** The options page's Show: the value comes back in the reply's `revealed`, never in the state. */
+  | { kind: "profile_show"; key: string }
+  | { kind: "profile_put"; key: string; value: string }
+  | { kind: "profile_delete"; key: string };
+
+function answerShow(key: string, value: string | undefined): void {
+  for (const done of shows.get(key) ?? []) done(value);
+  shows.delete(key);
+}
+
+/** Asks the daemon for one profile value; undefined if it refuses or does not answer. */
+function showValue(key: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    shows.set(key, [...(shows.get(key) ?? []), resolve]);
+    setTimeout(() => answerShow(key, undefined), SHOW_TIMEOUT_MS);
+    conn.send({ type: "profile_show", key });
+  });
+}
 
 async function popupState(): Promise<PopupState> {
   const tabs: UsableTab[] = await Promise.all(
@@ -270,11 +326,37 @@ async function popupState(): Promise<PopupState> {
     ...(runs.run !== undefined && { run: runs.run }),
     ...(runs.recap !== undefined && { recap: runs.recap }),
     takeover: runs.takeover,
+    ...(permissions !== undefined && { permissions }),
+    approvalsOff: lastOff,
+    ...(permissionsError !== undefined && { permissionsError }),
   };
 }
 
 async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
   switch (req.kind) {
+    case "open_options":
+      await chrome.runtime.openOptionsPage();
+      break;
+    case "settings_get":
+      conn.send({ type: "settings_get" });
+      break;
+    case "put_settings":
+      permissionsError = undefined;
+      conn.send({ type: "settings_put", settings: req.settings });
+      break;
+    case "profile_show": {
+      const value = await showValue(req.key);
+      const state = await popupState();
+      return value === undefined ? state : { ...state, revealed: { key: req.key, value } };
+    }
+    case "profile_put":
+      permissionsError = undefined;
+      conn.send({ type: "profile_put", key: req.key, value: req.value });
+      break;
+    case "profile_delete":
+      permissionsError = undefined;
+      conn.send({ type: "profile_delete", key: req.key });
+      break;
     case "attach_tab":
       await router.attachTab(req.tabId, "user");
       break;
@@ -329,13 +411,14 @@ chrome.runtime.onMessage.addListener((req: PopupRequest, sender, sendResponse) =
 async function restore(): Promise<void> {
   const [local, session] = await Promise.all([
     chrome.storage.local.get(ANY_TAB).catch(() => ({}) as Record<string, unknown>),
-    chrome.storage.session.get(OWNERS).catch(() => ({}) as Record<string, unknown>),
+    chrome.storage.session.get([OWNERS, APPROVALS_OFF]).catch(() => ({}) as Record<string, unknown>),
   ]);
   const owners = session[OWNERS];
   if (Array.isArray(owners)) {
     for (const [id, owner] of owners as [number, Owner][]) router.state.owners.set(id, owner);
   }
   router.state.anyTab = local[ANY_TAB] === true;
+  lastOff = session[APPROVALS_OFF] === true;
 }
 
 // A fresh install has no Druzhe program to talk to yet; the welcome page says how to get it.

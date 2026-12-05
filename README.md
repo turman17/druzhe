@@ -132,6 +132,7 @@ Per-run numbers: [docs/bench/2026-12-03-v2-matrix.md](docs/bench/2026-12-03-v2-m
   your yes.
 - Profile values fill placeholders the model never sees.
 - Every attempt is written to a local audit log.
+- You choose, in the extension's Permissions page, which sites skip approvals and what each agent may do.
 - The dashboard and the extension relay never listen on the network.
 
 Details: [docs/safety.md](docs/safety.md).

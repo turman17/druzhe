@@ -34,6 +34,12 @@ export function command(text: string): HTMLElement {
   return el("div", { className: "command" }, el("code", {}, text), copy);
 }
 
+/** The gear button in a header: opens the Permissions page. */
+export function settingsButton(): void {
+  const b = document.getElementById("settings");
+  if (b !== null) b.onclick = () => void chrome.runtime.sendMessage({ kind: "open_options" } satisfies PopupRequest).catch(() => {});
+}
+
 /** The welcome page walks through installing and linking Druzhe; one tab of it is enough. */
 export async function openWelcome(): Promise<void> {
   const url = chrome.runtime.getURL("welcome.html");
@@ -207,7 +213,13 @@ export class Focus {
   }
 }
 
-export function header(m: { pill: { tone: string; label: string }; announce: string; dashboardUrl?: string; version: string }): void {
+export function header(m: { pill: { tone: string; label: string }; announce: string; dashboardUrl?: string; version: string; banner?: string }): void {
+  // The "Approvals off" banner, on the pages that have its slot.
+  const banner = document.getElementById("banner");
+  if (banner !== null) {
+    banner.hidden = m.banner === undefined;
+    banner.textContent = m.banner ?? "";
+  }
   const pill = $("pill");
   pill.textContent = m.pill.label;
   pill.dataset.tone = m.pill.tone;

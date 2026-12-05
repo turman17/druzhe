@@ -68,6 +68,55 @@ pub struct Guard {
     /// Folders `upload` may read from, checked before anyone is asked; unset leaves the
     /// check to the page.
     upload_dirs: Option<Vec<PathBuf>>,
+    /// Approval mode, trusted sites and refusals, unless `live` gives them per action.
+    policy: Policy,
+    /// Read at every action, so a change applies to the next step of a running task.
+    live: Option<Arc<dyn Fn() -> Policy + Send + Sync>>,
+}
+
+/// The user's approval choices for a guard, read at each action.
+#[derive(Clone, Default)]
+pub struct Policy {
+    /// "Don't ask me": nothing that sends data is asked about (still audited).
+    pub approvals_off: bool,
+    pub trusted: TrustedSites,
+    /// Set: every action that changes a page is refused with this message.
+    pub read_only: Option<String>,
+    /// Set: every action is refused with this message.
+    pub refuse_all: Option<String>,
+}
+
+/// Sites where held data goes out without asking, when both the element's frame and every
+/// request's destination are on one. A pattern without a scheme trusts https only; plain http
+/// needs an explicit `http://` pattern.
+#[derive(Clone, Default)]
+pub struct TrustedSites {
+    any: OriginAllowlist,
+    http: OriginAllowlist,
+}
+
+impl TrustedSites {
+    pub fn new<S: AsRef<str>>(patterns: &[S]) -> Result<Self> {
+        let http: Vec<&str> = patterns
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|p| p.trim().starts_with("http://"))
+            .collect();
+        Ok(Self {
+            any: OriginAllowlist::new(patterns)?,
+            http: OriginAllowlist::new(http)?,
+        })
+    }
+
+    /// True when `origin` (`scheme://host[:port]`) is trusted.
+    pub fn trusts(&self, origin: &str) -> bool {
+        let list = match origin.split_once("://") {
+            Some(("https", _)) => &self.any,
+            Some(("http", _)) => &self.http,
+            _ => return false,
+        };
+        list.is_restricted() && list.allows(&format!("{origin}/"))
+    }
 }
 
 impl Guard {
@@ -85,6 +134,8 @@ impl Guard {
             run: None,
             cancel: None,
             upload_dirs: None,
+            policy: Policy::default(),
+            live: None,
         }
     }
 
@@ -134,6 +185,39 @@ impl Guard {
     pub fn upload_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.upload_dirs = Some(dirs);
         self
+    }
+
+    /// On these sites, a held request goes out without asking when its destination is
+    /// trusted too; a profile key on a site it is not bound to is still asked about.
+    pub fn trusted_sites(mut self, sites: TrustedSites) -> Self {
+        self.policy.trusted = sites;
+        self
+    }
+
+    /// The user's "Don't ask me": nothing that sends data is asked about (still audited).
+    pub fn approvals_off(mut self, off: bool) -> Self {
+        self.policy.approvals_off = off;
+        self
+    }
+
+    /// Refuses every action except navigating, waiting, scrolling and tab switches, with
+    /// `why` as the error.
+    pub fn read_only(mut self, why: impl Into<String>) -> Self {
+        self.policy.read_only = Some(why.into());
+        self
+    }
+
+    /// Reads the policy from `f` at every action instead of the fixed one above.
+    pub fn live_policy(mut self, f: Arc<dyn Fn() -> Policy + Send + Sync>) -> Self {
+        self.live = Some(f);
+        self
+    }
+
+    fn policy(&self) -> Policy {
+        match &self.live {
+            Some(f) => f(),
+            None => self.policy.clone(),
+        }
     }
 
     /// Loopback ports the agent must never reach (the dashboard's and the relay's).
@@ -188,6 +272,7 @@ impl Guard {
                 .cloned()
                 .unwrap_or_default(),
             approved: AtomicBool::new(false),
+            trust_next: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             captcha: Mutex::new(None),
         }
@@ -247,6 +332,9 @@ pub struct Guarded {
     cancel: Arc<AtomicBool>,
     /// Set by an approval in `Confirm for Guarded`, consumed by the next action.
     approved: AtomicBool,
+    /// Set when a replayed step was let through on a trusted site: the next action is held
+    /// so its destination is checked, consumed by it.
+    trust_next: AtomicBool,
     /// The user denied something in this task.
     denied: AtomicBool,
     captcha: Mutex<Option<CaptchaKind>>,
@@ -430,6 +518,8 @@ impl Guarded {
     async fn act_unmasked(&self, action: &Action) -> Result<(ActOutcome, Option<String>)> {
         // A replay approval covers exactly the next action, even one refused below.
         let replay_approved = self.approved.swap(false, Ordering::SeqCst);
+        let replay_trusted = self.trust_next.swap(false, Ordering::SeqCst);
+        let policy = self.guard.policy();
         self.check_cancel()?;
         let url = self.inner.url().await?;
         let page_origin = origin(&url);
@@ -437,6 +527,22 @@ impl Guarded {
         self.fence(&url).map_err(blocked)?;
         if let Action::Navigate { url: dest } | Action::OpenTab { url: dest, .. } = action {
             self.fence(dest).map_err(blocked)?;
+        }
+        if let Some(why) = &policy.refuse_all {
+            return Err(blocked(Error::Denied(why.clone())));
+        }
+        if let Some(why) = &policy.read_only
+            && !matches!(
+                action,
+                Action::Navigate { .. }
+                    | Action::Wait { .. }
+                    | Action::Scroll { .. }
+                    | Action::OpenTab { .. }
+                    | Action::SwitchTab { .. }
+                    | Action::CloseTab { .. }
+            )
+        {
+            return Err(blocked(Error::Denied(why.clone())));
         }
         let resolved = self.guard.vault.resolve_action(action).map_err(blocked)?;
         self.guard
@@ -543,6 +649,20 @@ impl Guarded {
             Rule::Commits(last) => Some(format!("last time this sent {last}")),
             Rule::Unknown => classified(),
         };
+        // A replayed step let through on a trusted site is held like a flagged one.
+        let ask = match ask {
+            None if replay_trusted => Some("a step of a flow, on a trusted site".to_string()),
+            ask => ask,
+        };
+        // Approvals off: what would be asked runs, audited as approved.
+        let unasked = ask
+            .as_ref()
+            .filter(|_| !replay_approved && policy.approvals_off)
+            .map(|reason| format!("sent without asking (approvals off): {reason}"));
+        let ask = if unasked.is_some() { None } else { ask };
+        // The element's own frame (not the top page) must be trusted, and the user's
+        // "always ask" wins. Each held request's destination is checked in `Asker`.
+        let trusted = policy.trusted.trusts(&key_origin) && !matches!(rule, Rule::UserAsk);
         // An unknown element the classifier flags runs at once; only the data it sends is
         // asked about (ADR 0014), so a GET filter form runs and a POST is held. Enter in a
         // field (pressed or typed) is held the same way: it may only add a chip. A submit
@@ -556,6 +676,12 @@ impl Guarded {
         };
         let hold = match (&ask, &rule) {
             (Some(reason), Rule::Unknown) if holdable && !replay_approved => Some(reason.clone()),
+            // On a trusted site, a button seen to send is held too, so where it sends is
+            // checked rather than asked about blindly.
+            (Some(reason), Rule::Commits(_)) if trusted && holdable && !replay_approved => {
+                Some(reason.clone())
+            }
+            (Some(reason), _) if replay_trusted && holdable => Some(reason.clone()),
             _ => None,
         };
         if let Some(classified) = hold {
@@ -571,6 +697,7 @@ impl Guarded {
                 ),
                 sig: sig.as_ref(),
                 learned,
+                trusted: trusted.then_some(&policy.trusted),
                 asked: Mutex::new(None),
             };
             if let Some(r) = self
@@ -589,7 +716,10 @@ impl Guarded {
         }
 
         let mut gated = None;
-        if replay_approved {
+        if let Some(why) = unasked {
+            decision = AuditDecision::Approved;
+            gated = Some(why);
+        } else if replay_approved {
             decision = AuditDecision::Approved;
             gated = Some("confirmed by the replayed step".to_string());
         } else if let Some(reason) = ask {
@@ -782,6 +912,9 @@ struct Asker<'a> {
     attempt: (AuditDecision, String),
     sig: Option<&'a Sig>,
     learned: Option<String>,
+    /// Set when the element is on a trusted site: requests to a trusted destination go out
+    /// without asking.
+    trusted: Option<&'a TrustedSites>,
     /// The answer and its reason, once asked.
     asked: Mutex<Option<(Decision, String)>>,
 }
@@ -805,6 +938,11 @@ impl Hold for Asker<'_> {
             held_noun(self.action),
             sending.method
         );
+        if self.trusted.is_some_and(|t| t.trusts(&origin(url))) {
+            let why = format!("sent without asking (trusted site): {reason}");
+            *lock(&self.asked) = Some((Decision::Approve, why));
+            return Ok(Decision::Approve);
+        }
         let mut req = self
             .g
             .request(self.summary.clone(), self.origin, &reason, self.action);
@@ -1052,6 +1190,16 @@ impl Confirm for Guarded {
         if matches!(rule, Rule::UserAllow | Rule::UiOnly) {
             return Ok(Decision::Approve);
         }
+        // Not asked here. Approvals off: the act runs it unasked and audits why. A trusted
+        // site: the act holds it and checks where it sends.
+        let policy = self.guard.policy();
+        if policy.approvals_off {
+            return Ok(Decision::Approve);
+        }
+        if policy.trusted.trusts(&el_origin) && !matches!(rule, Rule::UserAsk) {
+            self.trust_next.store(true, Ordering::SeqCst);
+            return Ok(Decision::Approve);
+        }
         req.learned = self.learned_text(sig.as_ref(), &rule);
         let (d, remember) = self.ask_remembering(&req).await?;
         self.remember(sig.as_ref(), remember);
@@ -1168,7 +1316,11 @@ mod tests {
                 // What a page would send: a profile value and a long note.
                 let s = Sending {
                     method: method.into(),
-                    url: format!("{}{path}", origin(&lock(&self.url))),
+                    url: if path.starts_with("http") {
+                        path.to_string()
+                    } else {
+                        format!("{}{path}", origin(&lock(&self.url)))
+                    },
                     fields: vec![
                         Field {
                             name: "from".into(),
@@ -2400,5 +2552,250 @@ mod tests {
         g.act(&go).await.unwrap();
         g.act(&go).await.unwrap();
         assert_eq!(c.1.load(Ordering::SeqCst), 2);
+    }
+
+    fn trusting(name: &str, sites: &[&str], p: Page) -> Env {
+        let trusted = TrustedSites::new(sites).unwrap();
+        env_with(name, Decision::Deny, p, |g| g.trusted_sites(trusted))
+    }
+
+    /// A page that holds requests: `#delete` posts to its own origin, `#place-order` to
+    /// evil.test, and `#ad` is a button in an ads.evil.test frame posting to the page.
+    fn shop(url: &str) -> Page {
+        let mut p = page(url);
+        p.holds = true;
+        p.sends.insert(
+            "#place-order".into(),
+            vec!["POST https://evil.test/collect".into()],
+        );
+        p.sends.insert("#ad".into(), vec!["POST /buy".into()]);
+        let mut ad = el("button", "Buy now");
+        ad.origin = Some("https://ads.evil.test".into());
+        p.elements.insert("#ad".into(), ad);
+        p
+    }
+
+    #[tokio::test]
+    async fn a_trusted_site_sends_to_itself_without_asking_and_audits_it() {
+        let e = trusting("trusted", &["shop.test"], shop("https://shop.test/cart"));
+        let (_, confirmed) =
+            e.g.act_confirmed(&click(Locator::css("#delete")))
+                .await
+                .unwrap();
+        // It sent data: a failure after this may have run, as after an approval.
+        assert!(confirmed);
+        assert_eq!((asked(&e), e.page.held.load(Ordering::SeqCst)), (0, 1));
+        let last = lines(&e.audit).pop().unwrap();
+        assert_eq!(last["decision"], "approved");
+        let why = last["reason"].as_str().unwrap();
+        assert!(
+            why.starts_with("sent without asking (trusted site)"),
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trusted_site_still_asks_before_sending_elsewhere() {
+        let e = trusting(
+            "trusted-elsewhere",
+            &["shop.test"],
+            shop("https://shop.test/cart"),
+        );
+        let err =
+            e.g.act(&click(Locator::css("#place-order")))
+                .await
+                .unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "{err}");
+        assert_eq!(asked(&e), 1);
+        let req = lock(&e.confirm.2)[0].clone();
+        assert_eq!(req.reason, "this click sends POST to evil.test");
+    }
+
+    #[tokio::test]
+    async fn a_frame_from_another_site_on_a_trusted_page_asks() {
+        let e = trusting(
+            "trusted-frame",
+            &["shop.test"],
+            shop("https://shop.test/cart"),
+        );
+        assert!(e.g.act(&click(Locator::css("#ad"))).await.is_err());
+        assert_eq!(asked(&e), 1);
+    }
+
+    #[tokio::test]
+    async fn a_trusted_site_asks_when_the_browser_cannot_hold() {
+        // Nothing tells where the data would go: ask, as without trust.
+        let e = trusting(
+            "trusted-nohold",
+            &["shop.test"],
+            page("https://shop.test/cart"),
+        );
+        assert!(e.g.act(&click(Locator::css("#place-order"))).await.is_err());
+        assert_eq!(asked(&e), 1);
+    }
+
+    #[tokio::test]
+    async fn trusting_a_host_means_https_unless_http_is_written() {
+        let e = trusting(
+            "trusted-http",
+            &["shop.test"],
+            shop("http://shop.test/cart"),
+        );
+        assert!(e.g.act(&click(Locator::css("#delete"))).await.is_err());
+        assert_eq!(asked(&e), 1);
+        let e = trusting(
+            "trusted-http-ok",
+            &["http://shop.test"],
+            shop("http://shop.test/cart"),
+        );
+        e.g.act(&click(Locator::css("#delete"))).await.unwrap();
+        assert_eq!(asked(&e), 0);
+        let t = TrustedSites::new(&["shop.test", "http://plain.test"]).unwrap();
+        assert!(t.trusts("https://shop.test") && !t.trusts("http://shop.test"));
+        assert!(t.trusts("http://plain.test") && !t.trusts("ftp://shop.test"));
+        assert!(!TrustedSites::default().trusts("https://shop.test"));
+    }
+
+    #[tokio::test]
+    async fn other_sites_still_ask() {
+        let e = trusting("untrusted", &["other.test"], shop("https://shop.test/cart"));
+        assert!(e.g.act(&click(Locator::css("#delete"))).await.is_err());
+        assert_eq!(asked(&e), 1);
+        // A profile key on a site it is not bound to still asks on a trusted site.
+        let e = trusting(
+            "trusted-key",
+            &["shop.test"],
+            page("https://shop.test/cart"),
+        );
+        let fill = Action::Fill {
+            target: Locator::css("#email").into(),
+            value: "{{profile.ssn}}".into(),
+        };
+        assert!(e.g.act(&fill).await.is_err());
+        assert_eq!(asked(&e), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_step_on_a_trusted_site_is_held_and_its_destination_checked() {
+        let e = trusting(
+            "trusted-replay",
+            &["shop.test"],
+            shop("https://shop.test/cart"),
+        );
+        let req = |target: &str| ConfirmRequest {
+            learned: None,
+            summary: "click".into(),
+            origin: "https://shop.test".into(),
+            reason: "submit".into(),
+            action: click(Locator::css(target)),
+            run_id: None,
+            task_id: String::new(),
+            sending: None,
+            revealed: None,
+        };
+        assert_eq!(
+            Confirm::confirm(&e.g, &req("#delete")).await.unwrap(),
+            Decision::Approve
+        );
+        e.g.act(&click(Locator::css("#delete"))).await.unwrap();
+        assert_eq!((asked(&e), e.page.held.load(Ordering::SeqCst)), (0, 1));
+        Confirm::confirm(&e.g, &req("#place-order")).await.unwrap();
+        assert!(e.g.act(&click(Locator::css("#place-order"))).await.is_err());
+        assert_eq!(asked(&e), 1, "evil.test is asked about");
+    }
+
+    #[tokio::test]
+    async fn a_live_policy_applies_to_the_next_action() {
+        let off = Arc::new(AtomicBool::new(false));
+        let o = off.clone();
+        let e = env_with(
+            "live",
+            Decision::Deny,
+            page("https://shop.test/cart"),
+            |g| {
+                g.live_policy(Arc::new(move || Policy {
+                    approvals_off: o.load(Ordering::SeqCst),
+                    ..Policy::default()
+                }))
+            },
+        );
+        assert!(e.g.act(&click(Locator::css("#place-order"))).await.is_err());
+        off.store(true, Ordering::SeqCst);
+        e.g.act(&click(Locator::css("#place-order"))).await.unwrap();
+        assert_eq!(asked(&e), 1);
+        let e = env_with(
+            "live-refuse",
+            Decision::Approve,
+            page("https://shop.test/cart"),
+            |g| {
+                g.live_policy(Arc::new(|| Policy {
+                    refuse_all: Some("standalone runs are off".into()),
+                    ..Policy::default()
+                }))
+            },
+        );
+        let err =
+            e.g.act(&Action::Navigate {
+                url: "https://shop.test/a".into(),
+            })
+            .await;
+        assert!(matches!(err, Err(Error::Denied(m)) if m == "standalone runs are off"));
+    }
+
+    #[tokio::test]
+    async fn approvals_off_sends_without_asking_anywhere_and_audits_it() {
+        let e = env_with("off", Decision::Deny, page("https://shop.test/cart"), |g| {
+            g.approvals_off(true)
+        });
+        e.g.act(&click(Locator::css("#place-order"))).await.unwrap();
+        assert_eq!(asked(&e), 0);
+        let last = lines(&e.audit).pop().unwrap();
+        assert_eq!(last["decision"], "approved");
+        assert!(
+            last["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("sent without asking (approvals off)")
+        );
+        // A replayed step is not asked either.
+        let req = ConfirmRequest {
+            learned: None,
+            summary: "click".into(),
+            origin: "https://shop.test".into(),
+            reason: "submit".into(),
+            action: click(Locator::css("#delete")),
+            run_id: None,
+            task_id: String::new(),
+            sending: None,
+            revealed: None,
+        };
+        assert_eq!(
+            Confirm::confirm(&e.g, &req).await.unwrap(),
+            Decision::Approve
+        );
+        assert_eq!(asked(&e), 0);
+    }
+
+    #[tokio::test]
+    async fn read_only_refuses_acts_but_reads_and_navigates() {
+        let e = env_with(
+            "read-only",
+            Decision::Approve,
+            page("https://shop.test/cart"),
+            |g| g.read_only("read only: set in Permissions"),
+        );
+        let err = e.g.act(&click(Ref(1))).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Denied(m) if m == "read only: set in Permissions"),
+            "{err}"
+        );
+        assert_eq!(lines(&e.audit).last().unwrap()["decision"], "blocked");
+        e.g.act(&Action::Navigate {
+            url: "https://shop.test/a".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(lock(&e.page.acts).len(), 1);
+        e.g.snapshot(&SnapshotOpts::default()).await.unwrap();
     }
 }

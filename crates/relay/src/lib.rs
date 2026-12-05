@@ -292,8 +292,8 @@ impl ExtRelay {
         self.inner.answers.subscribe()
     }
 
-    /// The user's `Takeover`, `Stop`, and `AttentionFix` and `AttentionDecline` (for an open
-    /// attention) from the extension.
+    /// The user's `Takeover`, `Stop`, `AttentionFix` and `AttentionDecline` (for an open
+    /// attention), and the options page's settings and profile requests, from the extension.
     pub fn controls(&self) -> broadcast::Receiver<RelayMsg> {
         self.inner.controls.subscribe()
     }
@@ -302,6 +302,17 @@ impl ExtRelay {
     /// (the dashboard still has it). Other messages are ignored.
     pub fn notify(&self, msg: RelayMsg) {
         if matches!(msg, RelayMsg::RunStep { .. } | RelayMsg::RunRecap { .. }) {
+            let _ = self.inner.post(msg);
+        }
+    }
+
+    /// Answers the options page: `Settings` or `ProfileValue`, dropped when no extension is
+    /// linked (it asks again on its next link). Other messages are ignored.
+    pub fn reply(&self, msg: RelayMsg) {
+        if matches!(
+            msg,
+            RelayMsg::Settings { .. } | RelayMsg::ProfileValue { .. }
+        ) {
             let _ = self.inner.post(msg);
         }
     }
@@ -723,7 +734,13 @@ impl Inner {
                     None => tracing::debug!("relay: no status to answer status_ask with"),
                 }
             }
-            m @ (RelayMsg::Takeover { .. } | RelayMsg::Stop) => {
+            m @ (RelayMsg::Takeover { .. }
+            | RelayMsg::Stop
+            | RelayMsg::SettingsGet
+            | RelayMsg::SettingsPut { .. }
+            | RelayMsg::ProfileShow { .. }
+            | RelayMsg::ProfilePut { .. }
+            | RelayMsg::ProfileDelete { .. }) => {
                 let _ = self.controls.send(m);
             }
             m @ (RelayMsg::Attached { .. }

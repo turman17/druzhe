@@ -303,7 +303,61 @@ pub struct ApprovalsConfig {
     /// Also show approvals in a native dialog (macOS/Linux) while the extension or the
     /// dashboard can answer them. Off, the dialog only appears when nothing else can.
     pub native_dialog: bool,
+    /// `ask` before anything that sends data, or `off` (the user's "Don't ask me").
+    pub mode: ApprovalMode,
+    /// Sites (allowlist patterns) where Druzhe sends without asking; still audited.
+    pub trusted_sites: Vec<String>,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    #[default]
+    Ask,
+    Off,
+}
+
+/// What an agent may do through Druzhe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// Every tool.
+    #[default]
+    Act,
+    /// Look, read and navigate; nothing that changes a page.
+    Read,
+    /// No tool at all.
+    Off,
+}
+
+/// `[agents.<id>]`, by the ids in [`AGENTS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    pub access: Access,
+}
+
+/// The agents the Permissions page lists, by config id: the MCP hosts by their
+/// `clientInfo.name`, then every other MCP client, then `druzhe run`.
+pub const AGENTS: [(&str, &str); 7] = [
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("gemini", "Gemini CLI"),
+    ("agy", "Antigravity"),
+    ("cursor", "Cursor"),
+    (OTHER_AGENTS, "Other agents"),
+    (STANDALONE, "Standalone runs (druzhe run)"),
+];
+
+/// The label of agent `id` in [`AGENTS`].
+pub fn agent_label(id: &str) -> &str {
+    AGENTS.iter().find(|a| a.0 == id).map_or(id, |a| a.1)
+}
+
+/// The row an MCP client none of [`AGENTS`] names follows.
+pub const OTHER_AGENTS: &str = "other";
+/// The row of `druzhe run` (standalone agent runs).
+pub const STANDALONE: &str = "run";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -346,6 +400,9 @@ pub struct Config {
     pub tiers: Tiers,
     pub usage: UsageConfig,
     pub approvals: ApprovalsConfig,
+    /// Per-agent access, by the ids in [`AGENTS`]; absent is `act`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentConfig>,
 }
 
 impl Config {
@@ -360,6 +417,11 @@ impl Config {
 
     pub fn parse(s: &str) -> Result<Self> {
         Ok(toml::from_str(s)?)
+    }
+
+    /// What agent `id` (see [`AGENTS`]) may do.
+    pub fn access(&self, id: &str) -> Access {
+        self.agents.get(id).map(|a| a.access).unwrap_or_default()
     }
 
     /// TOML for `druzhe config show`, with literal API keys replaced by `***`.
@@ -491,6 +553,27 @@ mod tests {
         }
         assert!(upload_dir(&cv, h, &own).is_ok());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn approvals_ask_and_every_agent_acts_by_default() {
+        let c = Config::default();
+        assert_eq!(c.approvals.mode, ApprovalMode::Ask);
+        assert!(c.approvals.trusted_sites.is_empty());
+        assert_eq!(c.access("claude"), Access::Act);
+        let c = Config::parse(
+            "[approvals]\nmode = \"off\"\ntrusted_sites = [\"shop.test\"]\n\
+             [agents.codex]\naccess = \"read\"\n[agents.other]\naccess = \"off\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.approvals.mode, ApprovalMode::Off);
+        assert_eq!(c.approvals.trusted_sites, ["shop.test"]);
+        assert_eq!(c.access("codex"), Access::Read);
+        assert_eq!(c.access("other"), Access::Off);
+        assert_eq!(c.access("claude"), Access::Act);
+        let back = Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert!(Config::parse("[agents.codex]\naccess = \"maybe\"").is_err());
     }
 
     #[test]

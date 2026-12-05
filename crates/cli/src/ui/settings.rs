@@ -19,12 +19,10 @@ pub struct Settings {
     /// Read token usage from the agents' session logs; absent keeps the current choice.
     #[serde(default)]
     pub read_agent_logs: Option<bool>,
-    /// Also show approvals in a native dialog; absent keeps the current choice.
-    #[serde(default)]
-    pub native_dialog: Option<bool>,
-    /// Folders `upload` may read from (absolute or `~/`); absent keeps the current list.
-    #[serde(default)]
-    pub upload_dirs: Option<Vec<PathBuf>>,
+    /// Approvals, agent access, upload folders (the extension's Permissions page edits the
+    /// same); absent fields keep the current choice.
+    #[serde(flatten)]
+    pub permissions: crate::permissions::Patch,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,8 +65,9 @@ fn key_present(key: Option<&str>) -> bool {
     }
 }
 
-/// The config as `Settings`. A literal key shows as `null` with `key_present: true`.
-pub fn view(c: &Config) -> Value {
+/// The config as `Settings`, with the permissions and the profile's key names. A literal key
+/// shows as `null` with `key_present: true`.
+pub fn view(c: &Config, profile_keys: &[String]) -> Value {
     let providers: Vec<Value> = c
         .providers
         .iter()
@@ -84,7 +83,11 @@ pub fn view(c: &Config) -> Value {
         })
         .collect();
     let tier = |t: &Option<String>| t.clone().unwrap_or_else(|| "auto".into());
-    json!({
+    let mut v = crate::permissions::view(c, profile_keys);
+    // `allowlist` below is the dashboard's name for the sites list.
+    v.as_object_mut().expect("an object").remove("sites");
+    v.as_object_mut().expect("an object").extend(
+        json!({
         "providers": providers,
         "tiers": {
             "cheap": tier(&c.tiers.cheap),
@@ -94,9 +97,12 @@ pub fn view(c: &Config) -> Value {
         // The guard blocks every origin outside a non-empty allowlist; it never asks.
         "allowlist": {"default_origins": c.guard.allowlist, "ask_on_new_origin": false},
         "read_agent_logs": c.usage.read_agent_logs,
-        "native_dialog": c.approvals.native_dialog,
-        "upload_dirs": c.guard.upload_dirs,
-    })
+        })
+        .as_object()
+        .expect("an object")
+        .clone(),
+    );
+    v
 }
 
 /// Applies `s` to `c`. Errors are for the user (400). `own` are Druzhe's own folders, never
@@ -145,26 +151,15 @@ pub fn apply(c: &mut Config, s: Settings, own: &[PathBuf]) -> Result<()> {
         vision: tier("vision", s.tiers.vision)?,
     };
     bagent_guard::OriginAllowlist::new(&s.allowlist.default_origins).context("allowlist")?;
-    if let Some(dirs) = &s.upload_dirs {
-        // A folder already listed stays, even if it is gone; a new one must be a real folder
-        // and never the home folder or the root.
-        let home = crate::config::home();
-        for d in dirs.iter().filter(|d| !c.guard.upload_dirs.contains(d)) {
-            crate::config::upload_dir(d, home.as_deref(), own).context("upload folders")?;
-        }
-    }
-    c.providers = providers;
-    c.tiers = tiers;
-    c.guard.allowlist = s.allowlist.default_origins;
+    let mut next = c.clone();
+    crate::permissions::apply(&mut next, s.permissions, own)?;
+    next.providers = providers;
+    next.tiers = tiers;
+    next.guard.allowlist = s.allowlist.default_origins;
     if let Some(on) = s.read_agent_logs {
-        c.usage.read_agent_logs = on;
+        next.usage.read_agent_logs = on;
     }
-    if let Some(on) = s.native_dialog {
-        c.approvals.native_dialog = on;
-    }
-    if let Some(dirs) = s.upload_dirs {
-        c.guard.upload_dirs = dirs;
-    }
+    *c = next;
     Ok(())
 }
 
@@ -219,7 +214,7 @@ mod tests {
              [providers.b]\nkind = \"anthropic\"\napi_key = \"env:BAGENT_TEST_SURELY_UNSET\"\n",
         )
         .unwrap();
-        let v = view(&c);
+        let v = view(&c, &[]);
         assert!(!v.to_string().contains("sk-secret"), "{v}");
         assert_eq!(v["providers"][0]["api_key"], Value::Null);
         assert_eq!(v["providers"][0]["key_present"], true);
@@ -274,7 +269,7 @@ mod tests {
         ] {
             assert!(apply(&mut c, with(bad.clone()), &[]).is_err(), "{bad}");
         }
-        assert_eq!(view(&c)["upload_dirs"], json!(["~/gone"]));
+        assert_eq!(view(&c, &[])["upload_dirs"], json!(["~/gone"]));
         apply(&mut c, with(json!(["~/gone", dir])), &[]).unwrap();
         assert_eq!(c.guard.upload_dirs, [PathBuf::from("~/gone"), dir.clone()]);
         apply(&mut c, with(json!([dir])), &[]).unwrap();

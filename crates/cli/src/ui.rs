@@ -199,6 +199,11 @@ impl Ui {
             .route("/api/usage", get(usage))
             .route("/api/overview", get(overview))
             .route("/api/settings", get(settings_get).put(settings_put))
+            .route("/api/profile", get(profile_keys))
+            .route(
+                "/api/profile/{key}",
+                get(profile_show).put(profile_put).delete(profile_delete),
+            )
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/tabs/{id}/attach", post(attach))
             .route("/api/attention", get(attention))
@@ -1261,19 +1266,53 @@ async fn overview(State(ui): State<Arc<Ui>>, Query(q): Query<PeriodQuery>) -> Ap
 }
 
 async fn settings_get(State(ui): State<Arc<Ui>>) -> ApiResult {
-    Ok(Json(settings::view(&ui.config()?)))
+    Ok(Json(settings::view(&ui.config()?, &ui.svc.profile_keys())))
 }
 
 /// Saved to config.toml and applied at once: every field here (providers, tiers,
 /// allowlist) is read per run or action.
 async fn settings_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
     let s: settings::Settings = parse(&body)?;
+    let _w = ui.svc.config_write();
     let mut c = ui.config()?;
     settings::apply(&mut c, s, &ui.svc.paths.own_dirs())
         .map_err(|e| ApiError::bad(format!("{e:#}")))?;
     settings::save(&ui.svc.paths.config_file(), &c)?;
     ui.svc.reload_config(c.clone());
-    Ok(Json(settings::view(&c)))
+    Ok(Json(settings::view(&c, &ui.svc.profile_keys())))
+}
+
+/// The profile's key names; values come one at a time, when the user presses Show.
+async fn profile_keys(State(ui): State<Arc<Ui>>) -> ApiResult {
+    Ok(Json(json!({"keys": ui.svc.profile_keys()})))
+}
+
+async fn profile_show(State(ui): State<Arc<Ui>>, Path(key): Path<String>) -> ApiResult {
+    let value = ui
+        .svc
+        .profile_value(&key)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Json(json!({"key": key, "value": value})))
+}
+
+#[derive(Deserialize)]
+struct ProfileBody {
+    value: String,
+}
+
+async fn profile_put(State(ui): State<Arc<Ui>>, Path(key): Path<String>, body: Bytes) -> ApiResult {
+    let b: ProfileBody = parse(&body)?;
+    ui.svc
+        .set_profile(&key, &b.value)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    profile_keys(State(ui)).await
+}
+
+async fn profile_delete(State(ui): State<Arc<Ui>>, Path(key): Path<String>) -> ApiResult {
+    ui.svc
+        .delete_profile(&key)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    profile_keys(State(ui)).await
 }
 
 async fn connection_get(State(ui): State<Arc<Ui>>) -> ApiResult {
@@ -1287,9 +1326,12 @@ struct ModeBody {
 
 async fn connection_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
     let b: ModeBody = parse(&body)?;
-    let mut c = ui.config()?;
-    settings::set_connection_mode(&mut c, &b.mode).map_err(|e| ApiError::bad(e.to_string()))?;
-    settings::save(&ui.svc.paths.config_file(), &c)?;
+    {
+        let _w = ui.svc.config_write();
+        let mut c = ui.config()?;
+        settings::set_connection_mode(&mut c, &b.mode).map_err(|e| ApiError::bad(e.to_string()))?;
+        settings::save(&ui.svc.paths.config_file(), &c)?;
+    }
     Ok(Json(ui.connection().await))
 }
 

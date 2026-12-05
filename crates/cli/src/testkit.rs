@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Postcondition, Ref,
-    RefInfo, Result, Snapshot, SnapshotOpts, Target, WaitCond,
+    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Hold,
+    Postcondition, Ref, RefInfo, Result, Sending, Snapshot, SnapshotOpts, Target, WaitCond,
 };
 
 use crate::lock;
@@ -21,6 +21,8 @@ pub struct FakeBrowser {
     pub url: Mutex<String>,
     /// Snapshots show a reCAPTCHA widget while set.
     pub captcha: std::sync::atomic::AtomicBool,
+    /// Set: acts are held, and each sends one POST here that the hold must approve.
+    pub sends_to: Mutex<Option<String>>,
 }
 
 impl FakeBrowser {
@@ -74,6 +76,24 @@ impl Browser for FakeBrowser {
             )
             .then(|| "network still busy after 3s; continued".into()),
         })
+    }
+    async fn act_holding(&self, a: &Action, hold: &dyn Hold) -> Result<Option<ActOutcome>> {
+        let Some(url) = lock(&self.sends_to).clone() else {
+            return Ok(None);
+        };
+        hold.starting()?;
+        let s = Sending {
+            method: "POST".into(),
+            url,
+            fields: vec![],
+            truncated: false,
+        };
+        if hold.approve(&s).await? == Decision::Deny {
+            return Err(Error::Denied("user denied the POST".into()));
+        }
+        let mut out = self.act(a).await?;
+        out.effects.mutations = vec![format!("POST {}", s.url)];
+        Ok(Some(out))
     }
     async fn describe(&self, t: Option<&Target>) -> Result<Option<Element>> {
         let snap = page_snapshot("");

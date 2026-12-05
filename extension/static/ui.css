@@ -268,3 +268,42 @@ button.fit { align-self: flex-start; width: auto; }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 3s; }
 }
+
+/* Header gear (opens Permissions) and the "Approvals off" banner on every page. */
+.icon.sliders { --src: url("img/sliders.svg"); }
+button.icon-button { flex: none; color: var(--text-mid); }
+.banner { margin: 0; padding: var(--space-4) var(--space-6); background: var(--yellow-dim); color: var(--warn); border-bottom: 1px solid var(--needs-you); font: 600 13px/18px var(--font-ui); }
+.banner::before { content: "● "; color: var(--needs-you); }
+.banner[hidden] { display: none; }
+
+/* Permissions page (options.html): the welcome column with editable lists. */
+.options .banner { text-align: center; }
+.options main { max-width: 760px; gap: var(--space-6); }
+.options h1 { font-size: 26px; line-height: 34px; }
+.options h2 { margin: 0; color: var(--text-hi); font-size: 15px; line-height: 22px; text-transform: none; letter-spacing: 0; font-weight: 600; }
+.options h3 { margin: var(--space-4) 0 0; font: 600 13px/18px var(--font-ui); }
+.options .card { gap: var(--space-5); }
+.options .switch { padding-top: var(--space-5); }
+.list { display: flex; flex-direction: column; gap: var(--space-4); }
+.list ul, .rows { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.item { display: flex; align-items: center; gap: var(--space-4); min-height: 36px; padding: var(--space-2) var(--space-2) var(--space-2) var(--space-5); border-radius: var(--r-md); background: var(--surface-2); }
+.item code, .item-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.item code { font: 400 13px/20px var(--font-mono); }
+.item .icon.globe { color: var(--accent); }
+.item .value { flex: 1; font: 400 13px/20px var(--font-mono); overflow-wrap: anywhere; }
+.item .value.hidden { color: var(--text-mid); letter-spacing: 2px; }
+.item.profile code.item-label { flex: none; width: 30%; }
+.add { display: flex; gap: var(--space-4); }
+input[type="text"], select {
+  min-width: 0;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  color: var(--text-hi);
+  font: 400 13px/22px var(--font-ui);
+}
+.add input[type="text"], .item input[type="text"] { flex: 1; font-family: var(--font-mono); }
+select { flex: none; width: 140px; }
+.confirm { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-5); border: 1px solid var(--needs-you); border-radius: var(--r-md); background: var(--surface-2); }
+.inline-button { display: inline-flex; margin-left: var(--space-2); padding: var(--space-2) var(--space-5); vertical-align: middle; }

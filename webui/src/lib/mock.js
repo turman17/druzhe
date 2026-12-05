@@ -137,6 +137,8 @@
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
+    // Mock profile values behind settings.profile_keys, shown only on request.
+    const profile = Object.fromEntries(((s.settings && s.settings.profile_keys) || []).map((k) => [k, `demo ${k}`]));
     let live = {
       run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || [],
       recaps: (s.recaps || []).slice().sort((a, b) => b.ended_at - a.ended_at),
@@ -332,6 +334,24 @@
         if (first) return err(400, `${first[0]}: ${first[1]}`);
         s.settings = body;
         return json(200, s.settings);
+      }],
+      ['GET', /^\/api\/profile\/(.+)$/, (m) => {
+        const k = decodeURIComponent(m[1]);
+        return k in profile ? json(200, { key: k, value: profile[k] }) : err(400, `no profile value "${k}"`);
+      }],
+      ['PUT', /^\/api\/profile\/(.+)$/, (m, q, body) => {
+        const k = decodeURIComponent(m[1]);
+        if (!/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/.test(k)) return err(400, `"${k}" is not a profile key`);
+        profile[k] = String(body.value);
+        s.settings.profile_keys = Object.keys(profile);
+        return json(200, { keys: s.settings.profile_keys });
+      }],
+      ['DELETE', /^\/api\/profile\/(.+)$/, (m) => {
+        const k = decodeURIComponent(m[1]);
+        if (!(k in profile)) return err(400, `no profile value "${k}"`);
+        delete profile[k];
+        s.settings.profile_keys = Object.keys(profile);
+        return json(200, { keys: s.settings.profile_keys });
       }],
       ['GET', /^\/api\/learned$/, () => json(200, s.learned)],
       ['DELETE', /^\/api\/learned\/(.+)$/, (m) => {

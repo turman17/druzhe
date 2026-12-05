@@ -186,6 +186,22 @@
     return errs;
   }
 
+  // What Save sends: the draft, minus the permission fields this page did not change, so a
+  // page loaded before a change made elsewhere (the extension, another tab) never undoes it.
+  // Changed agent rows only; profile_keys is read-only.
+  const PERMISSION_KEYS = ['approvals_mode', 'trusted_sites', 'native_dialog', 'upload_dirs'];
+  function settingsPatch(draft, loaded) {
+    const out = { ...draft };
+    delete out.profile_keys;
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    for (const k of PERMISSION_KEYS) if (same(draft[k], loaded && loaded[k])) delete out[k];
+    const before = new Map(((loaded && loaded.agents) || []).map((a) => [a.id, a.access]));
+    const agents = (draft.agents || []).filter((a) => before.get(a.id) !== a.access);
+    if (agents.length > 0) out.agents = agents;
+    else delete out.agents;
+    return out;
+  }
+
   const TONE = {
     running: 'accent', waiting_confirm: 'warn', done: 'ok', ok: 'ok', healed: 'warn', failed: 'danger',
     stopped: 'off', denied: 'danger', blocked: 'danger', approved: 'ok', error: 'danger',
@@ -406,7 +422,7 @@
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
-    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, tone, applyEvent,
+    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, settingsPatch, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
     agentState, agentParts, welcomeState, agentErrors,
     PERIODS, agentColor, approx, fmtPct, fmtMinutes, fmtWhen, chartAgents, stackDays, niceMax, overviewEmpty, outcomeShares,

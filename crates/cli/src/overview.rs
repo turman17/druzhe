@@ -107,6 +107,29 @@ impl Period {
     }
 }
 
+/// The `[agents.<id>]` row (see `config::AGENTS`) a host's `clientInfo.name` follows, by
+/// exact name (any case): a client that only contains one, or sends no name, is `other`.
+/// Self-reported, so a convenience control, not a security boundary.
+pub fn agent_id(client: Option<&str>) -> &'static str {
+    const NAMES: [(&str, &str); 10] = [
+        ("claude-code", "claude"),
+        ("claude-ai", "claude"),
+        ("codex-mcp-client", "codex"),
+        ("codex", "codex"),
+        ("gemini-cli-mcp-client", "gemini"),
+        ("gemini-cli", "gemini"),
+        ("antigravity", "agy"),
+        ("agy", "agy"),
+        ("cursor-vscode", "cursor"),
+        ("cursor", "cursor"),
+    ];
+    let c = client.unwrap_or_default().to_ascii_lowercase();
+    NAMES
+        .iter()
+        .find(|(name, _)| *name == c)
+        .map_or(crate::config::OTHER_AGENTS, |(_, id)| id)
+}
+
 /// The agent a host's `clientInfo.name` names.
 pub fn agent_of(client: &str) -> &'static str {
     let c = client.to_ascii_lowercase();
@@ -1238,6 +1261,17 @@ mod tests {
         assert_eq!(Period::Days7.from_ms(now), at("2026-11-27T00:00:00Z"));
         assert_eq!(agent_of("gemini-cli-mcp-client"), "Gemini CLI");
         assert_eq!(agent_of("codex-mcp-client"), "Codex");
+        assert_eq!(agent_id(Some("claude-code")), "claude");
+        assert_eq!(agent_id(Some("gemini-cli-mcp-client")), "gemini");
+        assert_eq!(agent_id(Some("some-new-host")), "other");
+        assert_eq!(agent_id(Some("Claude-Code")), "claude");
+        assert_eq!(agent_id(Some("x-claude")), "other", "no substring match");
+        assert_eq!(agent_id(Some("claude-code-impostor")), "other");
+        assert_eq!(agent_id(None), "other");
+        let ids: Vec<&str> = crate::config::AGENTS.iter().map(|a| a.0).collect();
+        for kind in crate::agents::KINDS {
+            assert!(ids.contains(&kind.id()), "{}", kind.id());
+        }
         assert_eq!(agent_of("something"), "Unknown");
     }
 }

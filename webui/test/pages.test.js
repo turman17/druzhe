@@ -116,6 +116,30 @@ test('LiveRun: the attention banner shows each notice with its fix, and the chec
   assert.ok(both.includes('shop.test') && both.includes('Allow this site'));
 });
 
+test('Settings: approvals with trusted sites and a guarded "Don\'t ask me", agent access, and profile keys without values', () => {
+  const S = load(['pages/Settings.jsx']);
+  const settings = fx('settings');
+  const approvals = render(S, 'ApprovalsCard', { draft: settings, setDraft: () => {} });
+  for (const s of ['Approvals', 'Trusted sites', 'news.ycombinator.com', '[aria-label=Remove news.ycombinator.com]', "[aria-label=Don't ask me (all sites)]", 'Also ask in a system dialog']) {
+    assert.ok(approvals.includes(s), `missing ${s}`);
+  }
+  // The warning only shows once the switch is turned on; the draft changes only on its confirm.
+  assert.ok(!approvals.includes('without asking you. Anything'));
+  const off = render(S, 'ApprovalsCard', { draft: { ...settings, approvals_mode: 'off' }, setDraft: () => {} });
+  assert.ok(off.includes('Approvals are off: Druzhe sends without asking'));
+
+  const agents = render(S, 'AgentAccess', { agents: settings.agents, onChange: () => {} });
+  for (const s of ['Claude Code', 'Codex', 'Other agents', 'Standalone runs (druzhe run)', '[aria-label=Codex access]', 'Read only']) {
+    assert.ok(agents.includes(s), `missing ${s}`);
+  }
+
+  const data = render(S, 'YourData', { api: {}, keys: settings.profile_keys, onKeys: () => {}, toast: () => {} });
+  for (const s of ['Your data', 'email', 'address.city', '••••••', '[aria-label=Show email]', '[aria-label=Delete phone]', 'Save value']) {
+    assert.ok(data.includes(s), `missing ${s}`);
+  }
+  assert.ok(!data.includes('demo email'), 'no value before Show');
+});
+
 test('Settings: the upload folders card lists each folder with a remove button and an add field', () => {
   const S = load(['pages/Settings.jsx']);
   const out = render(S, 'UploadFolders', { dirs: ['~/Documents/cv', '/srv/uploads'], onChange: () => {} });

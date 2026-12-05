@@ -21,7 +21,9 @@ pub use confirm::{
     ChannelConfirm, NativeDialogConfirm, PendingConfirm, TtyConfirm, clean, clean_sending, preview,
 };
 pub use effects::{EffectsMemory, Kind, Learned, LearnedEntry};
-pub use guarded::{Guard, Guarded, Handover, is_local_service, remember_answer};
+pub use guarded::{
+    Guard, Guarded, Handover, Policy, TrustedSites, is_local_service, remember_answer,
+};
 pub use untrusted::wrap_untrusted;
 pub use vault::{Resolved, Vault, VaultGrants};
 

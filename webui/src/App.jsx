@@ -67,6 +67,12 @@
     const [live, setLive] = React.useState({ run: null, confirmations: [], connection: null, attention: [], recaps: [] });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
     const [toastMsg, setToastMsg] = React.useState(null);
+    // The user's "Don't ask me" (settings approvals_mode), here or in the extension: read once,
+    // then kept live by the `settings` event.
+    const [approvalsOff, setApprovalsOff] = React.useState(false);
+    React.useEffect(() => {
+      api.settings().then((st) => setApprovalsOff(st && st.approvals_mode === 'off'), () => {});
+    }, [api]);
 
     const toast = React.useCallback((text, t) => {
       setToastMsg({ text, tone: t, at: Date.now() });
@@ -101,7 +107,10 @@
       if (link === 'notoken') return undefined;
       loadLive();
       const sub = api.events(
-        (type, data) => setLive((s) => applyEvent(s, type, data)),
+        (type, data) => {
+          if (type === 'settings') setApprovalsOff(data && data.approvals_mode === 'off');
+          setLive((s) => applyEvent(s, type, data));
+        },
         (err) => {
           if (!err) { setLink((l) => { if (l === 'offline') loadLive(); return 'ok'; }); return; }
           setLink(err.status === 401 || err.status === 403 ? 'stale' : 'offline');
@@ -171,6 +180,12 @@
             {pending > 0 && <Button size="sm" variant="primary" onClick={() => go('approvals')}>{pending} to approve</Button>}
             <Button size="sm" variant="ghost" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label="Toggle theme" title="Toggle light/dark">{theme === 'dark' ? '◐ light' : '◑ dark'}</Button>
           </header>
+          {approvalsOff && (
+            <div className="ba-banner" role="status" style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 16px', background: 'color-mix(in srgb, var(--amber-500) 16%, transparent)', color: 'var(--warn)', fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
+              <Dot tone="warn" />Approvals off: Druzhe sends without asking you.
+              <button type="button" className="ba-btn ghost sm" style={{ marginLeft: 'auto' }} onClick={() => go('settings')}>Settings</button>
+            </div>
+          )}
           <Page api={api} live={live} go={go} toast={toast} params={route.params} setParams={setParams} />
         </div>
         {link !== 'ok' ? <Banner link={link} /> : toastMsg && (

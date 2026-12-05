@@ -42,6 +42,18 @@ or a folder to the upload folders. To watch a run that Claude drives, run
 Page content (snapshots, text, tab titles, web results) is wrapped in random untrusted-content markers,
 so the host model treats it as data.
 
+### Errors from your Permissions
+
+The extension's Permissions page (or the dashboard's Settings) sets what each agent may do. An agent
+set to **Read only** that calls `act`, `batch`, `flow_run`, `flow_heal` or `flow_save` gets
+`<tool> refused: <agent> is read only in Druzhe's Permissions (Agents). You can look, read and
+navigate, but not act on a page; ask the user to allow it.` An agent set to **Off** gets
+`Druzhe is off for <agent>: the user turned it off in Druzhe's Permissions (Agents). Every tool is
+refused; ask the user to turn it back on.` for every tool. Hosts are matched by their exact
+`clientInfo.name`; others follow the "Other agents" row. On a trusted site (when the data goes to a
+trusted site too), or with approvals off, a step that would have asked runs and comes back as
+confirmed (so a failure after it is reported as "may have run", never to retry).
+
 ## Confirmations and the one-connection rule
 
 `druzhe mcp` holds the Chrome connection in its own process. While it runs, it also serves the daemon
