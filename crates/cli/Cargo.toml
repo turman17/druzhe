@@ -1,6 +1,6 @@
 [package]
 name = "bagent"
-description = "browser-agent daemon and CLI: holds the Chrome connection, flows and guard behind a local socket API."
+description = "AI browser agent for your own Chrome that asks before anything is sent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

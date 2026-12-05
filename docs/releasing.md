@@ -36,7 +36,7 @@ it in the developer dashboard and submit the listing.
 
 | Channel | Install | Update |
 |---|---|---|
-| Homebrew | `brew install turman17/tap/druzhe` | `brew upgrade druzhe` |
+| Homebrew | `brew trust turman17/tap`, then `brew install turman17/tap/druzhe` | `brew upgrade druzhe` |
 | install script | `install.sh` from the repo, piped to `sh` (see the README) | re-run it |
 | npm | `npx -y druzhe mcp` | pinned per release by the manifests |
 

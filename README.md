@@ -26,6 +26,7 @@ can be saved as a **flow** that replays with zero model calls. Rust core, Apache
 **1. Install** on macOS with Homebrew:
 
 ```sh
+brew trust turman17/tap        # once; recent Homebrew asks before using a third-party tap
 brew install turman17/tap/druzhe
 ```
 
