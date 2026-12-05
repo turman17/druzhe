@@ -20,6 +20,8 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
+      # Trusted publishing (OIDC, no stored token) needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
       - run: npm version --no-git-tag-version "$(echo "$PLAN" | jq -r '.releases[] | select(.app_name == "bagent") | .app_version')"
       - name: Check distribution version
         run: |
@@ -28,6 +30,8 @@ jobs:
       - name: Check existing npm release
         id: npm-release
         run: node tools/check_npm_release.js
+      # Publishes through npm trusted publishing (this repo and release.yml are the trusted
+      # publisher on npmjs.com); NPM_TOKEN is only a fallback if that is not configured.
       - run: npm publish --access public
         if: steps.npm-release.outputs.published != 'true'
         env:
