@@ -18,16 +18,20 @@ pub const EXTENSION_ID: &str = "llhfaccpifdocjgmhfhknfocfcjblnch";
 pub const EXPORTED_VARS: [&str; 3] = ["BAGENT_CONFIG_DIR", "BAGENT_DATA_DIR", "BAGENT_RUNTIME_DIR"];
 
 /// Names the Chrome Web Store build's id, which differs from the unpacked one (the store signs
-/// with its own key). Read at run time, else at build time; unset until the store assigns it
-/// (docs/store-listing.md). The wrapper passes it on, so the bridge accepts what setup allowed.
+/// with its own key). Read at run time, else at build time, else `STORE_ID`. The wrapper passes
+/// it on, so the bridge accepts what setup allowed.
 pub const STORE_ID_VAR: &str = "DRUZHE_STORE_EXTENSION_ID";
 
-/// The Web Store build's id, if known.
+/// The id the Chrome Web Store assigned to the published extension.
+pub const STORE_ID: &str = "oemdeijodppippofjpfebpjdbomgocln";
+
+/// The Web Store build's id: the override if set, else the published one.
 pub fn store_id() -> Result<Option<String>> {
     let id = std::env::var(STORE_ID_VAR)
         .ok()
         .filter(|v| !v.is_empty())
-        .or_else(|| option_env!("DRUZHE_STORE_EXTENSION_ID").map(String::from));
+        .or_else(|| option_env!("DRUZHE_STORE_EXTENSION_ID").map(String::from))
+        .or_else(|| Some(STORE_ID.to_string()));
     match id {
         Some(id) if !is_extension_id(&id) => {
             bail!("{STORE_ID_VAR}={id:?} is not an extension id (32 letters a-p)")
@@ -439,6 +443,11 @@ mod tests {
         assert_eq!(removed.len(), 3, "{removed:?}");
         assert!(!host_installed_in(&home));
         assert!(!wrapper.exists());
+    }
+
+    #[test]
+    fn the_published_store_id_is_an_extension_id() {
+        assert!(is_extension_id(STORE_ID));
     }
 
     #[test]
