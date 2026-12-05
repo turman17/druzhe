@@ -9,7 +9,7 @@ Requires macOS or Linux. Keep existing client settings; if Druzhe is already con
 Pick one:
 
 ```sh
-brew install turman17/tap/druzhe
+brew trust turman17/tap; brew install turman17/tap/druzhe
 curl -fsSL https://raw.githubusercontent.com/turman17/druzhe/main/install.sh | sh
 ```
 

@@ -6,7 +6,7 @@ import type { PopupState, Tone } from "./view";
 
 export type Os = "mac" | "linux" | "windows" | "other";
 
-export const BREW = "brew install turman17/tap/druzhe";
+export const BREW = "brew trust turman17/tap; brew install turman17/tap/druzhe";
 export const SCRIPT = "curl -fsSL https://raw.githubusercontent.com/turman17/druzhe/main/install.sh | sh";
 export const NPX = "npx -y druzhe";
 export const CONNECT = "druzhe connect --yes";
