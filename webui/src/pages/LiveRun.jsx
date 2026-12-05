@@ -111,15 +111,17 @@
     );
   }
 
-  // Notices the dashboard can fix with its one button; the others are fixed in Chrome.
-  const FIX_HERE = { allowlist: 'Allow this site', restricted_page: 'Done, continue' };
+  // Notices the dashboard can fix with its one button (an upload folder only when one is offered);
+  // the ones fixed in Chrome say so.
+  const FIX_HERE = { allowlist: 'Allow this site', restricted_page: 'Done, continue', upload_folder: 'Allow this folder' };
+  const IN_CHROME = ['file_access', 'tab_access'];
 
   // A human check (CAPTCHA) the agent cannot pass: the user solves it in the tab, the run goes on by itself.
   // A notice (a block only the user can fix) shows the daemon's fixed message and its fix.
   function AttentionBanner({ api, attention, toast }) {
     if (!attention) return null;
     const check = attention.kind === 'captcha' || attention.kind === 'check';
-    const fix = FIX_HERE[attention.kind];
+    const fix = attention.kind === 'upload_folder' && !attention.site ? null : FIX_HERE[attention.kind];
     const answer = (call) => async () => {
       try { await call(attention.id); } catch (e) { toast(e.message, 'danger'); }
     };
@@ -128,7 +130,7 @@
         <span className="ba-dot" data-tone="warn" data-pulse="" />
         {check
           ? <span>Druzhe needs you: solve the check on <strong>{attention.site}</strong>. It continues by itself.</span>
-          : <span>Druzhe needs you: {attention.message}{fix ? '' : ' Fix it in the Druzhe extension.'}</span>}
+          : <span>Druzhe needs you: {attention.message}{IN_CHROME.includes(attention.kind) ? ' Fix it in the Druzhe extension.' : ''}</span>}
         {check && <a className="ba-btn primary sm" href={`https://${attention.site}`} target="_blank" rel="noreferrer" style={{ marginLeft: 'auto' }}>Open {attention.site}</a>}
         {!check && <Button size="sm" variant="ghost" onClick={answer(api.declineAttention)} style={{ marginLeft: 'auto' }}>Not now</Button>}
         {fix && <Button size="sm" variant="primary" onClick={answer(api.fixAttention)}>{fix}</Button>}

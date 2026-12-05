@@ -79,6 +79,7 @@ const NOTICES = {
   restricted_page: "Chrome doesn't let extensions control this page. Please do this step yourself.",
   allowlist: "Blocked by your allowlist: docs.test.",
   tab_access: "Druzhe wants to use this tab.",
+  upload_folder: "Druzhe may only upload files from folders you allow: docs.test.",
 };
 
 describe("notices", () => {
@@ -90,6 +91,7 @@ describe("notices", () => {
     ["restricted_page", "Done, continue", { kind: "fix_attention", id: 5 }],
     ["allowlist", "Allow this site", { kind: "fix_attention", id: 5 }],
     ["tab_access", "Hand this tab to Druzhe", { kind: "attach_tab", tabId: 7 }],
+    ["upload_folder", "Allow this folder", { kind: "fix_attention", id: 5 }],
   ] as const)("%s shows the daemon's message and one fix button", (kind, label, req) => {
     const m = view({ ...base, attention: [notice(kind)] });
     expect(m.pill).toEqual({ tone: "warn", label: "Needs you" });
@@ -117,6 +119,14 @@ describe("notices", () => {
     expect(a.list.map((x) => x.id)).toEqual([2, 3, 4]);
     a.clear(2);
     expect(a.list.map((x) => x.id)).toEqual([3, 4]);
+  });
+
+  it("an upload_folder notice with no folder to offer has only Not now", () => {
+    const text = "Move the file into a folder like ~/Downloads, or add a folder in Settings.";
+    const m = view({ ...base, attention: [{ ...notice("upload_folder"), site: "", message: text }] });
+    expect(m.body.kind === "attention" && m.body.fix).toBeUndefined();
+    expect(m.body.kind === "attention" && m.body.text).toBe(text);
+    expect(m.body.kind === "attention" && m.body.decline?.label).toBe("Not now");
   });
 
   it("a tab_access notice without a tab has no button", () => {

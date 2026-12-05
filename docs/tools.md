@@ -16,8 +16,10 @@ system dialog" in the dashboard's Settings (or set `[approvals] native_dialog = 
 When only you can unblock a step, the extension says so with a "Needs you" card and one fix button:
 an upload needs "Allow access to file URLs" for Druzhe, Chrome doesn't let extensions control the
 page (the Chrome Web Store and `chrome://` pages; do that step yourself), the site is outside your
-allowlist, or the tab isn't handed to Druzhe. Druzhe waits up to 2 minutes and retries once after
-your fix; "Not now" tells the agent to skip that step. Only you can add a site to the allowlist. To watch a run that Claude drives, run
+allowlist, the tab isn't handed to Druzhe, or an upload reads from a folder you haven't allowed
+("Allow this folder"; never your whole home folder). Druzhe waits up to 2 minutes and retries once
+after your fix; "Not now" tells the agent to skip that step. Only you can add a site to the allowlist
+or a folder to the upload folders. To watch a run that Claude drives, run
 `druzhe ui` while the session is open: the dashboard comes from that session (live view, steps, approvals).
 
 ## Tools

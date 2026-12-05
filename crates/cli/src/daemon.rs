@@ -393,6 +393,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_socket_has_no_way_to_answer_a_notice() {
+        // An agent on the socket can't fix a notice (add a folder or a site) itself.
+        let p = paths("nofix");
+        let listener = bind(&p.socket()).await.unwrap();
+        tokio::spawn(serve(listener, service(&p).await, Duration::from_secs(60)));
+        let s = UnixStream::connect(p.socket()).await.unwrap();
+        let (r, mut w) = s.into_split();
+        let mut lines = BufReader::new(r).lines();
+        for line in [
+            r#"{"id":"1","action":"attention_fix","notice":1}"#,
+            r#"{"id":"2","action":"attention_fix","id":1}"#,
+            r#"{"id":"3","action":"act","step":{"action":"attention_fix","id":1}}"#,
+        ] {
+            w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            let r: Response =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(!r.success, "{line}: {r:?}");
+        }
+        assert!(!p.config_file().exists());
+    }
+
+    #[tokio::test]
     async fn exits_when_idle() {
         let p = paths("idle");
         let listener = bind(&p.socket()).await.unwrap();

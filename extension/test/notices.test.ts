@@ -35,6 +35,7 @@ describe("notice cards", () => {
     ["restricted_page", "Chrome doesn't let extensions control this page. Please do this step yourself.", "Done, continue", { kind: "fix_attention", id: 5 }],
     ["allowlist", "Blocked by your allowlist: docs.test.", "Allow this site", { kind: "fix_attention", id: 5 }],
     ["tab_access", "Druzhe wants to use this tab.", "Hand this tab to Druzhe", { kind: "attach_tab", tabId: 7 }],
+    ["upload_folder", "Druzhe may only upload files from folders you allow: docs.test.", "Allow this folder", { kind: "fix_attention", id: 5 }],
   ])("%s renders its message, its fix button sends the fix and Not now declines", async (kind, message, label, req) => {
     const main = card(kind, message);
     expect(main.querySelector("h1")?.textContent).toBe("Needs you");

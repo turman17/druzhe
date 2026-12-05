@@ -2,7 +2,7 @@
 //! dashboard, all call `Service::handle`; one Chrome connection is shared by every client.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, Element, FILES_NOT_ATTACHED, Flow, Hold, Postcondition,
-    Snapshot, SnapshotOpts, Target,
+    Snapshot, SnapshotOpts, Target, UPLOAD_REFUSED, upload_file,
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
@@ -20,7 +20,7 @@ use bagent_guard::{
     OriginAllowlist, ToolTiming, TtyConfirm, Vault, VaultGrants, detect_captcha,
     irreversible_reason, wrap_untrusted,
 };
-use bagent_page::CdpBrowser;
+use bagent_page::{CdpBrowser, UploadDirs};
 use bagent_relay::{ExtRelay, RelayConfig};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -429,6 +429,8 @@ pub struct Service {
     pub config: Config,
     /// The config as last saved from the dashboard (see `reload_config`).
     live_config: std::sync::RwLock<Config>,
+    /// `live_config`'s upload folders, which every attached page reads at upload time.
+    upload_dirs: UploadDirs,
     store: FlowStore,
     audit: Arc<AuditLog>,
     vault: Arc<Vault>,
@@ -501,6 +503,7 @@ impl Service {
         Self {
             paths: p.paths,
             live_config: std::sync::RwLock::new(p.config.clone()),
+            upload_dirs: Arc::new(std::sync::RwLock::new(p.config.guard.upload_dirs())),
             config: p.config,
             store: p.store,
             attention: Arc::new(Attention::new(relay.clone(), audit.clone())),
@@ -760,11 +763,16 @@ impl Service {
                 let stop = self.stoppable_act();
                 let task = task_id(id, "act");
                 let (step, allow_, cancel, task_) = (&step, &allow, &stop.cancel, &task);
+                let uploads = match step {
+                    Action::Upload { paths, .. } => &paths[..],
+                    _ => &[],
+                };
                 let res = self
                     .fixable(
                         &task,
                         &allow,
                         None,
+                        uploads,
                         self.notice_timeout(),
                         move || async move {
                             let g = self
@@ -1055,7 +1063,7 @@ impl Service {
             }
         };
         let page = Arc::new(page);
-        page.set_upload_dirs(self.config.guard.upload_dirs()).await;
+        page.share_upload_dirs(self.upload_dirs.clone()).await;
         if self.host_overlay()
             && let Err(e) = page.set_overlay(true).await
         {
@@ -1099,9 +1107,14 @@ impl Service {
 
     /// `open_tab` for a caller that already holds the tab (`exclusive`).
     async fn open_tab_held(&self, url: &str) -> Result<Value> {
-        self.fixable("tab_open", &[], None, self.notice_timeout(), move || {
-            self.open_tab_once(url)
-        })
+        self.fixable(
+            "tab_open",
+            &[],
+            None,
+            &[],
+            self.notice_timeout(),
+            move || self.open_tab_once(url),
+        )
         .await
     }
 
@@ -1146,7 +1159,7 @@ impl Service {
     /// `switch_tab_held`, waiting up to `timeout` for the user to hand the tab over.
     async fn switch_tab_within(&self, id: &str, timeout: Duration) -> Result<Value> {
         let tab = id.parse().ok();
-        self.fixable("tab_switch", &[], tab, timeout, move || {
+        self.fixable("tab_switch", &[], tab, &[], timeout, move || {
             self.switch_tab_once(id)
         })
         .await
@@ -1411,6 +1424,11 @@ impl Service {
         if let Some(hub) = &self.hub {
             hub.set_native_dialog(config.approvals.native_dialog);
         }
+        // Attached pages see it at their next upload, also mid-run.
+        *self
+            .upload_dirs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = config.guard.upload_dirs();
         *self
             .live_config
             .write()
@@ -1426,7 +1444,8 @@ impl Service {
             .grants(self.grants.clone())
             .effects(self.learned.clone())
             .audit(self.audit.clone())
-            .off_limits(self.fence.ports()))
+            .off_limits(self.fence.ports())
+            .upload_dirs(self.live_config().guard.upload_dirs()))
     }
 
     /// `allow` when non-empty, else the live config's allowlist.
@@ -1561,13 +1580,15 @@ impl Service {
 
     /// Runs `op`; when it fails on a block only the user can fix (see `Notice`) and the
     /// extension is linked to say so, shows the notice, waits up to `timeout` for the fix and
-    /// runs `op` once more. `tab` is the tab `op` is about (a switch), else the current one.
+    /// runs `op` once more. `tab` is the tab `op` is about (a switch), else the current one;
+    /// `uploads` the paths of an upload `op` makes, as the agent sent them.
     /// Not fixed in time, or declined: the error says what the user was shown.
     async fn fixable<T, F: Future<Output = Result<T>>>(
         &self,
         task_id: &str,
         allow: &[String],
         tab: Option<i64>,
+        uploads: &[String],
         timeout: Duration,
         op: impl Fn() -> F,
     ) -> Result<T> {
@@ -1575,7 +1596,7 @@ impl Service {
             Err(e) => e,
             ok => return ok,
         };
-        let Some((notice, site, pattern)) = self.blocker(&e, allow, tab).await else {
+        let Some((notice, site, pattern)) = self.blocker(&e, allow, tab, uploads).await else {
             return Err(e);
         };
         let began = Instant::now();
@@ -1588,7 +1609,7 @@ impl Service {
                 relay.any_tab() || tab.is_some_and(|t| relay.user_tabs().contains(&t))
             }
             // Only the user's button ends these.
-            Notice::RestrictedPage | Notice::Allowlist => false,
+            Notice::RestrictedPage | Notice::Allowlist | Notice::UploadFolder => false,
         };
         let (fix, item) = self
             .attention
@@ -1631,14 +1652,16 @@ impl Service {
         }
     }
 
-    /// The notice for `e`, its site and, for the allowlist, the pattern its fix adds; none
-    /// when the agent can recover by itself or no extension is linked to show it. Only the
-    /// typed error decides, never text further up the chain (page or agent text).
+    /// The notice for `e`, its site and, for the allowlist (or an upload folder), the pattern
+    /// (folder) its fix adds; none when the agent can recover by itself or no extension is
+    /// linked to show it. Only the typed error decides, never text further up the chain (page
+    /// or agent text).
     async fn blocker(
         &self,
         e: &anyhow::Error,
         allow: &[String],
         tab: Option<i64>,
+        uploads: &[String],
     ) -> Option<(Notice, String, Option<String>)> {
         use bagent_core::Error as E;
         if !self.relay.is_connected() {
@@ -1664,6 +1687,31 @@ impl Service {
                 None => host.clone(),
             };
             return Some((Notice::Allowlist, host, Some(pattern)));
+        }
+        // The guard's upload folder check. The folder comes from the agent's request, never
+        // from the page; a vault placeholder is not shown.
+        if let E::Refused(m) = err
+            && m.starts_with(UPLOAD_REFUSED)
+        {
+            let dirs = self.live_config().guard.upload_dirs();
+            let folder = uploads
+                .iter()
+                .filter(|p| !p.contains("{{"))
+                .filter(|p| matches!(upload_file(p, &dirs), Err(E::Refused(_))))
+                .find_map(|p| Some(Path::new(p).canonicalize().ok()?.parent()?.to_path_buf()))?;
+            let home = crate::config::home();
+            // The root or the home folder is never offered: only "Not now".
+            let own = self.paths.own_dirs();
+            return Some(
+                match crate::config::upload_dir(&folder, home.as_deref(), &own) {
+                    Ok(dir) => (
+                        Notice::UploadFolder,
+                        crate::handover::folder_label(&dir, home.as_deref()),
+                        Some(dir.to_string_lossy().into_owned()),
+                    ),
+                    Err(_) => (Notice::UploadFolder, String::new(), None),
+                },
+            );
         }
         let on_extension = self
             .conn
@@ -1744,6 +1792,11 @@ impl Service {
         let item = self.open_notice(id)?;
         match item.kind.as_str() {
             "allowlist" => self.allow_site(item.allow.as_deref().context("no site to allow")?)?,
+            "upload_folder" => self.allow_upload_dir(
+                item.allow
+                    .as_deref()
+                    .context("no folder to allow: the file is in your home folder or the root")?,
+            )?,
             "restricted_page" => {}
             other => bail!("a {other} notice is fixed in Chrome, not with a button"),
         }
@@ -1789,6 +1842,46 @@ impl Service {
             error: None,
         });
         tracing::info!(pattern, "the user allowed a site");
+        Ok(())
+    }
+
+    /// Adds `dir` to `guard.upload_dirs` in config.toml (saved like the dashboard's settings),
+    /// applies it, and writes an audit line. `dir` is the canonical folder the notice offered:
+    /// refused unless it still resolves to itself (not swapped for a link since), and refused
+    /// for the root, the home folder, hidden folders and Druzhe's own.
+    fn allow_upload_dir(&self, dir: &str) -> Result<()> {
+        let offered = Path::new(dir);
+        let own = self.paths.own_dirs();
+        let dir = crate::config::upload_dir(offered, crate::config::home().as_deref(), &own)?;
+        if dir != offered {
+            bail!(
+                "{} changed since you were asked (it now leads elsewhere); nothing was added",
+                offered.display()
+            );
+        }
+        let path = self.paths.config_file();
+        let mut c = if path.exists() {
+            Config::load(&path)?
+        } else {
+            self.live_config()
+        };
+        let have = c.guard.upload_dirs();
+        if !have
+            .iter()
+            .any(|d| d.canonicalize().is_ok_and(|d| d == dir))
+        {
+            c.guard.upload_dirs.push(dir.clone());
+        }
+        crate::ui::settings::save(&path, &c)?;
+        self.reload_config(c);
+        self.record_timing(ToolTiming {
+            ts_ms: crate::now_ms(),
+            task_id: format!("user:{}", dir.display()),
+            tool: "upload_dir_add".into(),
+            duration_ms: 0,
+            error: None,
+        });
+        tracing::info!(dir = %dir.display(), "the user allowed an upload folder");
         Ok(())
     }
 
@@ -3396,8 +3489,25 @@ mod tests {
         mpsc::UnboundedSender<Value>,
         mpsc::UnboundedReceiver<Value>,
     ) {
+        let confirm = Arc::new(Fixed(Decision::Approve, AtomicUsize::new(0)));
+        linked_asking(name, allowlist, hello, confirm).await
+    }
+
+    /// `linked`, with `confirm` answering approvals.
+    async fn linked_asking(
+        name: &str,
+        allowlist: &[&str],
+        hello: Value,
+        confirm: Arc<Fixed>,
+    ) -> (
+        Service,
+        Arc<FakeBrowser>,
+        Paths,
+        mpsc::UnboundedSender<Value>,
+        mpsc::UnboundedReceiver<Value>,
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let (s, fake, paths) = svc(name, Decision::Approve).await;
+        let (s, fake, paths) = svc_asking(name, confirm).await;
         let mut c = s.live_config();
         c.guard.allowlist = allowlist.iter().map(|p| p.to_string()).collect();
         s.reload_config(c);
@@ -3673,7 +3783,7 @@ mod tests {
         let runs = Arc::new(AtomicUsize::new(0));
         let (s2, r2) = (s.clone(), runs.clone());
         let upload = tokio::spawn(async move {
-            s2.fixable("t", &[], None, Duration::from_secs(10), || {
+            s2.fixable("t", &[], None, &[], Duration::from_secs(10), || {
                 let r2 = r2.clone();
                 async move {
                     match r2.fetch_add(1, Ordering::SeqCst) {
@@ -3699,7 +3809,7 @@ mod tests {
 
         // With access on, a dropped upload is the agent's plain error.
         let e = s
-            .fixable("t", &[], None, Duration::from_secs(10), || async {
+            .fixable("t", &[], None, &[], Duration::from_secs(10), || async {
                 Err::<(), _>(anyhow!(bagent_core::Error::Refused(format!(
                     "{FILES_NOT_ATTACHED} (0 of 1 attached)"
                 ))))
@@ -3708,7 +3818,7 @@ mod tests {
             .unwrap_err();
         assert!(format!("{e:#}").starts_with(FILES_NOT_ATTACHED));
         // An agent-recoverable error never becomes a notice.
-        s.fixable("t", &[], None, Duration::from_secs(10), || async {
+        s.fixable("t", &[], None, &[], Duration::from_secs(10), || async {
             Err::<(), _>(anyhow!(bagent_core::Error::Other(
                 "stale ref e3: take a new snapshot".into()
             )))
@@ -3722,12 +3832,12 @@ mod tests {
             "extension: tab not allowed",
             "the extensions gallery cannot be scripted",
         ] {
-            s.fixable("t", &[], Some(5), Duration::from_secs(10), || async {
+            s.fixable("t", &[], Some(5), &[], Duration::from_secs(10), || async {
                 Err::<(), _>(anyhow!(bagent_core::Error::Other(text.into())).context("snapshot"))
             })
             .await
             .unwrap_err();
-            s.fixable("t", &[], Some(5), Duration::from_secs(10), || async {
+            s.fixable("t", &[], Some(5), &[], Duration::from_secs(10), || async {
                 Err::<(), _>(anyhow!("{text}"))
             })
             .await
@@ -3893,7 +4003,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cv = dir.join("cv.pdf");
         std::fs::write(&cv, "x").unwrap();
-        b.set_upload_dirs(vec![dir]).await;
+        // The live config's folders reach the page, as on attach.
+        b.share_upload_dirs(s.upload_dirs.clone()).await;
+        let mut c = s.live_config();
+        c.guard.upload_dirs = vec![dir];
+        s.reload_config(c);
         let tab = TabConn {
             tab: None,
             owner: Some(Owner::User),
@@ -3939,5 +4053,231 @@ mod tests {
             .filter(|l| l.starts_with("DOM.setFileInputFiles"))
             .count();
         assert_eq!(sets, 2, "uploaded, then once more after the fix");
+    }
+
+    fn upload(file: &Path) -> Value {
+        json!({"id": "mcp-1", "action": "act", "step": {"action": "upload",
+               "target": {"ref": "e1"}, "paths": [file]}})
+    }
+
+    #[tokio::test]
+    async fn an_upload_from_a_folder_not_allowed_asks_only_after_the_user_allows_it() {
+        let confirm = Arc::new(Fixed(Decision::Approve, AtomicUsize::new(0)));
+        let (s, fake, paths, _tx, mut rx) =
+            linked_asking("notice-upload", &[], hello(), confirm.clone()).await;
+        let root = temp_dir("notice-upload-files");
+        let (cv, other) = (root.join("cv"), root.join("other"));
+        std::fs::create_dir_all(&cv).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let file = cv.join("cv.pdf");
+        std::fs::write(&file, "x").unwrap();
+        let s = Arc::new(s);
+        // A fresh install (no folders), then a list without this folder: the same notice.
+        for dirs in [vec![], vec![other.clone()]] {
+            let mut c = s.live_config();
+            c.guard.upload_dirs = dirs;
+            s.reload_config(c);
+            let s2 = s.clone();
+            let f = file.clone();
+            let act = tokio::spawn(async move { call(&s2, upload(&f)).await });
+            let m = next_of(&mut rx, "attention").await;
+            let folder = cv.canonicalize().unwrap();
+            let shown = crate::handover::folder_label(&folder, crate::config::home().as_deref());
+            assert_eq!(
+                (m["kind"].as_str(), m["site"].as_str()),
+                (Some("upload_folder"), Some(shown.as_str()))
+            );
+            assert_eq!(
+                m["message"],
+                format!("Druzhe may only upload files from folders you allow: {shown}.")
+            );
+            // Nothing asked, nothing sent, nothing added yet.
+            assert_eq!(confirm.1.load(Ordering::SeqCst), 0);
+            assert!(lock(&fake.acts).is_empty());
+            let id = m["id"].as_u64().unwrap();
+            s.decline_attention(id).unwrap();
+            let e = act.await.unwrap().error.unwrap();
+            assert!(e.contains("declined") && e.contains("don't retry"), "{e}");
+            assert!(e.contains(UPLOAD_REFUSED.trim()), "{e}");
+        }
+        assert!(!paths.config_file().exists());
+        // "Allow this folder": added, then exactly one approval, then the upload.
+        let s2 = s.clone();
+        let f = file.clone();
+        let act = tokio::spawn(async move { call(&s2, upload(&f)).await });
+        let id = next_of(&mut rx, "attention").await["id"].as_u64().unwrap();
+        s.fix_attention(id).unwrap();
+        let r = act.await.unwrap();
+        assert!(r.success, "{r:?}");
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 1);
+        assert!(matches!(lock(&fake.acts)[..], [Action::Upload { .. }]));
+        let folder = cv.canonicalize().unwrap();
+        let saved = Config::load(&paths.config_file()).unwrap();
+        assert_eq!(saved.guard.upload_dirs, [other.clone(), folder.clone()]);
+        assert_eq!(s.live_config().guard.upload_dirs, saved.guard.upload_dirs);
+        let lines = audit_lines(&paths.audit_log());
+        let added = lines
+            .iter()
+            .find(|l| l["tool"] == "upload_dir_add")
+            .expect("no audit line");
+        assert_eq!(added["task_id"], format!("user:{}", folder.display()));
+        // Next time: no notice, one more approval.
+        let r = call(&s, upload(&file)).await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_upload_file_is_not_found_with_no_notice_or_question() {
+        let confirm = Arc::new(Fixed(Decision::Approve, AtomicUsize::new(0)));
+        let (s, _, _, _tx, _rx) =
+            linked_asking("notice-upload-missing", &[], hello(), confirm.clone()).await;
+        let r = call(&s, upload(&temp_dir("missing").join("gone.pdf"))).await;
+        let e = r.error.unwrap();
+        assert!(e.contains("not found"), "{e}");
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 0);
+        assert_eq!(s.attention().open(), []);
+    }
+
+    #[tokio::test]
+    async fn the_home_folder_or_root_is_never_offered_and_the_agent_cannot_add_one() {
+        // A file directly in $HOME (or else in /): only read, never sent.
+        let file = [crate::config::home(), Some(PathBuf::from("/"))]
+            .into_iter()
+            .flatten()
+            .find_map(|d| {
+                std::fs::read_dir(d)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_file())
+            })
+            .expect("no file in $HOME or /");
+        let confirm = Arc::new(Fixed(Decision::Approve, AtomicUsize::new(0)));
+        let (s, _, paths, _tx, mut rx) =
+            linked_asking("notice-upload-home", &[], hello(), confirm.clone()).await;
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let f = file.clone();
+        let act = tokio::spawn(async move { call(&s2, upload(&f)).await });
+        let m = next_of(&mut rx, "attention").await;
+        assert_eq!(
+            (
+                m["kind"].as_str(),
+                m["site"].as_str(),
+                m["message"].as_str()
+            ),
+            (
+                Some("upload_folder"),
+                Some(""),
+                Some("Move the file into a folder like ~/Downloads, or add a folder in Settings.")
+            )
+        );
+        let id = m["id"].as_u64().unwrap();
+        assert!(s.fix_attention(id).is_err());
+        // The socket and MCP have no way to fix a notice.
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"id": "mcp-2", "action": "attention_fix", "notice": id})
+            )
+            .is_err()
+        );
+        assert!(s.allow_upload_dir("/").is_err());
+        if let Some(h) = crate::config::home() {
+            assert!(s.allow_upload_dir(&h.to_string_lossy()).is_err());
+        }
+        s.decline_attention(id).unwrap();
+        assert!(act.await.unwrap().error.unwrap().contains("declined"));
+        assert!(!paths.config_file().exists());
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_folder_added_in_settings_reaches_an_attached_page_for_a_run() {
+        // A run's guard reads the live list; the page must too, or the approval is wasted.
+        let confirm = Arc::new(Fixed(Decision::Approve, AtomicUsize::new(0)));
+        let (s, _, paths) = svc_asking("upload-run", confirm.clone()).await;
+        let page = Arc::new(UploadPage {
+            held: Arc::new(AtomicUsize::new(1)),
+            log: Mutex::default(),
+            events: tokio::sync::broadcast::channel(16).0,
+        });
+        let b = Arc::new(CdpBrowser::attach(page.clone(), None).await.unwrap());
+        // As on attach: the page shares the service's list, attached before the folder exists.
+        b.share_upload_dirs(s.upload_dirs.clone()).await;
+        let dir = paths.data_dir.join("uploads");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cv = dir.join("cv.pdf");
+        std::fs::write(&cv, "x").unwrap();
+        // What the Settings PUT does.
+        let mut c = s.live_config();
+        c.guard.upload_dirs = vec![dir];
+        s.reload_config(c);
+        let g = s.guard(&[]).unwrap().wrap(b, "run:upload".to_string());
+        let up = Action::Upload {
+            target: bagent_core::Locator::css("#cv").into(),
+            paths: vec![cv.to_string_lossy().into()],
+        };
+        g.act(&up).await.unwrap();
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 1);
+        assert!(
+            lock(&page.log)
+                .iter()
+                .any(|l| l.starts_with("DOM.setFileInputFiles"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_swapped_for_a_link_after_the_notice_is_not_added() {
+        let (s, _, paths) = svc("upload-swap", Decision::Approve).await;
+        let root = temp_dir("upload-swap-files").canonicalize().unwrap();
+        let (cv, secret) = (root.join("cv"), root.join("secret"));
+        std::fs::create_dir_all(&cv).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        // The notice offered `cv`; before the click it becomes a link to `secret`.
+        std::fs::remove_dir(&cv).unwrap();
+        std::os::unix::fs::symlink(&secret, &cv).unwrap();
+        let e = s.allow_upload_dir(&cv.to_string_lossy()).unwrap_err();
+        assert!(
+            e.to_string().contains("changed since you were asked"),
+            "{e}"
+        );
+        assert!(!paths.config_file().exists());
+        // Druzhe's own data dir is never added either.
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let data = paths.data_dir.canonicalize().unwrap();
+        assert!(s.allow_upload_dir(&data.to_string_lossy()).is_err());
+        assert!(!paths.config_file().exists());
+        s.allow_upload_dir(&secret.to_string_lossy()).unwrap();
+        assert_eq!(
+            Config::load(&paths.config_file())
+                .unwrap()
+                .guard
+                .upload_dirs,
+            [secret]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_in_druzhes_own_folders_gets_no_folder_offer() {
+        let (s, _, paths, _tx, mut rx) = linked("notice-upload-own", &[], hello()).await;
+        let dir = paths.data_dir.join("flows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.json");
+        std::fs::write(&file, "{}").unwrap();
+        let s = Arc::new(s);
+        let s2 = s.clone();
+        let act = tokio::spawn(async move { call(&s2, upload(&file)).await });
+        let m = next_of(&mut rx, "attention").await;
+        assert_eq!(
+            (m["kind"].as_str(), m["site"].as_str()),
+            (Some("upload_folder"), Some(""))
+        );
+        let id = m["id"].as_u64().unwrap();
+        assert!(s.fix_attention(id).is_err());
+        s.decline_attention(id).unwrap();
+        assert!(act.await.unwrap().error.unwrap().contains("declined"));
+        assert!(!paths.config_file().exists());
     }
 }

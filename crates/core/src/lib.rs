@@ -8,6 +8,7 @@ mod flow;
 mod refs;
 pub mod relay;
 mod snapshot;
+mod upload;
 
 pub use action::{Action, Locator, Postcondition, Target, WaitCond};
 pub use browser::{
@@ -18,3 +19,4 @@ pub use error::{Error, FILES_NOT_ATTACHED, MAY_HAVE_RUN, Result};
 pub use flow::{Flow, Step, Tier};
 pub use refs::Ref;
 pub use snapshot::{RefInfo, Snapshot};
+pub use upload::{UPLOAD_REFUSED, file_name, upload_file};

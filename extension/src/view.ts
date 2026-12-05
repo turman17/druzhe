@@ -107,6 +107,9 @@ export function fixFor(a: Attention): Fix | undefined {
       return { label: "Done, continue", req: { kind: "fix_attention", id: a.id } };
     case "allowlist":
       return { label: "Allow this site", req: { kind: "fix_attention", id: a.id } };
+    case "upload_folder":
+      // No folder: the file is in the home folder or the root, which is never offered.
+      return a.site === "" ? undefined : { label: "Allow this folder", req: { kind: "fix_attention", id: a.id } };
     case "tab_access":
       return a.tabId === null ? undefined : { label: "Hand this tab to Druzhe", req: { kind: "attach_tab", tabId: a.tabId } };
     default:

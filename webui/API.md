@@ -27,7 +27,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/runs/{id}/screenshot` | | `image/jpeg`: the newest live-view frame seen during the run (up to 5s after it ended); 404 if none |
 | GET | `/api/runs/{id}/recording` | | `image/gif` from `data_dir/recordings/<id>.gif`; 404 if none, 400 for an id outside `[A-Za-z0-9_.-]` |
 | GET | `/api/attention` | | `Attention[]`, oldest first: the human checks the user must solve in a tab, and notices (blocks only the user can fix) |
-| POST | `/api/attention/{id}/fix` | | `{ fixed: id }`: the fix button of an open `allowlist` ("Allow this site": adds the blocked site to the allowlist) or `restricted_page` ("Done, continue") notice; 400 for any other |
+| POST | `/api/attention/{id}/fix` | | `{ fixed: id }`: the fix button of an open `allowlist` ("Allow this site": adds the blocked site to the allowlist), `restricted_page` ("Done, continue") or `upload_folder` ("Allow this folder": adds the folder to `upload_dirs`; 400 when `site` is empty, i.e. no folder is offered) notice; 400 for any other |
 | POST | `/api/attention/{id}/decline` | | `{ declined: id }`: "Not now" on an open notice (any notice kind); the waiting action fails as declined. 400 for a human check or a closed id |
 | GET | `/api/confirmations` | | `Confirmation[]` (pending only, oldest first) |
 | POST | `/api/confirmations/{id}` | `{ "decision": "approve" \| "deny", "remember"?: "allow" \| "ask" }` | `{ "id", "decision" }` (`remember` saves a per-site choice for the element) |
@@ -44,7 +44,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/usage?days=30` | | `Usage` |
 | GET | `/api/overview?period=today\|7d\|30d\|all` | | `Overview` (the dashboard's first page; shape in `docs/api.md`, 400 for another period) |
 | GET | `/api/settings` | | `Settings` |
-| PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref) |
+| PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref, or a newly added `upload_dirs` entry is not an existing absolute or `~/` folder, or is the root, the home folder, a hidden folder in it, or Druzhe's own folders) |
 | GET | `/api/learned` | | `Learned[]` |
 | DELETE | `/api/learned/{key}` | | `{ "key" }` (404 if not remembered) |
 | GET | `/api/connection` | | `Connection` |
@@ -79,7 +79,8 @@ AuditEntry    { id, at, run_id, kind: "action"|"navigate"|"confirm"|"blocked"|"f
 Usage         { days, by_task: UsageRow[], by_day: UsageRow[] }
 UsageRow      { key, label, runs, llm_calls, input_tokens, output_tokens, cost_usd, replay_steps, llm_steps }
                 // by_task: key = run_id, label = task; by_day: key = label = "YYYY-MM-DD"
-Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist: Allowlist }
+Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist: Allowlist, read_agent_logs, native_dialog,
+                upload_dirs: string[] }   // upload_dirs: as in config.toml (absolute or ~/); absent on PUT keeps them
 Provider      { id, kind: "anthropic"|"openai"|"openrouter"|"ollama"|"gemini", base_url: string|null,
                 api_key: "env:NAME"|null, key_present }   // key_present: the env var is set (read-only)
                 // tiers.*: "auto" or "<provider id>/<model>"
@@ -114,7 +115,7 @@ Standard SSE (`event:` + one JSON `data:` line). Sent with the Bearer header, so
 | `run_status` | `{ run_id, status, totals, snapshot?, has_screenshot? }` (also sent when a run starts) |
 | `confirmation` | `Confirmation` (new pending item) |
 | `confirmation_resolved` | `{ id, decision: "approve"\|"deny"\|"expired" }` |
-| `attention` | `Attention` (`{ id, kind, site, message, tab_id }`; kind `captcha`, `check`, or a notice: `file_access`, `restricted_page`, `allowlist`, `tab_access`) |
+| `attention` | `Attention` (`{ id, kind, site, message, tab_id }`; kind `captcha`, `check`, or a notice: `file_access`, `restricted_page`, `allowlist`, `tab_access`, `upload_folder`; for `upload_folder`, `site` is the folder "Allow this folder" adds, shown with `~`, or empty when none is offered) |
 | `attention_resolved` | `{ id }` |
 | `connection` | `Connection` |
 | `run_recap` | `Recap` (a task finished) |

@@ -9,8 +9,13 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   uploads need "Allow access to file URLs", a page Chrome won't let extensions control (do the
   step yourself, then "Done, continue"), a site outside your allowlist ("Allow this site"), or a
   tab not handed to Druzhe. Druzhe waits up to 2 minutes, then retries once; "Not now" declines.
+- An upload from a folder you haven't allowed shows "Allow this folder" (never your home folder or
+  the root), so the first upload on a fresh install works after one click. The dashboard's Settings
+  has an "Upload folders" card to list, add and remove them.
 
 ### Fixed
+- An upload from a folder outside `guard.upload_dirs` asked you to approve it and then failed anyway;
+  it is now refused before you are asked, and a missing file is reported as not found.
 - `upload` reported success when the file never reached the page; it now checks the input
   really holds the files (also for pages that clear the input after reading it).
 

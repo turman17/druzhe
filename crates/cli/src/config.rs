@@ -109,6 +109,15 @@ impl Paths {
         self.runtime_dir.join("cli-snapshot.generation")
     }
 
+    /// Druzhe's own folders, which uploads never read from.
+    pub fn own_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.config_dir.clone(),
+            self.data_dir.clone(),
+            self.runtime_dir.clone(),
+        ]
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.runtime_dir.join("bagent.sock")
     }
@@ -192,6 +201,59 @@ impl GuardConfig {
             })
             .collect()
     }
+}
+
+/// `$HOME`, if set.
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The canonical folder `raw` (absolute, or `~/` under `home`) if uploads may be allowed from
+/// it: an existing directory that is not the root, `home` or a folder holding `home` (that
+/// would expose every file the user has), not a hidden folder under `home` (`~/.ssh`,
+/// `~/.aws`) or inside one, and not inside or holding `own` (Druzhe's config, data and
+/// runtime dirs).
+pub fn upload_dir(raw: &Path, home: Option<&Path>, own: &[PathBuf]) -> Result<PathBuf> {
+    let full = match (raw.strip_prefix("~"), home) {
+        (Ok(rest), Some(h)) => h.join(rest),
+        _ => raw.to_path_buf(),
+    };
+    if !full.is_absolute() {
+        return Err(anyhow!(
+            "{} must be an absolute path or start with ~/",
+            raw.display()
+        ));
+    }
+    let dir = full
+        .canonicalize()
+        .ok()
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| anyhow!("{} is not an existing folder", raw.display()))?;
+    let home = home.and_then(|h| h.canonicalize().ok());
+    if dir.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&dir)) {
+        return Err(anyhow!(
+            "{} is too broad: pick a folder inside your home folder",
+            raw.display()
+        ));
+    }
+    let hidden = home
+        .as_ref()
+        .and_then(|h| dir.strip_prefix(h).ok())
+        .and_then(|rest| rest.components().next())
+        .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+    let ours = own
+        .iter()
+        .map(|o| o.canonicalize().unwrap_or_else(|_| o.clone()))
+        .any(|o| dir.starts_with(&o) || o.starts_with(&dir));
+    if hidden || ours {
+        return Err(anyhow!(
+            "{} holds settings or keys, not files to upload: pick another folder",
+            raw.display()
+        ));
+    }
+    Ok(dir)
 }
 
 impl Default for GuardConfig {
@@ -399,6 +461,36 @@ mod tests {
                 PathBuf::from("~other/y")
             ]
         );
+    }
+
+    #[test]
+    fn an_upload_dir_is_an_existing_folder_below_home() {
+        let home = std::env::temp_dir().join(format!("bagent-updir-{}", std::process::id()));
+        let cv = home.join("cv");
+        std::fs::create_dir_all(&cv).unwrap();
+        std::fs::write(home.join("f.txt"), "x").unwrap();
+        let h = Some(home.as_path());
+        let cv_real = cv.canonicalize().unwrap();
+        assert_eq!(upload_dir(Path::new("~/cv"), h, &[]).unwrap(), cv_real);
+        assert_eq!(upload_dir(&cv, h, &[]).unwrap(), cv_real);
+        for bad in ["cv", "~/nope", "~/f.txt", "~", "/", "~/.."] {
+            assert!(upload_dir(Path::new(bad), h, &[]).is_err(), "{bad}");
+        }
+        assert!(upload_dir(&home, h, &[]).is_err());
+        // Hidden folders under home (and inside them), and Druzhe's own dirs (and inside).
+        for hidden in [".ssh", ".aws/creds", ".config/druzhe"] {
+            std::fs::create_dir_all(home.join(hidden)).unwrap();
+            let e = upload_dir(&home.join(hidden), h, &[]).unwrap_err();
+            assert!(e.to_string().contains("settings or keys"), "{hidden}: {e}");
+        }
+        let data = home.join("data");
+        std::fs::create_dir_all(data.join("flows")).unwrap();
+        let own = [data.clone()];
+        for d in [data.clone(), data.join("flows")] {
+            assert!(upload_dir(&d, h, &own).is_err(), "{}", d.display());
+        }
+        assert!(upload_dir(&cv, h, &own).is_ok());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

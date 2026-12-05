@@ -23,6 +23,7 @@
 //! type on another origin.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +32,7 @@ use bagent_core::relay::Remember;
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Field, Hold,
     MAY_HAVE_RUN, Postcondition, Result, Revealed, Sending, Snapshot, SnapshotOpts, Target,
+    upload_file,
 };
 use url::Url;
 
@@ -63,6 +65,9 @@ pub struct Guard {
     run: Option<(String, Arc<AtomicBool>)>,
     /// A cancel flag with no run (a host's act), when `run` is unset.
     cancel: Option<Arc<AtomicBool>>,
+    /// Folders `upload` may read from, checked before anyone is asked; unset leaves the
+    /// check to the page.
+    upload_dirs: Option<Vec<PathBuf>>,
 }
 
 impl Guard {
@@ -79,6 +84,7 @@ impl Guard {
             handover: None,
             run: None,
             cancel: None,
+            upload_dirs: None,
         }
     }
 
@@ -120,6 +126,13 @@ impl Guard {
 
     pub fn audit(mut self, log: impl Into<Arc<AuditLog>>) -> Self {
         self.audit = Some(log.into());
+        self
+    }
+
+    /// Uploads of files outside `dirs` fail before the user is asked to approve them: an
+    /// approval the page would then refuse is wasted.
+    pub fn upload_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.upload_dirs = Some(dirs);
         self
     }
 
@@ -430,6 +443,24 @@ impl Guarded {
             .allow
             .check_action(&url, resolved.expose())
             .map_err(blocked)?;
+        // The same rule the page applies, before anyone is asked. Passed on as is: a missing
+        // file stays `NotFound`, a folder outside the list stays `Refused` (the user can
+        // allow it).
+        if let (Action::Upload { paths, .. }, Some(dirs)) =
+            (resolved.expose(), &self.guard.upload_dirs)
+        {
+            for p in paths {
+                if let Err(e) = upload_file(p, dirs) {
+                    self.log(
+                        &page_origin,
+                        action,
+                        AuditDecision::Blocked,
+                        Some(e.to_string()),
+                    );
+                    return Err(e);
+                }
+            }
+        }
         let keys = action_placeholders(action);
         let (el, focus) = match self.element(action, !keys.is_empty()).await {
             Ok(v) => v,
@@ -1037,9 +1068,8 @@ impl Confirm for Guarded {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bagent_core::{Locator, Ref};
+    use bagent_core::{Locator, Ref, UPLOAD_REFUSED};
     use std::collections::HashMap;
-    use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
     /// A page whose elements are described by target; records actions.
@@ -1966,6 +1996,42 @@ mod tests {
         let s = summary(&up, None);
         assert!(s.ends_with(": resume.pdf, cover.txt"), "{s}");
         assert!(!s.contains("/home/me"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn an_upload_from_a_folder_not_allowed_is_refused_before_anyone_is_asked() {
+        // The user approved, then the page refused the folder: a wasted approval.
+        let dir = temp("upload-dirs");
+        let (ok, other) = (dir.join("ok"), dir.join("other"));
+        std::fs::create_dir_all(&ok).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("cv.pdf"), "x").unwrap();
+        std::fs::write(ok.join("cv.pdf"), "x").unwrap();
+        let mut p = page("https://shop.test/");
+        p.elements.insert("#cv".into(), el("button", "CV"));
+        let up = |f: &PathBuf| Action::Upload {
+            target: Locator::css("#cv").into(),
+            paths: vec![f.to_string_lossy().into()],
+        };
+        let ok_dirs = vec![ok.clone()];
+        let e = env_with("upload-dirs", Decision::Approve, p, |g| {
+            g.upload_dirs(ok_dirs)
+        });
+        let err = e.g.act(&up(&other.join("cv.pdf"))).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Refused(m) if m.starts_with(UPLOAD_REFUSED)),
+            "{err}"
+        );
+        // A missing file is plain not found.
+        let err = e.g.act(&up(&ok.join("gone.pdf"))).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
+        assert_eq!(asked(&e), 0);
+        assert!(lock(&e.page.acts).is_empty());
+        assert_eq!(lines(&e.audit)[0]["decision"], "blocked");
+        // Inside: asked once, then run.
+        e.g.act(&up(&ok.join("cv.pdf"))).await.unwrap();
+        assert_eq!(asked(&e), 1);
+        assert_eq!(lock(&e.page.acts).len(), 1);
     }
 
     #[tokio::test]

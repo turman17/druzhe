@@ -235,7 +235,9 @@
           emit('attention_resolved', a);
           return json(200, { declined: a.id });
         }
-        if (a.kind !== 'allowlist' && a.kind !== 'restricted_page') return err(400, `a ${a.kind} notice is fixed in Chrome, not with a button`);
+        if (a.kind === 'upload_folder' && !a.site) return err(400, 'no folder to allow: the file is in your home folder or the root');
+        if (a.kind === 'upload_folder') s.settings.upload_dirs = (s.settings.upload_dirs || []).concat([a.site]);
+        else if (a.kind !== 'allowlist' && a.kind !== 'restricted_page') return err(400, `a ${a.kind} notice is fixed in Chrome, not with a button`);
         emit('attention_resolved', a);
         return json(200, { fixed: a.id });
       }],

@@ -17,7 +17,7 @@ pub mod screencast;
 mod snapshot;
 
 pub use ax::{AxNode, AxProperty, AxValue, parse_full_tree};
-pub use browser::{CdpBrowser, READ_MAX_CHARS, WAIT_TIMEOUT};
+pub use browser::{CdpBrowser, READ_MAX_CHARS, UploadDirs, WAIT_TIMEOUT};
 pub use capture::capture;
 pub use diff::{SnapshotDiff, diff_snapshots};
 pub use page::Page;

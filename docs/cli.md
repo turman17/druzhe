@@ -25,7 +25,7 @@ Uploads read only from the directories in `config.toml`, and origins are allowed
 ```toml
 [guard]
 allowlist = ["example.com", "*.example.org"]   # empty: any http(s) origin
-upload_dirs = ["~/Documents/cv"]               # empty: refuse every upload
+upload_dirs = ["~/Documents/cv"]               # empty: refused until you allow a folder
 ```
 
 Config lives in `~/.config/browser-agent/` and data in `~/.local/share/browser-agent/`, or the

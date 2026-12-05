@@ -10,6 +10,15 @@
   before it goes; deny cancels it. Submits that open a new tab, service-worker pages and every upload
   ask first. A click that sent nothing is remembered as safe for that site. A CAPTCHA is handed to you.
   See [adr/0014-hold-requests.md](adr/0014-hold-requests.md).
+- **Upload folders.** `upload` reads files only from the folders in `guard.upload_dirs` (after
+  resolving symlinks). A file elsewhere is refused before you are asked to approve the upload, and a
+  missing file is just "not found". With the extension linked, you see "Druzhe may only upload files
+  from folders you allow: <folder>" with "Allow this folder" (adds the file's folder, written to
+  config.toml and the audit log as `upload_dir_add`, then the upload asks as usual) and "Not now".
+  Never offered or accepted: the root, your home folder or a folder holding it, hidden folders in your
+  home folder (`~/.ssh`, `~/.aws`, `~/.config`) and anything inside them, and Druzhe's own config,
+  data and runtime folders. Only you can add
+  a folder, from the extension, the dashboard's notice or Settings → Upload folders; the agent cannot.
 - **Local services.** The agent never attaches to, reads, acts on or navigates to the dashboard or
   relay ports on loopback. `attach --ws` accepts only loopback WebSocket URLs.
 - **Audit.** Every attempt and outcome is appended to `audit.jsonl` in the data dir, with mode 0600.

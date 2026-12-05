@@ -1269,7 +1269,8 @@ async fn settings_get(State(ui): State<Arc<Ui>>) -> ApiResult {
 async fn settings_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
     let s: settings::Settings = parse(&body)?;
     let mut c = ui.config()?;
-    settings::apply(&mut c, s).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    settings::apply(&mut c, s, &ui.svc.paths.own_dirs())
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
     settings::save(&ui.svc.paths.config_file(), &c)?;
     ui.svc.reload_config(c.clone());
     Ok(Json(settings::view(&c)))

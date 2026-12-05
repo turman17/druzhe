@@ -1,8 +1,9 @@
-/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, and allowlist defaults.
+/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults
+   and the folders uploads may read from.
    The buttons the guard learned per site live on Approvals. */
 (function () {
   const { Button, Card, Field, Input, Select, Dot, Loading, ErrorLine, PageHead, useAsync } = window.BA.ui;
-  const { settingsErrors } = window.BA.view;
+  const { settingsErrors, uploadDirError } = window.BA.view;
 
   const KINDS = ['anthropic', 'openai', 'openrouter', 'ollama', 'gemini'];
   const TIERS = [
@@ -26,6 +27,32 @@
             onChange={(e) => onChange(`${pid}/${e.target.value}`)} />
         </Field>
       </div>
+    );
+  }
+
+  // guard.upload_dirs: the only folders `upload` may read files from. Saved with the other settings.
+  function UploadFolders({ dirs, onChange }) {
+    const [next, setNext] = React.useState('');
+    const list = dirs || [];
+    const error = next.trim() ? uploadDirError(next) || (list.includes(next.trim()) ? 'already listed' : null) : null;
+    const add = () => { onChange(list.concat([next.trim()])); setNext(''); };
+    return (
+      <Card title="Upload folders" meta="uploads may only read files from these folders">
+        {list.length === 0
+          ? <div className="ba-hint">No folders yet: every upload asks you to allow its folder first.</div>
+          : list.map((d) => (
+            <div key={d} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' }}>
+              <span className="mono">{d}</span>
+              <Button size="sm" variant="ghost" aria-label={`Remove ${d}`} style={{ marginLeft: 'auto' }} onClick={() => onChange(list.filter((x) => x !== d))}>✕</Button>
+            </div>
+          ))}
+        <div style={{ display: 'flex', gap: 8, alignItems: 'start', marginTop: 8 }}>
+          <Field error={error} hint="absolute or ~/ path to an existing folder; not your whole home folder">
+            <Input mono value={next} placeholder="~/Documents/cv" aria-label="Upload folder" onChange={(e) => setNext(e.target.value)} />
+          </Field>
+          <Button size="sm" onClick={add} disabled={!next.trim() || !!error}>Add folder</Button>
+        </div>
+      </Card>
     );
   }
 
@@ -94,6 +121,8 @@
             </div>
           </Card>
 
+          <UploadFolders dirs={draft.upload_dirs} onChange={(upload_dirs) => setDraft({ ...draft, upload_dirs })} />
+
           <Card title="Token usage" meta="for the Overview page">
             <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 'var(--fs-sm)' }}>
               <input type="checkbox" checked={draft.read_agent_logs !== false} onChange={(e) => setDraft({ ...draft, read_agent_logs: e.target.checked })} />
@@ -113,5 +142,5 @@
     );
   }
 
-  window.BA.pages = Object.assign(window.BA.pages || {}, { Settings });
+  window.BA.pages = Object.assign(window.BA.pages || {}, { Settings, UploadFolders });
 })();
