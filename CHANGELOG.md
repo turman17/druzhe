@@ -5,6 +5,12 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ## [Unreleased]
 
 ### Added
+- A Permissions page in the extension (the gear in the popup and side panel), with the same
+  settings in the dashboard's Settings: trusted sites where Druzhe sends without asking (still
+  logged), "Don't ask me (all sites)" behind a confirmation with an amber OFF badge and an
+  "Approvals off" banner while on, per-agent access (Can act, Read only, Off, plus "Other agents"
+  and standalone runs), the allowlist, upload folders, your profile values (hidden until Show) and
+  tabs. Only you can change them; no agent tool or socket command reaches them.
 - The extension tells you when only you can unblock a step, with one button to fix it: file
   uploads need "Allow access to file URLs", a page Chrome won't let extensions control (do the
   step yourself, then "Done, continue"), a site outside your allowlist ("Allow this site"), or a

@@ -79,6 +79,11 @@ impl Activity {
         self.events.subscribe()
     }
 
+    /// The settings changed (`approvals_mode`), for the dashboard's "Approvals off" banner.
+    pub fn settings(&self, v: Value) {
+        let _ = self.events.send(("settings", v));
+    }
+
     /// Shows an audited step: the outcome line of an action (attempt lines wait for it).
     /// Another task's step ends the current one first.
     pub fn step(&self, e: &AuditEntry, tab_id: Option<i64>) {
@@ -90,7 +95,16 @@ impl Activity {
             _ if e.reason.as_deref().is_some_and(|r| r.starts_with("failed")) => "failed",
             _ => "ok",
         };
-        let summary = summary(&e.action);
+        let mut summary = summary(&e.action);
+        // Trusted site or approvals off: say it was not asked, and why.
+        if let Some(why) = e
+            .reason
+            .as_deref()
+            .and_then(|r| r.strip_prefix("sent without asking ("))
+            .and_then(|r| r.split_once(')'))
+        {
+            summary = format!("{summary} · sent without asking ({})", why.0);
+        }
         let key = group(&e.task_id);
         let ended = {
             let mut t = lock(&self.task);
@@ -327,6 +341,27 @@ mod tests {
         assert!(r.get("flow").is_none());
         a.tick();
         assert!(rx.try_recv().is_err(), "one recap per task");
+    }
+
+    #[test]
+    fn a_step_sent_without_asking_says_why() {
+        let (a, _) = activity(Duration::from_secs(60));
+        let mut rx = a.subscribe();
+        let why = "sent without asking (trusted site): submits a form";
+        a.step(
+            &entry(
+                "act:mcp-1",
+                click("Pay"),
+                AuditDecision::Approved,
+                Some(why),
+            ),
+            None,
+        );
+        let (_, s) = next(&mut rx);
+        assert_eq!(
+            s["summary"],
+            "Clicking Pay · sent without asking (trusted site)"
+        );
     }
 
     #[test]

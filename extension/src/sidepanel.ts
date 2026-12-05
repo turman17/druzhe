@@ -1,7 +1,7 @@
 // Side panel: the live run with Stop and Take over, approvals with what will be sent, the last
 // recap, the tabs Druzhe may use and a way to the flows library. Renders panelView(state).
 
-import { $, Focus, Requests, approvalKeys, command, el, header, icon, row } from "./dom";
+import { $, Focus, Requests, approvalKeys, command, el, header, icon, row, settingsButton } from "./dom";
 import { panelView, type PanelModel, type PopupState, type TabRow } from "./view";
 
 const focus = new Focus();
@@ -110,6 +110,7 @@ function render(s: PopupState, currentTabId?: number): void {
 }
 
 approvalKeys();
+settingsButton();
 // The active tab decides what "Attach this tab" and "Take over" mean.
 chrome.tabs.onActivated.addListener(() => void requests.send({ kind: "get_state" }));
 void requests.send({ kind: "get_state" });

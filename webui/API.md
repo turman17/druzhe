@@ -45,6 +45,10 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/overview?period=today\|7d\|30d\|all` | | `Overview` (the dashboard's first page; shape in `docs/api.md`, 400 for another period) |
 | GET | `/api/settings` | | `Settings` |
 | PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref, or a newly added `upload_dirs` entry is not an existing absolute or `~/` folder, or is the root, the home folder, a hidden folder in it, or Druzhe's own folders) |
+| GET | `/api/profile` | | `{ "keys": string[] }` (names only) |
+| GET | `/api/profile/{key}` | | `{ "key", "value" }` (the user pressed Show; 400 if missing) |
+| PUT | `/api/profile/{key}` | `{ "value" }` | `{ "keys" }` (keeps the sites the key is bound to; 400 for a bad key) |
+| DELETE | `/api/profile/{key}` | | `{ "keys" }` (400 if missing) |
 | GET | `/api/learned` | | `Learned[]` |
 | DELETE | `/api/learned/{key}` | | `{ "key" }` (404 if not remembered) |
 | GET | `/api/connection` | | `Connection` |
@@ -80,7 +84,12 @@ Usage         { days, by_task: UsageRow[], by_day: UsageRow[] }
 UsageRow      { key, label, runs, llm_calls, input_tokens, output_tokens, cost_usd, replay_steps, llm_steps }
                 // by_task: key = run_id, label = task; by_day: key = label = "YYYY-MM-DD"
 Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist: Allowlist, read_agent_logs, native_dialog,
-                upload_dirs: string[] }   // upload_dirs: as in config.toml (absolute or ~/); absent on PUT keeps them
+                upload_dirs: string[], approvals_mode: "ask"|"off", trusted_sites: string[],
+                agents: AgentAccess[], profile_keys: string[] }
+                // upload_dirs: as in config.toml (absolute or ~/); on PUT, upload_dirs, native_dialog,
+                // approvals_mode, trusted_sites and agents ({ id: access }) are optional (absent keeps them);
+                // profile_keys is read-only. The extension's Permissions page edits the same settings.
+AgentAccess   { id: "claude"|"codex"|"gemini"|"agy"|"cursor"|"other"|"run", label, access: "act"|"read"|"off" }
 Provider      { id, kind: "anthropic"|"openai"|"openrouter"|"ollama"|"gemini", base_url: string|null,
                 api_key: "env:NAME"|null, key_present }   // key_present: the env var is set (read-only)
                 // tiers.*: "auto" or "<provider id>/<model>"
@@ -119,6 +128,7 @@ Standard SSE (`event:` + one JSON `data:` line). Sent with the Bearer header, so
 | `attention_resolved` | `{ id }` |
 | `connection` | `Connection` |
 | `run_recap` | `Recap` (a task finished) |
+| `settings` | `{ approvals_mode: "ask"\|"off" }` (settings changed here, in the extension, or by a notice fix) |
 
 ## Live view (`GET /api/runs/current/screencast`)
 Same transport and auth as `/api/events` (Bearer header, `fetch` + stream parser). The server runs

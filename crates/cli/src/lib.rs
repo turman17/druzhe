@@ -15,6 +15,8 @@ pub mod fetchira;
 pub mod handover;
 pub mod mcp;
 pub mod overview;
+pub mod permissions;
+pub mod profile;
 pub mod record;
 pub mod run;
 pub mod service;

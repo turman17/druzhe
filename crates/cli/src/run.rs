@@ -676,11 +676,18 @@ async fn run_task(
             Err(e) => tracing::info!("fetchira: {e:#}; using the browser"),
         }
     }
-    let router = router(&svc.live_config(), &args, meter)?;
+    let config = svc.live_config();
+    let access = config.access(crate::config::STANDALONE);
+    if access == crate::config::Access::Off {
+        bail!("standalone runs are off in Druzhe's Permissions (Agents); turn them back on there");
+    }
+    let router = router(&config, &args, meter)?;
     let (vault, keys) = load_profile(&svc.paths)?;
     // The profile is re-read per run so edits apply without a daemon restart.
+    // Access, approvals and trusted sites are read again at every step.
     let guard = svc
         .guard(&args.allow)?
+        .live_policy(svc.live_policy(Some(crate::config::STANDALONE)))
         .vault(vault)
         .run(run_id, cancel)
         .handover(svc.handover_hook());

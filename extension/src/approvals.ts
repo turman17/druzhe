@@ -87,10 +87,11 @@ export function rememberFor(choice: Remember | undefined, approve: boolean): Rem
 export type IconName = "idle" | "active" | "attention";
 
 /** The toolbar icon and badge text for this many waiting approvals, human checks and attached tabs. Approvals win the count. */
-export function indicator(pending: number, attached: number, checks = 0): { icon: IconName; badge: string } {
+export function indicator(pending: number, attached: number, checks = 0, approvalsOff = false): { icon: IconName; badge: string } {
   if (pending > 0) return { icon: "attention", badge: String(pending) };
   if (checks > 0) return { icon: "attention", badge: "!" };
-  return { icon: attached > 0 ? "active" : "idle", badge: "" };
+  // Stays while the user's "Don't ask me" is on, so it is never forgotten.
+  return { icon: attached > 0 ? "active" : "idle", badge: approvalsOff ? "OFF" : "" };
 }
 
 /** Enter denies (the safe default); Cmd or Ctrl+Enter approves. */

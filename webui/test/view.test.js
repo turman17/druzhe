@@ -219,3 +219,18 @@ test('uploadDirError: absolute or ~/ folders, never the root or the home folder'
   for (const bad of ['', '  ', 'cv', './cv', '/', '//', '~', '~/']) assert.ok(v.uploadDirError(bad), bad);
   assert.deepEqual(Object.keys(v.settingsErrors({ providers: [], tiers: {}, upload_dirs: ['~/cv', '/'] })), ['upload:/']);
 });
+
+test('settingsPatch: Save sends only the permissions this page changed, so a stale page never undoes another change', () => {
+  const loaded = {
+    read_agent_logs: true, approvals_mode: 'ask', trusted_sites: ['a.test'], native_dialog: false, upload_dirs: [],
+    agents: [{ id: 'claude', label: 'Claude Code', access: 'act' }, { id: 'codex', label: 'Codex', access: 'act' }],
+    profile_keys: ['email'],
+  };
+  // Approvals were turned off in the extension since this page loaded; the user only edits usage.
+  const p = v.settingsPatch({ ...loaded, read_agent_logs: false }, loaded);
+  assert.deepEqual(p, { read_agent_logs: false });
+  const changed = v.settingsPatch({ ...loaded, approvals_mode: 'off', agents: [loaded.agents[0], { ...loaded.agents[1], access: 'read' }] }, loaded);
+  assert.equal(changed.approvals_mode, 'off');
+  assert.deepEqual(changed.agents, [{ id: 'codex', label: 'Codex', access: 'read' }]);
+  assert.ok(!('trusted_sites' in changed) && !('profile_keys' in changed));
+});

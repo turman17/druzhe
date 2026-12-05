@@ -7,6 +7,23 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A profile value on the wire: sent as a plain string, never shown by `Debug` (logs).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(s: &str) -> Self {
+        Self(s.into())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMsg {
@@ -181,6 +198,39 @@ pub enum RelayMsg {
         version: String,
         agents: Vec<AgentStatus>,
     },
+    /// Extension -> daemon: the options page asks for the Permissions settings.
+    SettingsGet,
+    /// Extension -> daemon: the user changed Permissions settings on the options page (fields
+    /// as in the dashboard's `/api/settings`; absent ones are kept). Answered by `Settings`.
+    SettingsPut {
+        settings: Value,
+    },
+    /// Daemon -> extension: the Permissions settings, after `SettingsGet`, any change (also
+    /// one made on the dashboard), or a failed change (`error`, the settings unchanged).
+    /// Profile key names only, never values.
+    Settings {
+        settings: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Extension -> daemon: the user pressed Show on a profile value.
+    ProfileShow {
+        key: String,
+    },
+    /// Daemon -> extension: the value the user asked to see (`ProfileShow`).
+    ProfileValue {
+        key: String,
+        value: Secret,
+    },
+    /// Extension -> daemon: the user set a profile value; answered by `Settings`.
+    ProfilePut {
+        key: String,
+        value: Secret,
+    },
+    /// Extension -> daemon: the user deleted a profile value; answered by `Settings`.
+    ProfileDelete {
+        key: String,
+    },
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
     Pong,
@@ -292,6 +342,23 @@ mod tests {
     }
 
     #[test]
+    fn profile_values_never_show_in_debug() {
+        for m in [
+            RelayMsg::ProfilePut {
+                key: "email".into(),
+                value: "me@x.test".into(),
+            },
+            RelayMsg::ProfileValue {
+                key: "email".into(),
+                value: "me@x.test".into(),
+            },
+        ] {
+            let d = format!("{m:?}");
+            assert!(!d.contains("me@x.test") && d.contains("email"), "{d}");
+        }
+    }
+
+    #[test]
     fn messages_round_trip() {
         rt(
             RelayMsg::Hello {
@@ -348,6 +415,53 @@ mod tests {
             json!({"type": "activate_tab", "tab_id": 8}),
         );
         rt(RelayMsg::StatusAsk, json!({"type": "status_ask"}));
+        rt(RelayMsg::SettingsGet, json!({"type": "settings_get"}));
+        rt(
+            RelayMsg::SettingsPut {
+                settings: json!({"approvals_mode": "off"}),
+            },
+            json!({"type": "settings_put", "settings": {"approvals_mode": "off"}}),
+        );
+        rt(
+            RelayMsg::Settings {
+                settings: json!({"approvals_mode": "ask", "profile_keys": ["email"]}),
+                error: None,
+            },
+            json!({"type": "settings", "settings": {"approvals_mode": "ask", "profile_keys": ["email"]}}),
+        );
+        rt(
+            RelayMsg::Settings {
+                settings: json!({}),
+                error: Some("trusted sites: bad origin pattern".into()),
+            },
+            json!({"type": "settings", "settings": {}, "error": "trusted sites: bad origin pattern"}),
+        );
+        rt(
+            RelayMsg::ProfileShow {
+                key: "email".into(),
+            },
+            json!({"type": "profile_show", "key": "email"}),
+        );
+        rt(
+            RelayMsg::ProfileValue {
+                key: "email".into(),
+                value: "me@x.test".into(),
+            },
+            json!({"type": "profile_value", "key": "email", "value": "me@x.test"}),
+        );
+        rt(
+            RelayMsg::ProfilePut {
+                key: "email".into(),
+                value: "me@x.test".into(),
+            },
+            json!({"type": "profile_put", "key": "email", "value": "me@x.test"}),
+        );
+        rt(
+            RelayMsg::ProfileDelete {
+                key: "email".into(),
+            },
+            json!({"type": "profile_delete", "key": "email"}),
+        );
         rt(
             RelayMsg::Status {
                 version: "0.3.0".into(),

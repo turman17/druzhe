@@ -42,5 +42,13 @@
   {"type": "cdp", "id": 1, "method": "Runtime.evaluate", "params": {"expression": "1+1"}},
   {"type": "cdp_result", "id": 1, "result": {"result": {"value": 2}}},
   {"type": "cdp_result", "id": 2, "error": {"code": -32000, "message": "nope"}},
-  {"type": "cdp_event", "tab_id": 7, "session_id": "S", "method": "Page.loadEventFired", "params": {"timestamp": 1.5}}
+  {"type": "cdp_event", "tab_id": 7, "session_id": "S", "method": "Page.loadEventFired", "params": {"timestamp": 1.5}},
+  {"type": "settings_get"},
+  {"type": "settings_put", "settings": {"approvals_mode": "off"}},
+  {"type": "settings", "settings": {"approvals_mode": "ask", "profile_keys": ["email"]}},
+  {"type": "settings", "settings": {}, "error": "trusted sites: bad origin pattern"},
+  {"type": "profile_show", "key": "email"},
+  {"type": "profile_value", "key": "email", "value": "me@x.test"},
+  {"type": "profile_put", "key": "email", "value": "me@x.test"},
+  {"type": "profile_delete", "key": "email"}
 ]

@@ -1,9 +1,10 @@
-/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults
-   and the folders uploads may read from.
+/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults,
+   the folders uploads may read from, and the permissions the extension's options page edits too:
+   approvals (trusted sites, "Don't ask me"), agent access and the profile values agents fill.
    The buttons the guard learned per site live on Approvals. */
 (function () {
   const { Button, Card, Field, Input, Select, Dot, Loading, ErrorLine, PageHead, useAsync } = window.BA.ui;
-  const { settingsErrors, uploadDirError } = window.BA.view;
+  const { settingsErrors, settingsPatch, uploadDirError } = window.BA.view;
 
   const KINDS = ['anthropic', 'openai', 'openrouter', 'ollama', 'gemini'];
   const TIERS = [
@@ -56,6 +57,103 @@
     );
   }
 
+  const OFF_WARNING = 'Druzhe will send payments, posts and forms without asking you. Anything it does is still logged.';
+  const ACCESS = [{ value: 'act', label: 'Can act' }, { value: 'read', label: 'Read only' }, { value: 'off', label: 'Off' }];
+
+  // approvals.mode and approvals.trusted_sites; turning approvals off takes a second, explicit click.
+  function ApprovalsCard({ draft, setDraft }) {
+    const [confirming, setConfirming] = React.useState(false);
+    const [next, setNext] = React.useState('');
+    const off = draft.approvals_mode === 'off';
+    const sites = draft.trusted_sites || [];
+    const add = () => { if (next.trim() && !sites.includes(next.trim())) setDraft({ ...draft, trusted_sites: sites.concat([next.trim()]) }); setNext(''); };
+    return (
+      <Card title="Approvals" meta="when and where Druzhe asks you">
+        <div className="ba-grid" style={{ gap: 12 }}>
+          <div style={{ fontSize: 'var(--fs-sm)' }}>{off ? 'Approvals are off: Druzhe sends without asking. Everything is still logged.' : 'Druzhe asks you before anything that sends data: forms, posts, payments.'}</div>
+          <Field label="Trusted sites" hint="Druzhe doesn't ask before sending from these sites to these sites; anything going elsewhere, or from another site's frame, is still asked. Still logged. Without http:// a site is trusted over https only.">
+            <div>
+              {sites.length === 0 ? <div className="ba-hint">None: Druzhe asks on every site.</div> : sites.map((d) => (
+                <div key={d} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' }}>
+                  <span className="mono">{d}</span>
+                  <Button size="sm" variant="ghost" aria-label={`Remove ${d}`} style={{ marginLeft: 'auto' }} onClick={() => setDraft({ ...draft, trusted_sites: sites.filter((x) => x !== d) })}>✕</Button>
+                </div>
+              ))}
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <Input mono value={next} placeholder="shop.example.com" aria-label="Trusted site" onChange={(e) => setNext(e.target.value)} />
+                <Button size="sm" onClick={add} disabled={!next.trim()}>Add site</Button>
+              </div>
+            </div>
+          </Field>
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 'var(--fs-sm)' }}>
+            <input type="checkbox" aria-label="Don't ask me (all sites)" checked={off || confirming}
+              onChange={(e) => (e.target.checked ? setConfirming(true) : (setConfirming(false), setDraft({ ...draft, approvals_mode: 'ask' })))} />
+            Don't ask me (all sites). Off by default. CAPTCHAs still come to you; agents still never see your profile values.
+          </label>
+          {confirming && !off && (
+            <div role="alertdialog" aria-label="Turn approvals off?" style={{ display: 'grid', gap: 8, padding: 12, border: '1px solid var(--warn)', borderRadius: 'var(--r-sm)' }}>
+              <div style={{ fontWeight: 600 }}>{OFF_WARNING}</div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <Button size="sm" onClick={() => setConfirming(false)}>Keep asking</Button>
+                <Button size="sm" variant="danger" onClick={() => { setConfirming(false); setDraft({ ...draft, approvals_mode: 'off' }); }}>Turn approvals off</Button>
+              </div>
+            </div>
+          )}
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 'var(--fs-sm)' }}>
+            <input type="checkbox" checked={draft.native_dialog === true} onChange={(e) => setDraft({ ...draft, native_dialog: e.target.checked })} />
+            Also ask in a system dialog. Off: approvals appear in the extension (side panel, popup and a Chrome notification) and on this dashboard; the system dialog only shows when neither is open.
+          </label>
+        </div>
+      </Card>
+    );
+  }
+
+  // [agents.<id>] access: Can act, Read only (look, read, navigate) or Off (every tool refused).
+  function AgentAccess({ agents, onChange }) {
+    return (
+      <Card title="Agents" meta="what each agent may do through Druzhe">
+        {(agents || []).map((a) => (
+          <div key={a.id} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' }}>
+            <span style={{ flex: 1 }}>{a.label}</span>
+            <Select value={a.access} options={ACCESS} aria-label={`${a.label} access`}
+              onChange={(e) => onChange(agents.map((x) => (x.id === a.id ? { ...x, access: e.target.value } : x)))} />
+          </div>
+        ))}
+        <div className="ba-hint">Read only: looks, reads and navigates; never clicks, types, uploads or runs flows. Off: every tool is refused, and the agent is told why.</div>
+        <div className="ba-hint" style={{ color: 'var(--warn)' }}>A convenience, not a lock: agents are told apart by the name they report, and an agent that can run commands on this computer can still use the druzhe command line.</div>
+      </Card>
+    );
+  }
+
+  // The profile (vault). Saved at once, not with the draft; a value is fetched only on Show.
+  function YourData({ api, keys, onKeys, toast }) {
+    const [shown, setShown] = React.useState({});
+    const [key, setKey] = React.useState('');
+    const [value, setValue] = React.useState('');
+    const act = async (work) => { try { onKeys((await work()).keys); } catch (e) { toast(e.message, 'danger'); } };
+    const show = async (k) => { try { const r = await api.profileShow(k); setShown({ ...shown, [k]: r.value }); } catch (e) { toast(e.message, 'danger'); } };
+    const hide = (k) => { const n = { ...shown }; delete n[k]; setShown(n); };
+    return (
+      <Card title="Your data" meta="agents only ever see {{profile.key}}; Druzhe fills the value in at the page">
+        {(keys || []).length === 0 ? <div className="ba-hint">Nothing saved yet.</div> : keys.map((k) => (
+          <div key={k} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' }}>
+            <span className="mono" style={{ width: '30%' }}>{k}</span>
+            <span className="mono" style={{ flex: 1, color: k in shown ? undefined : 'var(--text-lo)' }}>{k in shown ? shown[k] : '••••••'}</span>
+            {k in shown
+              ? <Button size="sm" variant="ghost" aria-label={`Hide ${k}`} onClick={() => hide(k)}>Hide</Button>
+              : <Button size="sm" variant="ghost" aria-label={`Show ${k}`} onClick={() => show(k)}>Show</Button>}
+            <Button size="sm" variant="ghost" aria-label={`Delete ${k}`} onClick={() => { hide(k); act(() => api.profileDelete(k)); }}>✕</Button>
+          </div>
+        ))}
+        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          <Input mono value={key} placeholder="key, e.g. phone" aria-label="Profile key" onChange={(e) => setKey(e.target.value)} />
+          <Input mono value={value} placeholder="value" aria-label="Profile value" onChange={(e) => setValue(e.target.value)} />
+          <Button size="sm" disabled={!key.trim()} onClick={() => { hide(key.trim()); act(() => api.profilePut(key.trim(), value)); setKey(''); setValue(''); }}>Save value</Button>
+        </div>
+      </Card>
+    );
+  }
+
   function Settings({ api, toast }) {
     const res = useAsync(() => api.settings(), [api]);
     const [draft, setDraft] = React.useState(null);
@@ -68,8 +166,11 @@
     const setProvider = (i, patch) => setDraft({ ...draft, providers: draft.providers.map((p, k) => (k === i ? { ...p, ...patch } : p)) });
     const save = async () => {
       setBusy(true);
-      const clean = { ...draft, allowlist: { ...draft.allowlist, default_origins: draft.allowlist.default_origins.filter(Boolean) } };
-      try { res.setData(await api.saveSettings(clean)); toast('settings saved'); } catch (e) { toast(e.message, 'danger'); }
+      const clean = settingsPatch({ ...draft, allowlist: { ...draft.allowlist, default_origins: draft.allowlist.default_origins.filter(Boolean) } }, res.data);
+      try {
+        res.setData(await api.saveSettings(clean));
+        toast('settings saved');
+      } catch (e) { toast(e.message, 'danger'); }
       setBusy(false);
     };
 
@@ -130,17 +231,17 @@
             </label>
           </Card>
 
-          <Card title="Approvals" meta="where Druzhe asks you">
-            <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 'var(--fs-sm)' }}>
-              <input type="checkbox" checked={draft.native_dialog === true} onChange={(e) => setDraft({ ...draft, native_dialog: e.target.checked })} />
-              Also ask in a system dialog. Off: approvals appear in the extension (side panel, popup and a Chrome notification) and on this dashboard; the system dialog only shows when neither is open.
-            </label>
-          </Card>
+          <ApprovalsCard draft={draft} setDraft={setDraft} />
+
+          <AgentAccess agents={draft.agents} onChange={(agents) => setDraft({ ...draft, agents })} />
+
+          <YourData api={api} keys={res.data.profile_keys} toast={toast}
+            onKeys={(profile_keys) => { res.setData({ ...res.data, profile_keys }); setDraft({ ...draft, profile_keys }); }} />
 
         </div>
       </div>
     );
   }
 
-  window.BA.pages = Object.assign(window.BA.pages || {}, { Settings, UploadFolders });
+  window.BA.pages = Object.assign(window.BA.pages || {}, { Settings, UploadFolders, ApprovalsCard, AgentAccess, YourData });
 })();

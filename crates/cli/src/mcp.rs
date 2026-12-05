@@ -458,8 +458,9 @@ impl Mcp {
         Ok(serde_json::from_value(r.data.unwrap_or(Value::Null))?)
     }
 
-    /// Runs a tool and appends its call line (tool, time, output size: never its arguments or
-    /// output) to `calls.jsonl`, for the dashboard's tasks and estimates.
+    /// Runs a tool, if the user's Permissions let this agent call it, and appends its call
+    /// line (tool, time, output size: never its arguments or output) to `calls.jsonl`, for
+    /// the dashboard's tasks and estimates.
     async fn logged(
         &self,
         tool: &str,
@@ -467,7 +468,17 @@ impl Mcp {
     ) -> Result<String, String> {
         let ts_ms = crate::now_ms();
         let started = std::time::Instant::now();
-        let r = to_tool(work.await);
+        let agent = crate::overview::agent_id(self.client.get().map(String::as_str));
+        let access = self.svc.live_config().access(agent);
+        let r = if crate::permissions::allows(access, tool) {
+            to_tool(work.await)
+        } else {
+            Err(crate::permissions::refused(
+                crate::config::agent_label(agent),
+                access,
+                tool,
+            ))
+        };
         let (Ok(text) | Err(text)) = &r;
         let line = crate::overview::CallLine {
             ts_ms,
@@ -2049,6 +2060,11 @@ mod tests {
                 "folder",
                 "setting",
                 "config",
+                "profile",
+                "permission",
+                "access",
+                "approval",
+                "trust",
             ] {
                 assert!(!n.contains(w), "tool {n} looks like a fix");
             }
@@ -2062,6 +2078,79 @@ mod tests {
         }
         drop(m);
         assert!(!dir.join("c").join("config.toml").exists());
+    }
+
+    fn set_access(m: &Mcp, id: &str, access: crate::config::Access) {
+        let mut c = m.svc.live_config();
+        c.agents.entry(id.into()).or_default().access = access;
+        m.svc.reload_config(c);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_agent_looks_but_never_acts() {
+        use crate::config::Access;
+        let (m, fake) = mcp("mcp-read-only", Decision::Approve).await;
+        let _ = m.client.set("codex-mcp-client".into());
+        set_access(&m, "codex", Access::Read);
+        let e = m
+            .act(Parameters(act("click", "e2", None)))
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("act refused: Codex is read only"), "{e}");
+        assert!(e.contains("Permissions"), "{e}");
+        let batch = BatchArgs {
+            steps: vec![act("click", "e2", None)],
+        };
+        assert!(m.batch(Parameters(batch)).await.is_err());
+        let run = FlowRunArgs {
+            name: "x".into(),
+            vars: BTreeMap::new(),
+        };
+        assert!(
+            m.flow_run(Parameters(run))
+                .await
+                .unwrap_err()
+                .contains("read only")
+        );
+        assert!(lock(&fake.acts).is_empty());
+        m.snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+        m.read(Parameters(ReadArgs::default())).await.unwrap();
+        // Another agent's row does not apply to this one.
+        set_access(&m, "claude", Access::Off);
+        m.snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agent_turned_off_gets_every_tool_refused() {
+        use crate::config::Access;
+        let (m, fake) = mcp("mcp-off", Decision::Approve).await;
+        let _ = m.client.set("claude-code".into());
+        set_access(&m, "claude", Access::Off);
+        let e = m
+            .snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("Druzhe is off for Claude Code"), "{e}");
+        assert!(m.tabs().await.is_err());
+        assert_eq!(fake.snapshots.load(Ordering::SeqCst), 0);
+        set_access(&m, "claude", Access::Act);
+        m.snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_client_follows_other_agents() {
+        use crate::config::Access;
+        let (m, _) = mcp("mcp-other", Decision::Approve).await;
+        let _ = m.client.set("brand-new-host".into());
+        set_access(&m, "other", Access::Off);
+        let e = m.tabs().await.unwrap_err();
+        assert!(e.starts_with("Druzhe is off for Other agents"), "{e}");
     }
 
     #[test]

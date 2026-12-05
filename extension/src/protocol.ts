@@ -70,6 +70,15 @@ export type RelayMsg =
   | { type: "stop" }
   | { type: "status_ask" }
   | { type: "status"; version: string; agents: AgentStatus[] }
+  | { type: "settings_get" }
+  /** Fields as in the dashboard's settings; absent ones are kept. */
+  | { type: "settings_put"; settings: Record<string, unknown> }
+  /** The Permissions settings (see permissions.ts); `error` when a change was refused. */
+  | { type: "settings"; settings: Record<string, unknown>; error?: string }
+  | { type: "profile_show"; key: string }
+  | { type: "profile_value"; key: string; value: string }
+  | { type: "profile_put"; key: string; value: string }
+  | { type: "profile_delete"; key: string }
   | { type: "ping" }
   | { type: "pong" }
   | { type: "detach"; tab_id?: number }
@@ -283,6 +292,22 @@ export function parseObj(value: unknown): RelayMsg {
       return { type: "status_ask" };
     case "status":
       return { type: "status", version: str(o, "version"), agents: Array.isArray(o.agents) ? o.agents.map(agent) : fail("agents must be an array") };
+    case "settings_get":
+      return { type: "settings_get" };
+    case "settings_put":
+      return { type: "settings_put", settings: obj(o.settings, "settings must be an object") };
+    case "settings": {
+      const error = optStr(o, "error");
+      return { type: "settings", settings: obj(o.settings, "settings must be an object"), ...(error !== undefined && { error }) };
+    }
+    case "profile_show":
+      return { type: "profile_show", key: str(o, "key") };
+    case "profile_value":
+      return { type: "profile_value", key: str(o, "key"), value: str(o, "value") };
+    case "profile_put":
+      return { type: "profile_put", key: str(o, "key"), value: str(o, "value") };
+    case "profile_delete":
+      return { type: "profile_delete", key: str(o, "key") };
     case "ping":
       return { type: "ping" };
     case "pong":

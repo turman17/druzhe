@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
+use bagent_core::relay::RelayMsg;
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, Element, FILES_NOT_ATTACHED, Flow, Hold, Postcondition,
     Snapshot, SnapshotOpts, Target, UPLOAD_REFUSED, upload_file,
@@ -17,8 +18,8 @@ use bagent_core::{
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
     AuditLog, CaptchaKind, EffectsMemory, Guard, Guarded, Handover, NativeDialogConfirm,
-    OriginAllowlist, ToolTiming, TtyConfirm, Vault, VaultGrants, detect_captcha,
-    irreversible_reason, wrap_untrusted,
+    OriginAllowlist, Policy, ToolTiming, TrustedSites, TtyConfirm, Vault, VaultGrants,
+    detect_captcha, irreversible_reason, wrap_untrusted,
 };
 use bagent_page::{CdpBrowser, UploadDirs};
 use bagent_relay::{ExtRelay, RelayConfig};
@@ -428,12 +429,16 @@ pub struct Service {
     /// The config the process started with; Chrome mode and timeouts need a restart.
     pub config: Config,
     /// The config as last saved from the dashboard (see `reload_config`).
-    live_config: std::sync::RwLock<Config>,
+    live_config: Arc<std::sync::RwLock<Config>>,
+    /// Held by every read-modify-write of config.toml (and profile.toml), so two writers
+    /// never lose each other's change.
+    config_write: Mutex<()>,
     /// `live_config`'s upload folders, which every attached page reads at upload time.
     upload_dirs: UploadDirs,
     store: FlowStore,
     audit: Arc<AuditLog>,
-    vault: Arc<Vault>,
+    /// The profile, read again whenever the user edits it.
+    vault: std::sync::RwLock<Arc<Vault>>,
     confirm: Arc<dyn Confirm>,
     /// The extension, once its native host links in over the socket.
     relay: Arc<ExtRelay>,
@@ -502,13 +507,14 @@ impl Service {
         audit.observe(move |e| a.step(e, ext_tab(&c)));
         Self {
             paths: p.paths,
-            live_config: std::sync::RwLock::new(p.config.clone()),
+            live_config: Arc::new(std::sync::RwLock::new(p.config.clone())),
+            config_write: Mutex::default(),
             upload_dirs: Arc::new(std::sync::RwLock::new(p.config.guard.upload_dirs())),
             config: p.config,
             store: p.store,
             attention: Arc::new(Attention::new(relay.clone(), audit.clone())),
             audit,
-            vault: Arc::new(p.vault),
+            vault: std::sync::RwLock::new(Arc::new(p.vault)),
             confirm: p.confirm,
             relay,
             conn: conn.clone(),
@@ -620,7 +626,110 @@ impl Service {
 
     /// The `{{profile.<key>}}` names `profile.toml` defines. Names only, never values.
     pub fn profile_keys(&self) -> Vec<String> {
-        self.vault.keys()
+        self.vault().keys()
+    }
+
+    fn vault(&self) -> Arc<Vault> {
+        self.vault
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reads the profile file again after the user edited it; a missing file is no profile.
+    fn reload_vault(&self) -> Result<()> {
+        let path = self.paths.profile();
+        let vault = if path.exists() {
+            Vault::load(&path)?
+        } else {
+            Vault::empty()
+        };
+        *self.vault.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(vault);
+        Ok(())
+    }
+
+    /// The Permissions settings and the profile's key names, for the extension's options page.
+    pub fn permissions(&self) -> Value {
+        crate::permissions::view(&self.live_config(), &self.profile_keys())
+    }
+
+    /// The options page's change: saved to config.toml and applied at once, like the
+    /// dashboard's settings. Only the extension (over the relay) and the dashboard reach this.
+    pub fn put_permissions(&self, patch: Value) -> Result<()> {
+        let patch: crate::permissions::Patch = serde_json::from_value(patch)?;
+        let _w = self.config_write();
+        let path = self.paths.config_file();
+        let mut c = if path.exists() {
+            Config::load(&path)?
+        } else {
+            self.live_config()
+        };
+        crate::permissions::apply(&mut c, patch, &self.paths.own_dirs())?;
+        crate::ui::settings::save(&path, &c)?;
+        self.reload_config(c);
+        Ok(())
+    }
+
+    /// A profile value, for the user who pressed Show (never an agent).
+    pub fn profile_value(&self, key: &str) -> Result<String> {
+        crate::profile::value(&self.paths.profile(), key)
+    }
+
+    /// Sets a profile value for the user and applies it to the next action.
+    pub fn set_profile(&self, key: &str, value: &str) -> Result<()> {
+        let _w = self.config_write();
+        crate::profile::set(&self.paths.profile(), key, value)?;
+        self.reload_vault()?;
+        self.push_permissions(None);
+        Ok(())
+    }
+
+    /// Deletes a profile value for the user.
+    pub fn delete_profile(&self, key: &str) -> Result<()> {
+        let _w = self.config_write();
+        crate::profile::delete(&self.paths.profile(), key)?;
+        self.reload_vault()?;
+        self.push_permissions(None);
+        Ok(())
+    }
+
+    /// Tells the extension the current settings (and why a change failed, if one did).
+    fn push_permissions(&self, error: Option<String>) {
+        self.relay.reply(RelayMsg::Settings {
+            settings: self.permissions(),
+            error,
+        });
+    }
+
+    /// The options page's settings and profile requests, from the relay.
+    fn on_options_page(&self, m: RelayMsg) {
+        let failed = |e: anyhow::Error| Some(format!("{e:#}"));
+        match m {
+            RelayMsg::SettingsGet => self.push_permissions(None),
+            RelayMsg::SettingsPut { settings } => {
+                if let Err(e) = self.put_permissions(settings) {
+                    self.push_permissions(failed(e));
+                }
+            }
+            RelayMsg::ProfileShow { key } => match self.profile_value(&key) {
+                Ok(value) => self.relay.reply(RelayMsg::ProfileValue {
+                    key,
+                    value: bagent_core::relay::Secret(value),
+                }),
+                Err(e) => self.push_permissions(failed(e)),
+            },
+            RelayMsg::ProfilePut { key, value } => {
+                if let Err(e) = self.set_profile(&key, &value.0) {
+                    self.push_permissions(failed(e));
+                }
+            }
+            RelayMsg::ProfileDelete { key } => {
+                if let Err(e) = self.delete_profile(&key) {
+                    self.push_permissions(failed(e));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Reported by `status`, so `druzhe mcp` knows whether it may replace this process, and
@@ -1419,6 +1528,46 @@ impl Service {
             .clone()
     }
 
+    /// Hold while reading, changing and saving config.toml or profile.toml.
+    pub fn config_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.config_write)
+    }
+
+    /// The approval policy a guard reads at every action, from the live config: approvals
+    /// mode, trusted sites and, for `agent`, its access. A trusted-sites list that no longer
+    /// parses trusts nothing.
+    pub fn live_policy(
+        &self,
+        agent: Option<&'static str>,
+    ) -> Arc<dyn Fn() -> Policy + Send + Sync> {
+        let config = self.live_config.clone();
+        Arc::new(move || {
+            let c = config.read().unwrap_or_else(PoisonError::into_inner);
+            let mut p = Policy {
+                approvals_off: c.approvals.mode == crate::config::ApprovalMode::Off,
+                trusted: TrustedSites::new(&c.approvals.trusted_sites).unwrap_or_default(),
+                ..Policy::default()
+            };
+            match agent.map(|a| (a, c.access(a))) {
+                Some((a, crate::config::Access::Read)) => {
+                    p.read_only = Some(format!(
+                        "read only: {} may look, read and navigate but not act on a page \
+                         (Druzhe's Permissions, Agents)",
+                        crate::config::agent_label(a)
+                    ));
+                }
+                Some((a, crate::config::Access::Off)) => {
+                    p.refuse_all = Some(format!(
+                        "{} is off in Druzhe's Permissions (Agents); turn it back on there",
+                        crate::config::agent_label(a)
+                    ));
+                }
+                _ => {}
+            }
+            p
+        })
+    }
+
     /// Applies a config the dashboard saved, without a restart.
     pub fn reload_config(&self, config: Config) {
         if let Some(hub) = &self.hub {
@@ -1433,14 +1582,22 @@ impl Service {
             .live_config
             .write()
             .unwrap_or_else(PoisonError::into_inner) = config;
+        // The options page, the toolbar badge and the dashboard's banner follow changes
+        // made anywhere.
+        self.push_permissions(None);
+        self.activity
+            .settings(json!({"approvals_mode": self.live_config().approvals.mode}));
     }
 
     /// The guard rules every client shares. `allow` overrides the config allowlist when
     /// non-empty.
     pub fn guard(&self, allow: &[String]) -> Result<Guard> {
+        // A bad list fails here, closed; the live policy then trusts nothing.
+        TrustedSites::new(&self.live_config().approvals.trusted_sites)?;
         Ok(Guard::new(self.confirm.clone())
             .allowlist(self.allowlist(allow)?)
-            .vault(self.vault.clone())
+            .live_policy(self.live_policy(None))
+            .vault(self.vault())
             .grants(self.grants.clone())
             .effects(self.learned.clone())
             .audit(self.audit.clone())
@@ -1823,6 +1980,7 @@ impl Service {
     /// Adds `pattern` to `guard.allowlist` in config.toml (saved like the dashboard's
     /// settings), applies it, and writes an audit line.
     fn allow_site(&self, pattern: &str) -> Result<()> {
+        let _w = self.config_write();
         let path = self.paths.config_file();
         let mut c = if path.exists() {
             Config::load(&path)?
@@ -1859,6 +2017,7 @@ impl Service {
                 offered.display()
             );
         }
+        let _w = self.config_write();
         let path = self.paths.config_file();
         let mut c = if path.exists() {
             Config::load(&path)?
@@ -1977,7 +2136,7 @@ impl Service {
                             tracing::warn!("notice decline: {e:#}");
                         }
                     }
-                    _ => {}
+                    m => svc.on_options_page(m),
                 }
             }
         });
@@ -3555,6 +3714,176 @@ mod tests {
 
     fn hello() -> Value {
         json!({"type": "hello", "ext_version": "0.4.0"})
+    }
+
+    #[tokio::test]
+    async fn the_options_page_reads_and_changes_permissions_over_the_relay() {
+        let (s, _, paths, tx, mut rx) = linked("options-page", &[], hello()).await;
+        let s = Arc::new(s);
+        let _workers = s.start_workers();
+        tx.send(json!({"type": "settings_get"})).unwrap();
+        let m = next_of(&mut rx, "settings").await;
+        assert_eq!(m["settings"]["approvals_mode"], "ask");
+        assert_eq!(m["settings"]["profile_keys"], json!(["email"]));
+        assert!(!m.to_string().contains("me@x.test"), "{m}");
+
+        tx.send(json!({"type": "settings_put", "settings": {
+            "approvals_mode": "off", "trusted_sites": ["shop.test"],
+            "agents": [{"id": "codex", "access": "read"}]}}))
+            .unwrap();
+        let m = next_of(&mut rx, "settings").await;
+        assert_eq!(m["settings"]["approvals_mode"], "off");
+        assert!(m.get("error").is_none(), "{m}");
+        let saved = Config::load(&paths.config_file()).unwrap();
+        assert_eq!(saved.approvals.mode, crate::config::ApprovalMode::Off);
+        assert_eq!(saved.approvals.trusted_sites, ["shop.test"]);
+        assert_eq!(saved.access("codex"), crate::config::Access::Read);
+        assert_eq!(s.live_config(), saved);
+
+        // A bad change is refused whole, and says why.
+        tx.send(json!({"type": "settings_put", "settings": {
+            "approvals_mode": "ask", "trusted_sites": ["bad/site"]}}))
+            .unwrap();
+        let m = next_of(&mut rx, "settings").await;
+        assert!(
+            m["error"].as_str().unwrap().contains("trusted sites"),
+            "{m}"
+        );
+        assert_eq!(m["settings"]["approvals_mode"], "off");
+
+        // Profile: set, show, delete; the guard and the agent's key list follow.
+        tx.send(json!({"type": "profile_put", "key": "phone", "value": "+380 1"}))
+            .unwrap();
+        let m = next_of(&mut rx, "settings").await;
+        assert_eq!(m["settings"]["profile_keys"], json!(["phone"]));
+        assert!(!m.to_string().contains("+380"), "{m}");
+        assert_eq!(s.profile_keys(), ["phone"]);
+        assert_eq!(
+            Vault::load(&paths.profile()).unwrap().keys(),
+            ["phone"],
+            "written to the vault file"
+        );
+        tx.send(json!({"type": "profile_show", "key": "phone"}))
+            .unwrap();
+        let m = next_of(&mut rx, "profile_value").await;
+        assert_eq!(m["value"], "+380 1");
+        tx.send(json!({"type": "profile_delete", "key": "phone"}))
+            .unwrap();
+        let m = next_of(&mut rx, "settings").await;
+        assert_eq!(m["settings"]["profile_keys"], json!([]));
+
+        // A change made elsewhere (the dashboard) reaches the extension too.
+        let mut c = s.live_config();
+        c.approvals.mode = crate::config::ApprovalMode::Ask;
+        s.reload_config(c);
+        let m = next_of(&mut rx, "settings").await;
+        assert_eq!(m["settings"]["approvals_mode"], "ask");
+    }
+
+    #[test]
+    fn the_socket_api_has_no_way_to_settings_or_profile_values() {
+        for action in [
+            "settings_get",
+            "settings_put",
+            "settings",
+            "permissions",
+            "put_permissions",
+            "profile_show",
+            "profile_value",
+            "profile_put",
+            "profile_delete",
+            "set_profile",
+            "reload_config",
+        ] {
+            let r = serde_json::from_value::<Request>(json!({
+                "id": "1", "action": action, "key": "email", "value": "x",
+                "settings": {"approvals_mode": "off"}
+            }));
+            assert!(r.is_err(), "{action} is a socket command");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trusted_site_and_approvals_off_act_through_the_service_guard() {
+        let confirm = Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0)));
+        let (s, fake, paths) = svc_asking("guard-trust-act", confirm.clone()).await;
+        *lock(&fake.sends_to) = Some("https://shop.test/orders".into());
+        let mut c = s.live_config();
+        c.approvals.trusted_sites = vec!["shop.test".into()];
+        s.reload_config(c);
+        let g = s.guard(&[]).unwrap().wrap(fake.clone(), "act:trust");
+        let submit = Action::Click {
+            target: Ref(2).into(),
+        };
+        g.act(&submit).await.unwrap();
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 0);
+        let last = audit_lines(&paths.audit_log()).pop().unwrap();
+        assert_eq!(last["decision"], "approved");
+        assert!(
+            last["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("sent without asking (trusted site)"),
+            "{last}"
+        );
+        // Elsewhere: asked (and denied here).
+        *lock(&fake.sends_to) = Some("https://evil.test/collect".into());
+        assert!(g.act(&submit).await.is_err());
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 1);
+        // Approvals off applies to the same guard's next action, without a restart.
+        let mut c = s.live_config();
+        c.approvals.trusted_sites.clear();
+        c.approvals.mode = crate::config::ApprovalMode::Off;
+        s.reload_config(c);
+        g.act(&submit).await.unwrap();
+        assert_eq!(confirm.1.load(Ordering::SeqCst), 1);
+        let last = audit_lines(&paths.audit_log()).pop().unwrap();
+        assert!(
+            last["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("sent without asking (approvals off)"),
+            "{last}"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_access_is_read_at_each_step() {
+        let (s, _, _) = svc("run-access", Decision::Approve).await;
+        let policy = s.live_policy(Some(crate::config::STANDALONE));
+        assert!(policy().read_only.is_none() && policy().refuse_all.is_none());
+        let mut c = s.live_config();
+        c.agents.entry("run".into()).or_default().access = crate::config::Access::Read;
+        s.reload_config(c.clone());
+        assert!(
+            policy()
+                .read_only
+                .unwrap()
+                .starts_with("read only: Standalone runs")
+        );
+        c.agents.entry("run".into()).or_default().access = crate::config::Access::Off;
+        s.reload_config(c);
+        assert!(
+            policy()
+                .refuse_all
+                .unwrap()
+                .contains("off in Druzhe's Permissions")
+        );
+        assert!(
+            s.live_policy(None)().refuse_all.is_none(),
+            "MCP hosts are gated per tool"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_sites_and_approvals_off_reach_the_guard() {
+        let (s, _, _) = svc("guard-trust", Decision::Deny).await;
+        let g = s.guard(&[]).unwrap();
+        drop(g);
+        let mut c = s.live_config();
+        c.approvals.trusted_sites = vec!["bad/site".into()];
+        s.reload_config(c);
+        assert!(s.guard(&[]).is_err(), "a bad trusted site fails closed");
     }
 
     fn navigate(url: &str) -> Value {

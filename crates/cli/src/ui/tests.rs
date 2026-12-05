@@ -808,6 +808,91 @@ async fn overview_counts_mcp_calls_and_the_toggle_is_a_setting() {
     );
 }
 
+#[tokio::test]
+async fn permissions_are_settings_and_the_profile_is_edited_by_key() {
+    let e = env("ui-permissions").await;
+    let mut body = get_ok(&e.app, "/api/settings").await;
+    assert_eq!(body["approvals_mode"], "ask");
+    assert_eq!(body["agents"].as_array().unwrap().len(), 7);
+    body["approvals_mode"] = json!("off");
+    body["trusted_sites"] = json!(["shop.test"]);
+    body["agents"][1]["access"] = json!("read");
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body.clone())).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            v["approvals_mode"].as_str(),
+            v["agents"][1]["access"].as_str()
+        ),
+        (Some("off"), Some("read"))
+    );
+    let c = e.ui.svc.live_config();
+    assert_eq!(c.approvals.mode, crate::config::ApprovalMode::Off);
+    assert_eq!(c.access("codex"), crate::config::Access::Read);
+    body["trusted_sites"] = json!(["https://*.bad"]);
+    let (code, _) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // A dashboard page loaded before approvals were turned off elsewhere saves only what
+    // it changed: its stale "ask" is not sent, so approvals stay off.
+    let stale = get_ok(&e.app, "/api/settings").await;
+    e.ui.svc
+        .put_permissions(json!({"approvals_mode": "ask"}))
+        .unwrap();
+    e.ui.svc
+        .put_permissions(json!({"approvals_mode": "off"}))
+        .unwrap();
+    let mut save = stale.clone();
+    for k in [
+        "approvals_mode",
+        "trusted_sites",
+        "agents",
+        "native_dialog",
+        "upload_dirs",
+    ] {
+        save.as_object_mut().unwrap().remove(k);
+    }
+    save["read_agent_logs"] = json!(false);
+    let (code, v) = call(&e.app, "PUT", "/api/settings", Some(save)).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["approvals_mode"], "off");
+
+    // Values only one at a time, by key; the lists carry names.
+    let (code, v) = call(
+        &e.app,
+        "PUT",
+        "/api/profile/phone",
+        Some(json!({"value": "+380 1"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["keys"].as_array().unwrap().contains(&json!("phone")));
+    assert!(!v.to_string().contains("+380"));
+    assert!(
+        !get_ok(&e.app, "/api/settings")
+            .await
+            .to_string()
+            .contains("+380")
+    );
+    assert_eq!(
+        get_ok(&e.app, "/api/profile/phone").await["value"],
+        "+380 1"
+    );
+    assert!(e.ui.svc.profile_keys().contains(&"phone".to_string()));
+    let (code, _) = call(&e.app, "DELETE", "/api/profile/phone", None).await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = call(&e.app, "GET", "/api/profile/phone", None).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = call(
+        &e.app,
+        "PUT",
+        "/api/profile/a%20b",
+        Some(json!({"value": "x"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
 fn press_tab(id: &str) -> crate::api::Request {
     serde_json::from_value(json!({"id": id, "action": "act",
         "step": {"action": "press", "key": "Tab"}}))

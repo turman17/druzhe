@@ -199,6 +199,10 @@
       overview: (period) => request('GET', '/api/overview' + query({ period })),
       settings: () => request('GET', '/api/settings'),
       saveSettings: (s) => request('PUT', '/api/settings', s),
+      // The profile: key names come with the settings; a value only when the user presses Show.
+      profileShow: (key) => request('GET', `/api/profile/${seg(key)}`),
+      profilePut: (key, value) => request('PUT', `/api/profile/${seg(key)}`, { value }),
+      profileDelete: (key) => request('DELETE', `/api/profile/${seg(key)}`),
       learned: () => request('GET', '/api/learned'),
       forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
       attention: () => request('GET', '/api/attention'),

@@ -46,6 +46,9 @@ Open source (Apache-2.0): https://github.com/turman17/druzhe
 | `notifications` | Tell you when an approval or a human check needs you. |
 | `sidePanel` | Show the live run, approvals, Stop and Take over next to the page. |
 
+The Permissions page is the extension's options page (`options_ui`), which needs no permission of
+its own; its settings live in the Druzhe program, not in Chrome.
+
 **Single purpose**: let the user's local Druzhe agent see and act in the browser tabs the user
 allows, with the user's approval for irreversible actions.
 
