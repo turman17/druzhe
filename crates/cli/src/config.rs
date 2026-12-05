@@ -235,6 +235,14 @@ impl Default for UsageConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApprovalsConfig {
+    /// Also show approvals in a native dialog (macOS/Linux) while the extension or the
+    /// dashboard can answer them. Off, the dialog only appears when nothing else can.
+    pub native_dialog: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
@@ -275,6 +283,7 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     pub tiers: Tiers,
     pub usage: UsageConfig,
+    pub approvals: ApprovalsConfig,
 }
 
 impl Config {

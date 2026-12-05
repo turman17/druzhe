@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ pub struct ConfirmHub {
 struct Inner {
     timeout: Duration,
     fallbacks: Vec<Arc<dyn Confirm>>,
+    /// Ask the fallbacks (the native dialog) even while the extension or dashboard can answer.
+    native_dialog: AtomicBool,
     next_id: AtomicU64,
     /// Questions waiting for an answer, by id.
     open: Mutex<HashMap<u64, Open>>,
@@ -86,6 +88,7 @@ impl ConfirmHub {
             inner: Arc::new(Inner {
                 timeout,
                 fallbacks,
+                native_dialog: AtomicBool::new(false),
                 next_id: AtomicU64::new(1),
                 open: Mutex::default(),
                 subscribers: Mutex::default(),
@@ -93,6 +96,12 @@ impl ConfirmHub {
                 answers: Mutex::default(),
             }),
         })
+    }
+
+    /// Off (the default), the native dialog only asks when nobody else can: no extension
+    /// popup and no dashboard. On, it asks next to them, as `[approvals] native_dialog`.
+    pub fn set_native_dialog(&self, on: bool) {
+        self.inner.native_dialog.store(on, Ordering::Relaxed);
     }
 
     /// Every question from now on arrives here until the receiver is dropped.
@@ -214,6 +223,9 @@ impl Confirm for ConfirmHub {
 
         let asked = Instant::now();
         let fallbacks = async {
+            if listeners && !hub.native_dialog.load(Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
             match ask_fallbacks(&hub.fallbacks, req).await {
                 Some(d) => Some(d),
                 // Nobody else to ask either: deny now, never act without a human.
@@ -295,7 +307,6 @@ mod tests {
     use bagent_core::Error;
     use bagent_relay::RelayConfig;
     use serde_json::{Value, json};
-    use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     fn req() -> ConfirmRequest {
@@ -418,6 +429,7 @@ mod tests {
         let dialog = Waiting::default();
         let killed = dialog.0.clone();
         let h = hub(vec![Arc::new(dialog)]);
+        h.set_native_dialog(true);
         let (mut dash, mut mcp) = (h.subscribe(), h.subscribe());
         let asked = ask(&h);
         let (a, b) = (dash.recv().await.unwrap(), mcp.recv().await.unwrap());
@@ -437,8 +449,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_someone_listening_the_dialog_is_not_shown_by_default() {
+        let dialog = Waiting::default();
+        let asked_dialog = dialog.0.clone();
+        let h = hub(vec![Arc::new(dialog)]);
+        let mut dash = h.subscribe();
+        let asked = ask(&h);
+        let t = dash.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(t.respond(Decision::Approve));
+        assert_eq!(asked.await.unwrap(), Decision::Approve);
+        assert!(
+            !asked_dialog.load(Ordering::SeqCst),
+            "the native dialog was opened next to a listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_nobody_listening_the_dialog_still_asks() {
+        let h = hub(vec![Arc::new(Always(Decision::Approve))]);
+        assert_eq!(ask(&h).await.unwrap(), Decision::Approve);
+    }
+
+    #[tokio::test]
     async fn a_dialog_answer_withdraws_the_tickets() {
         let h = hub(vec![Arc::new(Failing), Arc::new(Always(Decision::Deny))]);
+        h.set_native_dialog(true);
         let mut dash = h.subscribe();
         let asked = ask(&h);
         let t = dash.recv().await.unwrap();
@@ -562,7 +598,8 @@ mod tests {
         w.write_all(yes.as_bytes()).await.unwrap();
         assert_eq!(asked.await.unwrap(), Decision::Approve);
         assert!(t.is_withdrawn());
-        assert!(killed.load(Ordering::SeqCst));
+        // The popup could answer, so the native dialog was never opened.
+        assert!(!killed.load(Ordering::SeqCst));
         assert_eq!(recv().await, json!({"type": "confirm_cancel", "id": t.id}));
 
         // Answered on the dashboard: the popup's copy is cancelled.

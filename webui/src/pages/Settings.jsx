@@ -101,6 +101,13 @@
             </label>
           </Card>
 
+          <Card title="Approvals" meta="where Druzhe asks you">
+            <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 'var(--fs-sm)' }}>
+              <input type="checkbox" checked={draft.native_dialog === true} onChange={(e) => setDraft({ ...draft, native_dialog: e.target.checked })} />
+              Also ask in a system dialog. Off: approvals appear in the extension (side panel, popup and a Chrome notification) and on this dashboard; the system dialog only shows when neither is open.
+            </label>
+          </Card>
+
         </div>
       </div>
     );

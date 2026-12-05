@@ -4,6 +4,11 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Changed
+- Approvals appear in the extension (popup, side panel, Chrome notification) and on the dashboard
+  only. The system dialog shows only when neither can answer; "Also ask in a system dialog" in
+  Settings (`[approvals] native_dialog = true`) brings it back next to them.
+
 ## [0.1.0] - 2026-12-04
 
 The first public release: Druzhe's own name, look and installer.

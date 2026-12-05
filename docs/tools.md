@@ -8,8 +8,10 @@ freely next time. One that sent data to the site keeps asking, and the question 
 time. You can also tick "Always allow on this site" or "Always ask"; Settings lists what it remembers.
 
 Before anything irreversible (publish, submit, send, pay, delete) Druzhe asks you. The Druzhe icon turns
-amber and the popup shows what it wants to do. You can also answer on the dashboard, in Claude, or in the
-macOS dialog. The first answer counts and the others close. To watch a run that Claude drives, run
+amber, the popup shows what it wants to do and Chrome shows a notification. You can also answer on the
+dashboard or in Claude. The first answer counts and the others close. A system dialog appears only when
+neither the extension nor the dashboard can answer; to always get it as well, tick "Also ask in a
+system dialog" in the dashboard's Settings (or set `[approvals] native_dialog = true` in config.toml). To watch a run that Claude drives, run
 `druzhe ui` while the session is open: the dashboard comes from that session (live view, steps, approvals).
 
 ## Tools
@@ -45,6 +47,8 @@ ref", so take a new snapshot.
 
 When an action needs your confirmation, it goes to the first channel that can answer: the dashboard
 queue or **MCP elicitation** if the host supports it, then the native OS dialog, then the terminal.
+The native dialog and the terminal are skipped while the extension or the dashboard is there to ask,
+unless `[approvals] native_dialog = true`.
 Only Claude Code is verified to support elicitation. A host that doesn't, or one that uses protocol
 `2026-07-28` (which drops server-initiated requests), falls through to the next channel. If nobody
 answers within `confirm_timeout_secs` (default 300), the action is denied.

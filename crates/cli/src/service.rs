@@ -515,6 +515,7 @@ impl Service {
         };
         let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
         let hub = ConfirmHub::new(timeout, fallbacks(timeout));
+        hub.set_native_dialog(config.approvals.native_dialog);
         hub.log_answers(paths.answers_log());
         let mut svc = Self::from_parts(Parts {
             paths,
@@ -1346,6 +1347,9 @@ impl Service {
 
     /// Applies a config the dashboard saved, without a restart.
     pub fn reload_config(&self, config: Config) {
+        if let Some(hub) = &self.hub {
+            hub.set_native_dialog(config.approvals.native_dialog);
+        }
         *self
             .live_config
             .write()
