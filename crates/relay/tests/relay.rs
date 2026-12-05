@@ -849,3 +849,43 @@ async fn side_panel_controls_come_in_and_run_steps_go_out() {
     assert_eq!(m["type"], "run_step", "{m}");
     assert_eq!(m["summary"], "Clicking Publish");
 }
+
+#[tokio::test]
+async fn file_access_comes_with_hello_and_on_change() {
+    let r = relay();
+    assert_eq!(r.file_access(), None);
+    let (mut ext, _task) = link(&r);
+    ext.send(json!({"type": "hello", "ext_version": "0.4.0", "file_access": false}))
+        .await;
+    assert_eq!(ext.recv().await.unwrap()["type"], "welcome");
+    eventually("file_access not set", || r.file_access() == Some(false)).await;
+    ext.send(json!({"type": "file_access", "allowed": true}))
+        .await;
+    eventually("file_access not updated", || r.file_access() == Some(true)).await;
+}
+
+#[tokio::test]
+async fn a_fix_comes_in_only_for_an_open_attention() {
+    let r = relay();
+    let mut controls = r.controls();
+    let mut ext = connected(&r).await;
+    r.attention(attention(5));
+    ext.recv_cmd().await.unwrap();
+    // A finished or made-up id is dropped.
+    ext.send(json!({"type": "attention_fix", "id": 99})).await;
+    ext.send(json!({"type": "attention_decline", "id": 98}))
+        .await;
+    ext.send(json!({"type": "attention_fix", "id": 5})).await;
+    ext.send(json!({"type": "attention_decline", "id": 5}))
+        .await;
+    for want in [
+        RelayMsg::AttentionFix { id: 5 },
+        RelayMsg::AttentionDecline { id: 5 },
+    ] {
+        let got = tokio::time::timeout(Duration::from_secs(5), controls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, want);
+    }
+}

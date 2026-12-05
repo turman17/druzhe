@@ -11,7 +11,13 @@ Before anything irreversible (publish, submit, send, pay, delete) Druzhe asks yo
 amber, the popup shows what it wants to do and Chrome shows a notification. You can also answer on the
 dashboard or in Claude. The first answer counts and the others close. A system dialog appears only when
 neither the extension nor the dashboard can answer; to always get it as well, tick "Also ask in a
-system dialog" in the dashboard's Settings (or set `[approvals] native_dialog = true` in config.toml). To watch a run that Claude drives, run
+system dialog" in the dashboard's Settings (or set `[approvals] native_dialog = true` in config.toml).
+
+When only you can unblock a step, the extension says so with a "Needs you" card and one fix button:
+an upload needs "Allow access to file URLs" for Druzhe, Chrome doesn't let extensions control the
+page (the Chrome Web Store and `chrome://` pages; do that step yourself), the site is outside your
+allowlist, or the tab isn't handed to Druzhe. Druzhe waits up to 2 minutes and retries once after
+your fix; "Not now" tells the agent to skip that step. Only you can add a site to the allowlist. To watch a run that Claude drives, run
 `druzhe ui` while the session is open: the dashboard comes from that session (live view, steps, approvals).
 
 ## Tools

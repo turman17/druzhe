@@ -119,6 +119,8 @@ struct Inner {
     tabs: Mutex<Tabs>,
     /// The user lets the agent attach any tab (the extension's `policy`).
     any_tab: AtomicBool,
+    /// The extension's "Allow access to file URLs", once it said (`hello`, `file_access`).
+    file_access: Mutex<Option<bool>>,
     next_id: AtomicU64,
     /// Open `ConfirmAsk`s by id, sent again to each new link.
     asks: Mutex<BTreeMap<u64, RelayMsg>>,
@@ -166,6 +168,7 @@ impl ExtRelay {
                 }),
                 tabs: Mutex::default(),
                 any_tab: AtomicBool::new(false),
+                file_access: Mutex::default(),
                 next_id: AtomicU64::new(1),
                 asks: Mutex::default(),
                 attention: Mutex::default(),
@@ -243,6 +246,11 @@ impl ExtRelay {
         self.inner.any_tab.load(Ordering::SeqCst)
     }
 
+    /// Whether the extension may read file URLs, which uploads need; none until it says.
+    pub fn file_access(&self) -> Option<bool> {
+        *lock(&self.inner.file_access)
+    }
+
     /// Shows a `ConfirmAsk` in the popup, now if the extension is linked and again on every
     /// new link until `confirm_cancel`. Other messages are ignored.
     pub fn confirm_ask(&self, ask: RelayMsg) {
@@ -284,7 +292,8 @@ impl ExtRelay {
         self.inner.answers.subscribe()
     }
 
-    /// The user's `Takeover` and `Stop` from the extension.
+    /// The user's `Takeover`, `Stop`, and `AttentionFix` and `AttentionDecline` (for an open
+    /// attention) from the extension.
     pub fn controls(&self) -> broadcast::Receiver<RelayMsg> {
         self.inner.controls.subscribe()
     }
@@ -363,7 +372,10 @@ impl ExtRelay {
                         match line {
                         Ok(Some(l)) if l.trim().is_empty() => {}
                         Ok(Some(l)) => match serde_json::from_str::<RelayMsg>(&l) {
-                            Ok(RelayMsg::Hello { ext_version }) => {
+                            Ok(RelayMsg::Hello { ext_version, file_access }) => {
+                                if file_access.is_some() {
+                                    *lock(&inner.file_access) = file_access;
+                                }
                                 *lock(&inner.ext) = Some(ExtensionInfo {
                                     version: ext_version,
                                     last_seen: SystemTime::now(),
@@ -481,7 +493,7 @@ impl ExtRelay {
             loop {
                 match rx.recv().await {
                     Ok(Notice::Msg(RelayMsg::Error { message })) => {
-                        return Err(Error::Other(format!("extension: {message}")));
+                        return Err(Error::Extension(message));
                     }
                     Ok(Notice::Msg(m)) => {
                         if let Some(res) = pick(&m) {
@@ -679,6 +691,17 @@ impl Inner {
                 let _ = self.events.send(ev);
             }
             RelayMsg::Policy { any_tab } => self.any_tab.store(any_tab, Ordering::SeqCst),
+            RelayMsg::FileAccess { allowed } => *lock(&self.file_access) = Some(allowed),
+            m @ (RelayMsg::AttentionFix { .. } | RelayMsg::AttentionDecline { .. }) => {
+                let (RelayMsg::AttentionFix { id } | RelayMsg::AttentionDecline { id }) = m else {
+                    return;
+                };
+                if lock(&self.attention).contains_key(&id) {
+                    let _ = self.controls.send(m);
+                } else {
+                    tracing::debug!("relay: answer to unknown or finished attention {id}");
+                }
+            }
             RelayMsg::ConfirmAnswer {
                 id,
                 approve,

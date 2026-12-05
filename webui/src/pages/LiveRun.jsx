@@ -111,16 +111,34 @@
     );
   }
 
+  // Notices the dashboard can fix with its one button; the others are fixed in Chrome.
+  const FIX_HERE = { allowlist: 'Allow this site', restricted_page: 'Done, continue' };
+
   // A human check (CAPTCHA) the agent cannot pass: the user solves it in the tab, the run goes on by itself.
-  function AttentionBanner({ attention }) {
+  // A notice (a block only the user can fix) shows the daemon's fixed message and its fix.
+  function AttentionBanner({ api, attention, toast }) {
     if (!attention) return null;
+    const check = attention.kind === 'captcha' || attention.kind === 'check';
+    const fix = FIX_HERE[attention.kind];
+    const answer = (call) => async () => {
+      try { await call(attention.id); } catch (e) { toast(e.message, 'danger'); }
+    };
     return (
       <div className="ba-well" role="status" style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', marginBottom: 16, borderColor: 'var(--border-accent)' }}>
         <span className="ba-dot" data-tone="warn" data-pulse="" />
-        <span>Druzhe needs you: solve the check on <strong>{attention.site}</strong>. It continues by itself.</span>
-        <a className="ba-btn primary sm" href={`https://${attention.site}`} target="_blank" rel="noreferrer" style={{ marginLeft: 'auto' }}>Open {attention.site}</a>
+        {check
+          ? <span>Druzhe needs you: solve the check on <strong>{attention.site}</strong>. It continues by itself.</span>
+          : <span>Druzhe needs you: {attention.message}{fix ? '' : ' Fix it in the Druzhe extension.'}</span>}
+        {check && <a className="ba-btn primary sm" href={`https://${attention.site}`} target="_blank" rel="noreferrer" style={{ marginLeft: 'auto' }}>Open {attention.site}</a>}
+        {!check && <Button size="sm" variant="ghost" onClick={answer(api.declineAttention)} style={{ marginLeft: 'auto' }}>Not now</Button>}
+        {fix && <Button size="sm" variant="primary" onClick={answer(api.fixAttention)}>{fix}</Button>}
       </div>
     );
+  }
+
+  // Every open check and notice, oldest first.
+  function AttentionBanners({ api, attention, toast }) {
+    return (attention || []).map((a) => <AttentionBanner key={a.id} api={api} attention={a} toast={toast} />);
   }
 
   function LiveRun({ api, live, go, toast }) {
@@ -130,7 +148,7 @@
       return (
         <div className="ba-page">
           <PageHead title="Live run" sub="nothing running" />
-          <AttentionBanner attention={live.attention} />
+          <AttentionBanners api={api} attention={live.attention} toast={toast} />
           <RecentRuns api={api} go={go} />
         </div>
       );
@@ -150,7 +168,7 @@
           {active && <Button variant="danger" onClick={stop} disabled={stopping}>❚❚ {stopping ? 'Stopping…' : 'Stop run'}</Button>}
         </PageHead>
 
-        <AttentionBanner attention={live.attention} />
+        <AttentionBanners api={api} attention={live.attention} toast={toast} />
         {pending > 0 && (
           <div className="ba-well" style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', marginBottom: 16, borderColor: 'var(--border-accent)' }}>
             <span className="ba-dot" data-tone="warn" data-pulse="" />

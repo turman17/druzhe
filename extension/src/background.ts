@@ -2,7 +2,7 @@
 // Runs again on every worker start, so it reconnects whenever Chrome wakes it.
 
 import { Approvals, indicator, type IconName, type Remember } from "./approvals";
-import { Attentions, toastMessage } from "./attention";
+import { Attentions, notificationText } from "./attention";
 import { Connection, type ConnStatus } from "./connection";
 import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
 import { Runs } from "./runs";
@@ -117,6 +117,21 @@ chrome.notifications.onClicked.addListener(async (id) => {
   await chrome.action.openPopup().catch(() => {});
 });
 
+/** Chrome's "Allow access to file URLs" for Druzhe, which uploads need; undefined until read. */
+let fileAccess: boolean | undefined;
+
+/** Reads file access and tells the daemon when it changed. Turning it on reloads the extension, but
+ *  it is checked again while a file_access notice is open in case this Chrome does not. */
+async function checkFileAccess(): Promise<void> {
+  const now = await chrome.extension.isAllowedFileSchemeAccess().catch(() => undefined);
+  if (now === undefined || now === fileAccess) return;
+  fileAccess = now;
+  if (conn.status === "connected") conn.send({ type: "file_access", allowed: now });
+}
+setInterval(() => {
+  if (attentions.list.some((a) => a.kind === "file_access")) void checkFileAccess();
+}, 2000);
+
 let welcome: { mode?: string; dashboardUrl?: string } = {};
 /** The daemon's answer to `status_ask`; an older daemon never sends one. */
 let daemon: DaemonStatus | undefined;
@@ -130,11 +145,12 @@ const conn = new Connection(
   (host) => chrome.runtime.connectNative(host),
   () => chrome.runtime.lastError?.message,
   {
-    hello: () => router.hello(),
+    hello: () => router.hello(fileAccess),
     onMessage: (m) => {
       if (m.type === "welcome") {
         welcome = { mode: m.mode, ...(m.dashboard_url !== undefined && { dashboardUrl: m.dashboard_url }) };
         conn.send(router.policy());
+        if (fileAccess !== undefined) conn.send({ type: "file_access", allowed: fileAccess });
         conn.send({ type: "status_ask" });
         // A restarted daemon does not know the tabs we kept attached; let it adopt them again, last one last.
         for (const tabId of router.state.attached) conn.send({ type: "attached", tab_id: tabId });
@@ -155,13 +171,13 @@ const conn = new Connection(
         return;
       }
       if (m.type === "attention") {
-        attentions.raise(m);
+        for (const id of attentions.raise(m)) chrome.notifications.clear(ATTENTION + id).catch(() => {});
         chrome.notifications
           .create(ATTENTION + m.id, {
             type: "basic",
             iconUrl: "icons/attention-128.png",
             title: "Druzhe needs you",
-            message: toastMessage(m.site),
+            message: notificationText(m),
             requireInteraction: true,
           })
           .catch(() => {});
@@ -220,6 +236,12 @@ export type PopupRequest =
   | { kind: "go_to_tab"; tabId: number }
   | { kind: "stop" }
   | { kind: "takeover"; tabId: number; on: boolean }
+  /** A file_access notice's fix: Druzhe's own page in chrome://extensions. */
+  | { kind: "open_extension_settings" }
+  /** A notice's fix button the daemon acts on: "Done, continue", "Allow this site". */
+  | { kind: "fix_attention"; id: number }
+  /** "Not now" on a notice: the daemon fails the waiting action as declined. */
+  | { kind: "decline_attention"; id: number }
   | { kind: "retry" }
   /** The welcome page, while it waits for setup: try the bridge now instead of after the backoff. */
   | { kind: "nudge" }
@@ -276,6 +298,15 @@ async function onPopupRequest(req: PopupRequest): Promise<PopupState> {
     case "takeover":
       runs.setTakeover(req.tabId, req.on);
       break;
+    case "open_extension_settings":
+      await chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` });
+      break;
+    case "fix_attention":
+      conn.send({ type: "attention_fix", id: req.id });
+      break;
+    case "decline_attention":
+      conn.send({ type: "attention_decline", id: req.id });
+      break;
     case "retry":
       conn.connect();
       break;
@@ -312,5 +343,5 @@ chrome.runtime.onInstalled.addListener((d) => {
   if (d.reason === chrome.runtime.OnInstalledReason.INSTALL) void chrome.tabs.create({ url: "welcome.html" }).catch(() => {});
 });
 
-// Restore first, so the first policy after welcome is the stored one.
-void restore().finally(() => conn.connect());
+// Restore first, so the first policy after welcome is the stored one; file access goes in the hello.
+void Promise.all([restore(), checkFileAccess()]).finally(() => conn.connect());

@@ -256,10 +256,16 @@
       }
       case 'confirmation_resolved':
         return { ...state, confirmations: (state.confirmations || []).filter((c) => c.id !== data.id) };
-      case 'attention':
-        return { ...state, attention: data };
-      case 'attention_resolved':
-        return state.attention && state.attention.id === data.id ? { ...state, attention: null } : state;
+      // Open human checks and notices, oldest first.
+      case 'attention': {
+        const list = state.attention || [];
+        if (list.some((a) => a.id === data.id)) return state;
+        return { ...state, attention: list.concat([data]) };
+      }
+      case 'attention_resolved': {
+        const list = state.attention || [];
+        return list.some((a) => a.id === data.id) ? { ...state, attention: list.filter((a) => a.id !== data.id) } : state;
+      }
       case 'connection':
         return { ...state, connection: data };
       case 'run_recap':
@@ -599,6 +605,10 @@
       learned: () => request('GET', '/api/learned'),
       forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
       attention: () => request('GET', '/api/attention'),
+      // A notice's fix button: "Allow this site" (adds it to the allowlist) or "Done, continue".
+      fixAttention: (id) => request('POST', `/api/attention/${seg(id)}/fix`, {}),
+      // "Not now" on a notice: the waiting action fails as declined.
+      declineAttention: (id) => request('POST', `/api/attention/${seg(id)}/decline`, {}),
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
@@ -753,7 +763,7 @@
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
     let live = {
-      run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || null,
+      run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || [],
       recaps: (s.recaps || []).slice().sort((a, b) => b.ended_at - a.ended_at),
     };
     const subs = new Set();
@@ -843,6 +853,17 @@
         return r ? json(200, { origin: '', steps: [], snapshot: null, has_screenshot: false, ...r }) : err(404, 'run not found');
       }],
       ['GET', /^\/api\/attention$/, () => json(200, live.attention)],
+      ['POST', /^\/api\/attention\/(\d+)\/(fix|decline)$/, (m) => {
+        const a = live.attention.find((x) => String(x.id) === m[1] && x.kind !== 'captcha' && x.kind !== 'check');
+        if (!a) return err(400, `no open notice ${m[1]}`);
+        if (m[2] === 'decline') {
+          emit('attention_resolved', a);
+          return json(200, { declined: a.id });
+        }
+        if (a.kind !== 'allowlist' && a.kind !== 'restricted_page') return err(400, `a ${a.kind} notice is fixed in Chrome, not with a button`);
+        emit('attention_resolved', a);
+        return json(200, { fixed: a.id });
+      }],
       ['GET', /^\/api\/confirmations$/, () => json(200, live.confirmations)],
       ['POST', /^\/api\/confirmations\/([^/]+)$/, (m, q, body) => {
         const c = live.confirmations.find((x) => x.id === m[1]);
@@ -2398,11 +2419,29 @@ window.BA.ui = {
     }, "Run a saved flow \u2192")));
   }
 
+  // Notices the dashboard can fix with its one button; the others are fixed in Chrome.
+  const FIX_HERE = {
+    allowlist: 'Allow this site',
+    restricted_page: 'Done, continue'
+  };
+
   // A human check (CAPTCHA) the agent cannot pass: the user solves it in the tab, the run goes on by itself.
+  // A notice (a block only the user can fix) shows the daemon's fixed message and its fix.
   function AttentionBanner({
-    attention
+    api,
+    attention,
+    toast
   }) {
     if (!attention) return null;
+    const check = attention.kind === 'captcha' || attention.kind === 'check';
+    const fix = FIX_HERE[attention.kind];
+    const answer = call => async () => {
+      try {
+        await call(attention.id);
+      } catch (e) {
+        toast(e.message, 'danger');
+      }
+    };
     return /*#__PURE__*/React.createElement("div", {
       className: "ba-well",
       role: "status",
@@ -2418,7 +2457,7 @@ window.BA.ui = {
       className: "ba-dot",
       "data-tone": "warn",
       "data-pulse": ""
-    }), /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: solve the check on ", /*#__PURE__*/React.createElement("strong", null, attention.site), ". It continues by itself."), /*#__PURE__*/React.createElement("a", {
+    }), check ? /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: solve the check on ", /*#__PURE__*/React.createElement("strong", null, attention.site), ". It continues by itself.") : /*#__PURE__*/React.createElement("span", null, "Druzhe needs you: ", attention.message, fix ? '' : ' Fix it in the Druzhe extension.'), check && /*#__PURE__*/React.createElement("a", {
       className: "ba-btn primary sm",
       href: `https://${attention.site}`,
       target: "_blank",
@@ -2426,7 +2465,32 @@ window.BA.ui = {
       style: {
         marginLeft: 'auto'
       }
-    }, "Open ", attention.site));
+    }, "Open ", attention.site), !check && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      onClick: answer(api.declineAttention),
+      style: {
+        marginLeft: 'auto'
+      }
+    }, "Not now"), fix && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "primary",
+      onClick: answer(api.fixAttention)
+    }, fix));
+  }
+
+  // Every open check and notice, oldest first.
+  function AttentionBanners({
+    api,
+    attention,
+    toast
+  }) {
+    return (attention || []).map(a => /*#__PURE__*/React.createElement(AttentionBanner, {
+      key: a.id,
+      api: api,
+      attention: a,
+      toast: toast
+    }));
   }
   function LiveRun({
     api,
@@ -2442,8 +2506,10 @@ window.BA.ui = {
       }, /*#__PURE__*/React.createElement(PageHead, {
         title: "Live run",
         sub: "nothing running"
-      }), /*#__PURE__*/React.createElement(AttentionBanner, {
-        attention: live.attention
+      }), /*#__PURE__*/React.createElement(AttentionBanners, {
+        api: api,
+        attention: live.attention,
+        toast: toast
       }), /*#__PURE__*/React.createElement(RecentRuns, {
         api: api,
         go: go
@@ -2474,8 +2540,10 @@ window.BA.ui = {
       variant: "danger",
       onClick: stop,
       disabled: stopping
-    }, "\u275A\u275A ", stopping ? 'Stopping…' : 'Stop run')), /*#__PURE__*/React.createElement(AttentionBanner, {
-      attention: live.attention
+    }, "\u275A\u275A ", stopping ? 'Stopping…' : 'Stop run')), /*#__PURE__*/React.createElement(AttentionBanners, {
+      api: api,
+      attention: live.attention,
+      toast: toast
     }), pending > 0 && /*#__PURE__*/React.createElement("div", {
       className: "ba-well",
       style: {
@@ -4827,7 +4895,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       run: null,
       confirmations: [],
       connection: null,
-      attention: null,
+      attention: [],
       recaps: []
     });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');

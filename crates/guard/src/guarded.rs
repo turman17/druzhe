@@ -702,6 +702,7 @@ impl Guarded {
             Error::NotFound(s) => Error::NotFound(m(s)),
             Error::Denied(s) => Error::Denied(m(s)),
             Error::Refused(s) => Error::Refused(m(s)),
+            Error::Extension(s) => Error::Extension(m(s)),
             Error::Other(s) => Error::Other(m(s)),
             e @ (Error::Io(_) | Error::Json(_)) => Error::Other(m(e.to_string())),
         }
@@ -841,6 +842,7 @@ fn error_kind(e: &Error) -> &'static str {
         Error::Io(_) => "io error",
         Error::Json(_) => "json error",
         Error::Refused(_) => "refused",
+        Error::Extension(_) => "extension error",
         Error::Other(_) => "error",
     }
 }

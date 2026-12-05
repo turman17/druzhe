@@ -83,9 +83,12 @@ test('applyEvent updates live state immutably', () => {
   assert.equal(v.applyEvent(s4, 'confirmation', { id: 'c1' }).confirmations.length, 1);
   assert.equal(v.applyEvent(s4, 'confirmation_resolved', { id: 'c1', decision: 'deny' }).confirmations.length, 0);
   const a1 = v.applyEvent(s4, 'attention', { id: 7, kind: 'captcha', site: 'shop.test', message: 'm', tab_id: 3 });
-  assert.equal(a1.attention.site, 'shop.test');
-  assert.equal(v.applyEvent(a1, 'attention_resolved', { id: 8 }), a1);
-  assert.equal(v.applyEvent(a1, 'attention_resolved', { id: 7 }).attention, null);
+  assert.equal(a1.attention[0].site, 'shop.test');
+  assert.equal(v.applyEvent(a1, 'attention', { id: 7 }), a1);
+  const a2 = v.applyEvent(a1, 'attention', { id: 8, kind: 'allowlist', site: 'docs.test', message: 'm', tab_id: 3 });
+  assert.deepEqual(a2.attention.map((a) => a.id), [7, 8]);
+  assert.equal(v.applyEvent(a2, 'attention_resolved', { id: 9 }), a2);
+  assert.deepEqual(v.applyEvent(a2, 'attention_resolved', { id: 7 }).attention.map((a) => a.id), [8]);
   assert.deepEqual(v.applyEvent(s4, 'connection', { status: 'connected' }).connection, { status: 'connected' });
   assert.equal(v.applyEvent(s4, 'unknown', {}), s4);
 });

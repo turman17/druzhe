@@ -54,8 +54,9 @@ export class Router {
     private onChange: () => void = () => {},
   ) {}
 
-  hello(): RelayMsg {
-    return { type: "hello", ext_version: this.extVersion };
+  /** `fileAccess`: Chrome's "Allow access to file URLs" for us, once known (uploads need it). */
+  hello(fileAccess?: boolean): RelayMsg {
+    return { type: "hello", ext_version: this.extVersion, ...(fileAccess !== undefined && { file_access: fileAccess }) };
   }
 
   /** The tab a message without a tab_id means. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { indicator } from "../src/approvals";
-import { Attentions, toastMessage } from "../src/attention";
+import { Attentions, notificationText, toastMessage } from "../src/attention";
 import type { RelayMsg } from "../src/protocol";
 import { view, type PopupState } from "../src/view";
 
@@ -55,7 +55,15 @@ describe("view with a human check", () => {
   it("shows Needs you with the tab to go to", () => {
     const m = view({ ...base, attention: [check] });
     expect(m.pill).toEqual({ tone: "warn", label: "Needs you" });
-    expect(m.body).toEqual({ kind: "attention", id: 3, site: "shop.test", message: "Solve the check", tabId: 7 });
+    expect(m.body).toEqual({
+      kind: "attention",
+      id: 3,
+      notice: "captcha",
+      site: "shop.test",
+      text: "Solve the check on shop.test. Druzhe continues by itself.",
+      tabId: 7,
+      fix: { label: "Go to tab", req: { kind: "go_to_tab", tabId: 7 } },
+    });
     expect(toastMessage("shop.test")).toBe("Druzhe needs you: solve the check on shop.test");
   });
 
@@ -63,5 +71,56 @@ describe("view with a human check", () => {
     const approval = { id: 4, summary: "click", origin: "https://x.test", reason: "r", keys: [], expiresAt: 1 };
     expect(view({ ...base, attention: [check], approvals: [approval] }).body.kind).toBe("approval");
     expect(view({ ...base, status: "offline", attention: [check] }).body.kind).toBe("offline");
+  });
+});
+
+const NOTICES = {
+  file_access: "Druzhe can't attach files. Turn on 'Allow access to file URLs' for Druzhe.",
+  restricted_page: "Chrome doesn't let extensions control this page. Please do this step yourself.",
+  allowlist: "Blocked by your allowlist: docs.test.",
+  tab_access: "Druzhe wants to use this tab.",
+};
+
+describe("notices", () => {
+  const base: PopupState = { status: "connected", version: "0.4.0", tabs: [], attached: 1, anyTab: false, approvals: [], attention: [], takeover: [] };
+  const notice = (kind: keyof typeof NOTICES, id = 5) => ({ id, kind, tabId: 7, site: "docs.test", message: NOTICES[kind] });
+
+  it.each([
+    ["file_access", "Open extension settings", { kind: "open_extension_settings" }],
+    ["restricted_page", "Done, continue", { kind: "fix_attention", id: 5 }],
+    ["allowlist", "Allow this site", { kind: "fix_attention", id: 5 }],
+    ["tab_access", "Hand this tab to Druzhe", { kind: "attach_tab", tabId: 7 }],
+  ] as const)("%s shows the daemon's message and one fix button", (kind, label, req) => {
+    const m = view({ ...base, attention: [notice(kind)] });
+    expect(m.pill).toEqual({ tone: "warn", label: "Needs you" });
+    expect(m.announce).toBe(`Needs you: ${NOTICES[kind]}`);
+    expect(m.body).toEqual({
+      kind: "attention",
+      id: 5,
+      notice: kind,
+      site: "docs.test",
+      text: NOTICES[kind],
+      tabId: 7,
+      fix: { label, req },
+      decline: { label: "Not now", req: { kind: "decline_attention", id: 5 } },
+    });
+    expect(notificationText(notice(kind))).toBe(NOTICES[kind]);
+  });
+
+  it("a repeat of a kind on a tab replaces it; another tab or kind stacks; clear removes it", () => {
+    const a = new Attentions(() => {});
+    const m = (id: number, kind: string, tab_id: number) => raise(id, { kind, tab_id, message: "m" });
+    expect(a.raise(m(1, "allowlist", 7))).toEqual([]);
+    expect(a.raise(m(2, "allowlist", 7))).toEqual([1]);
+    a.raise(m(3, "allowlist", 8));
+    a.raise(m(4, "tab_access", 7));
+    expect(a.list.map((x) => x.id)).toEqual([2, 3, 4]);
+    a.clear(2);
+    expect(a.list.map((x) => x.id)).toEqual([3, 4]);
+  });
+
+  it("a tab_access notice without a tab has no button", () => {
+    const m = view({ ...base, attention: [{ ...notice("tab_access"), tabId: null }] });
+    expect(m.body.kind === "attention" && m.body.fix).toBeUndefined();
   });
 });
