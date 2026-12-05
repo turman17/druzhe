@@ -33,6 +33,7 @@ client to avoid duplicate servers:
 | Codex | `codex plugin marketplace add turman17/druzhe`; or `codex mcp add druzhe -- druzhe mcp` |
 | Gemini CLI | `gemini extensions install https://github.com/turman17/druzhe`; or `gemini mcp add -s user druzhe druzhe mcp` |
 | Antigravity | From a checkout: `agy plugin install ./integrations/antigravity` |
+| Cline | In `cline_mcp_settings.json` (Cline → MCP Servers → Configure): `"druzhe": {"command": "npx", "args": ["-y", "druzhe@latest", "mcp"]}` |
 | Cursor, VS Code | The install badges in the README, or any client: command `druzhe`, args `["mcp"]` |
 
 `druzhe setup` installs only the native host for the extension, if you skip `connect`.
