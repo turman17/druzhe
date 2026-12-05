@@ -13,6 +13,10 @@
 
 ![Druzhe booking a cabin: the payment request is held until you approve](docs/druzhe.webp)
 
+> **Chrome Web Store:** the Druzhe extension is submitted and waiting for Google's review. Until it's
+> approved, load it unpacked from this repo ([step 3](#start-locally)); everything else installs
+> normally.
+
 Ask Claude, Codex or Gemini to do something on the web, and Druzhe does it in your logged-in Chrome,
 on the subscription you already pay for. It clicks, types and reads like you would. The moment a
 click would send something (a payment, a post, a form), the request is held and you see exactly
@@ -50,7 +54,8 @@ MCP server and the Druzhe skill, installs the native host for the extension, and
 In Claude Code you can use the plugin instead: `claude plugin marketplace add turman17/druzhe`,
 then `claude plugin install druzhe@druzhe`.
 
-**3. Add the extension to Chrome.** The Chrome Web Store listing is pending; until then run
+**3. Add the extension to Chrome.** The extension is waiting for Chrome Web Store review; until
+it's approved, run
 `npm --prefix extension ci && npm --prefix extension run build` and **Load unpacked** `extension/dist`
 from `chrome://extensions`. The extension opens a setup page that checks for the Druzhe program:
 if it's missing it shows the install command for your system, and the page turns green by itself
