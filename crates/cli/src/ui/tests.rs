@@ -824,6 +824,8 @@ async fn saved_allowlist_applies_without_a_restart() {
         p["api_key"] = Value::Null;
     }
     body["allowlist"]["default_origins"] = json!(["only.test"]);
+    // The mock's upload folders exist only on some machines; absent keeps the current list.
+    body.as_object_mut().unwrap().remove("upload_dirs");
     let (code, v) = call(&e.app, "PUT", "/api/settings", Some(body)).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     let r = e.ui.svc.handle(press_tab("1-2")).await;
