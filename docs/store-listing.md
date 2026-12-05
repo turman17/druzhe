@@ -30,8 +30,10 @@ watch and stay in charge.
   server of ours.
 
 After install, a setup page checks for the Druzhe program and shows the install command for your
-system if it's missing; it updates by itself once Druzhe is linked. Needs the free Druzhe program: `brew install turman17/tap/druzhe`, then run `druzhe`, which connects
-your AI apps. Source and docs: https://github.com/turman17/druzhe
+system if it's missing; it turns green by itself once Druzhe is linked.
+
+Install the free Druzhe program: https://turman17.github.io/Druzhe-website/docs/install/
+Open source (Apache-2.0): https://github.com/turman17/druzhe
 
 ## Permissions and why
 | Permission | Why |
@@ -51,8 +53,7 @@ allows, with the user's approval for irreversible actions.
 
 **Data use disclosures**: handles website content and user activity in allowed tabs, only to
 provide the agent's function, passed to the local Druzhe program; not sold, not used for ads or
-creditworthiness. Privacy policy: https://github.com/turman17/druzhe/blob/main/docs/privacy.md (live once the
-repository is public).
+creditworthiness. Privacy policy: https://turman17.github.io/Druzhe-website/privacy/
 
 ## Images
 All in `extension/store/`, cut from a real run on the offline Larchwick demo site:
@@ -74,3 +75,9 @@ All in `extension/store/`, cut from a real run on the offline Larchwick demo sit
    run time). Setup then lists `chrome-extension://<store id>/` in the native host manifest's
    `allowed_origins` next to the unpacked id, and the wrapper passes the id on to the bridge, so
    both builds can reach it. Then pin it as the default in `crates/cli/src/setup.rs`.
+
+## Status
+Submitted for review on 2026-12-05 as item `oemdeijodppippofjpfebpjdbomgocln`, which is pinned as
+`STORE_ID` in `crates/cli/src/setup.rs`. Screenshots 1-4 are uploaded as the `.jpg` copies (the
+store rejects PNGs with alpha). Chrome does not let any extension script the Web Store pages, so
+the listing is filled by hand.
