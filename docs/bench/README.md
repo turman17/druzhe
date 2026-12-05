@@ -6,7 +6,7 @@ Method and the Claude in Chrome comparison: [../bench.md](../bench.md). One file
   provider (canned tool calls from `fixtures/*.json`, so tokens and $ are 0; llm calls and wall
   time are real).
 - `<date>-host.md`: host mode with a real host, written by `HOST_E2E=1 scripts/e2e.sh`.
-- `<date>-h2.md`: the real-site run with the user ([../h2-checklist.md](../h2-checklist.md)).
+- `<date>-h2.md`: the real-site run with the user.
 
 ## Rerun the fixture bench
 

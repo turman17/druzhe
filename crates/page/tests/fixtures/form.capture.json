@@ -25,7 +25,7 @@
           {
             "name": "url",
             "value": {
-              "value": "file:///Users/yuriy/Documents/Github/Personal/browser-agent.worktrees/v1-a/crates/page/tests/fixtures/form.html"
+              "value": "file:///src/druzhe/crates/page/tests/fixtures/form.html"
             }
           }
         ],

@@ -1,6 +1,6 @@
 # Bench tasks
 
-`tasks.json` holds the host-matrix tasks (contract: `docs/plans/bench-matrix.md`). `${BASE}` is the
+`tasks.json` holds the host-matrix tasks. `${BASE}` is the
 fixture server serving `fixtures/sites/`. Every page is static, offline and deterministic.
 
 - `shop-search` - Northpeak Outfitters (`shop/`): search "backpack" gives 25 results over 3 pages
