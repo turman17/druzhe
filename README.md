@@ -9,6 +9,7 @@
 [![npm installs](https://img.shields.io/npm/dt/druzhe?style=flat-square&label=npm%20installs&color=0F766E)](https://www.npmjs.com/package/druzhe)
 [![Stars](https://img.shields.io/github/stars/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/stargazers)
 [![License](https://img.shields.io/github/license/turman17/druzhe?style=flat-square&color=0F766E)](LICENSE)
+[![Glama MCP score](https://glama.ai/mcp/servers/turman17/druzhe/badges/score.svg)](https://glama.ai/mcp/servers/turman17/druzhe)
 
 ![Druzhe booking a cabin: the payment request is held until you approve](docs/druzhe.webp)
 
