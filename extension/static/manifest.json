@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Druzhe",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Your AI agent in your own Chrome. Claude, Codex or Gemini does the clicking; nothing is sent until you approve it.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAudUMgSd7O/V98n7kAX8aQltWVpbVJoRatCjzeF8Z++VeBguYQlpERLa7sUKoOdYyCCe8gNP3cUliJcss8PEg/yt5kESo19da05jdt/xasppfeETSZOSKGCBeIHrQoRyjA+RBPuNTlYGvTtwy4SlvkSOI2kteBGpGk6QKa0vNJeajkgqVy4nnIlemVvjuMZtK0kMzrmiL6BffxXByB9rnoqFV2N5EPHYQJ+IyVPgcvcT50MukeTAu0q+G+BLza/WF91WlMkBm8ivxhML89JuthEhFDK1H8ASDOnsmC4Bi1pNCcKn8nbFfmdG+vV7t3ekUkbkrOD9uzdXB7kBjuobPAwIDAQAB",
   "minimum_chrome_version": "125",
