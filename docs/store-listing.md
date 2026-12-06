@@ -42,12 +42,12 @@ Open source (Apache-2.0): https://github.com/turman17/druzhe
 | `tabs` | List, open, focus and close the tabs the agent works in. |
 | `tabGroups` | Keep the agent's tabs in one "Druzhe" group so you can see them. |
 | `nativeMessaging` | Talk to the Druzhe program on this computer; the only channel the extension uses. |
-| `storage` | Remember the "Any tab" switch and which tabs you attached. |
+| `storage` | Remember the last "Any tab" setting and which tabs you attached. |
 | `notifications` | Tell you when an approval or a human check needs you. |
 | `sidePanel` | Show the live run, approvals, Stop and Take over next to the page. |
 
-The Permissions page is the extension's options page (`options_ui`), which needs no permission of
-its own; its settings live in the Druzhe program, not in Chrome.
+The extension has no options page: its gear opens Druzhe's Settings on the local dashboard
+(`127.0.0.1`), which the Druzhe program serves; the settings live there, not in Chrome.
 
 **Single purpose**: let the user's local Druzhe agent see and act in the browser tabs the user
 allows, with the user's approval for irreversible actions.

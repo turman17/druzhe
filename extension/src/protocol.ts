@@ -30,7 +30,7 @@ export interface CdpError {
 }
 
 export type RelayMsg =
-  | { type: "hello"; ext_version: string; file_access?: boolean }
+  | { type: "hello"; ext_version: string; file_access?: boolean; unpacked?: boolean }
   | { type: "file_access"; allowed: boolean }
   | { type: "attach"; tab_id: number }
   | { type: "attached"; tab_id: number }
@@ -70,18 +70,19 @@ export type RelayMsg =
   | { type: "stop" }
   | { type: "status_ask" }
   | { type: "status"; version: string; agents: AgentStatus[] }
-  | { type: "settings_get" }
-  /** Fields as in the dashboard's settings; absent ones are kept. */
-  | { type: "settings_put"; settings: Record<string, unknown> }
-  /** The Permissions settings (see permissions.ts); `error` when a change was refused. */
-  | { type: "settings"; settings: Record<string, unknown>; error?: string }
-  | { type: "profile_show"; key: string }
-  | { type: "profile_value"; key: string; value: string }
-  | { type: "profile_put"; key: string; value: string }
-  | { type: "profile_delete"; key: string }
+  /** Daemon -> extension on every link and change; read only (the dashboard edits settings). */
+  | { type: "settings"; approvals_mode: string; any_tab: boolean }
+  /** The gear: the daemon answers with `dashboard`, serving one first if none runs. */
+  | { type: "dashboard_open" }
+  | { type: "dashboard"; url?: string; error?: string }
+  /** Daemon -> extension on every link and change: versions, and an update the user started. */
+  | { type: "update"; current: string; latest?: string; url?: string; progress?: string; error?: string }
+  /** The Update button. */
+  | { type: "update_run" }
   | { type: "ping" }
   | { type: "pong" }
-  | { type: "detach"; tab_id?: number }
+  /** `release`: the user took the tab back on the dashboard; drop its grant too. */
+  | { type: "detach"; tab_id?: number; release?: boolean }
   | { type: "open_tab"; url: string; active: boolean }
   | { type: "opened"; tab_id: number }
   | { type: "close_tab"; tab_id: number }
@@ -184,7 +185,13 @@ export function parseObj(value: unknown): RelayMsg {
   switch (o.type) {
     case "hello": {
       const file_access = optBool(o, "file_access");
-      return { type: "hello", ext_version: str(o, "ext_version"), ...(file_access !== undefined && { file_access }) };
+      const unpacked = optBool(o, "unpacked");
+      return {
+        type: "hello",
+        ext_version: str(o, "ext_version"),
+        ...(file_access !== undefined && { file_access }),
+        ...(unpacked !== undefined && { unpacked }),
+      };
     }
     case "file_access":
       return { type: "file_access", allowed: typeof o.allowed === "boolean" ? o.allowed : fail("allowed must be a boolean") };
@@ -198,7 +205,8 @@ export function parseObj(value: unknown): RelayMsg {
     }
     case "detach": {
       const tab_id = optInt(o, "tab_id");
-      return { type: "detach", ...(tab_id !== undefined && { tab_id }) };
+      const release = optBool(o, "release");
+      return { type: "detach", ...(tab_id !== undefined && { tab_id }), ...(release === true && { release }) };
     }
     case "open_tab":
       return { type: "open_tab", url: str(o, "url"), active: o.active === true };
@@ -292,22 +300,35 @@ export function parseObj(value: unknown): RelayMsg {
       return { type: "status_ask" };
     case "status":
       return { type: "status", version: str(o, "version"), agents: Array.isArray(o.agents) ? o.agents.map(agent) : fail("agents must be an array") };
-    case "settings_get":
-      return { type: "settings_get" };
-    case "settings_put":
-      return { type: "settings_put", settings: obj(o.settings, "settings must be an object") };
-    case "settings": {
+    case "settings":
+      return {
+        type: "settings",
+        approvals_mode: str(o, "approvals_mode"),
+        any_tab: typeof o.any_tab === "boolean" ? o.any_tab : fail("any_tab must be a boolean"),
+      };
+    case "dashboard_open":
+      return { type: "dashboard_open" };
+    case "update": {
+      const latest = optStr(o, "latest");
+      const url = optStr(o, "url");
+      const progress = optStr(o, "progress");
       const error = optStr(o, "error");
-      return { type: "settings", settings: obj(o.settings, "settings must be an object"), ...(error !== undefined && { error }) };
+      return {
+        type: "update",
+        current: str(o, "current"),
+        ...(latest !== undefined && { latest }),
+        ...(url !== undefined && { url }),
+        ...(progress !== undefined && { progress }),
+        ...(error !== undefined && { error }),
+      };
     }
-    case "profile_show":
-      return { type: "profile_show", key: str(o, "key") };
-    case "profile_value":
-      return { type: "profile_value", key: str(o, "key"), value: str(o, "value") };
-    case "profile_put":
-      return { type: "profile_put", key: str(o, "key"), value: str(o, "value") };
-    case "profile_delete":
-      return { type: "profile_delete", key: str(o, "key") };
+    case "update_run":
+      return { type: "update_run" };
+    case "dashboard": {
+      const url = optStr(o, "url");
+      const error = optStr(o, "error");
+      return { type: "dashboard", ...(url !== undefined && { url }), ...(error !== undefined && { error }) };
+    }
     case "ping":
       return { type: "ping" };
     case "pong":

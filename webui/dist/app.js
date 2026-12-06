@@ -188,6 +188,36 @@
     return errs;
   }
 
+  // The Settings page's sections and the fields each one saves.
+  const SECTIONS = {
+    approvals: ['approvals_mode', 'trusted_sites', 'native_dialog'],
+    agents: ['agents'],
+    sites: ['allowlist'],
+    folders: ['upload_dirs'],
+    tabs: ['any_tab'],
+    usage: ['read_agent_logs'],
+    updates: ['updates'],
+    models: ['providers', 'tiers'],
+  };
+  // What a save sends: only the fields (of `keys`, default all) that differ from what was loaded,
+  // and only the agents whose access changed, so a page loaded before a change made elsewhere (the
+  // extension, another tab) never writes back its stale copy. Providers and tiers go together.
+  function settingsPatch(draft, loaded, keys) {
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const out = {};
+    for (const k of keys || Object.keys(draft || {})) {
+      if (k === 'profile_keys' || k === 'agents' || same(draft[k], loaded && loaded[k])) continue;
+      out[k] = draft[k];
+    }
+    if ('providers' in out || 'tiers' in out) { out.providers = draft.providers; out.tiers = draft.tiers; }
+    if (!keys || keys.includes('agents')) {
+      const before = new Map(((loaded && loaded.agents) || []).map((a) => [a.id, a.access]));
+      const agents = (draft.agents || []).filter((a) => before.get(a.id) !== a.access);
+      if (agents.length > 0) out.agents = agents;
+    }
+    return out;
+  }
+
   const TONE = {
     running: 'accent', waiting_confirm: 'warn', done: 'ok', ok: 'ok', healed: 'warn', failed: 'danger',
     stopped: 'off', denied: 'danger', blocked: 'danger', approved: 'ok', error: 'danger',
@@ -245,6 +275,8 @@
   // Applies one SSE event to the live state {run, confirmations, connection, recaps}; returns a new state.
   function applyEvent(state, type, data) {
     switch (type) {
+      case 'update':
+        return { ...state, update: data };
       case 'run_step': {
         const run = state.run;
         if (!run || run.id !== data.run_id) return state;
@@ -408,7 +440,7 @@
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
-    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, tone, applyEvent,
+    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, settingsPatch, SECTIONS, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
     agentState, agentParts, welcomeState, agentErrors,
     PERIODS, agentColor, approx, fmtPct, fmtMinutes, fmtWhen, chartAgents, stackDays, niceMax, overviewEmpty, outcomeShares,
@@ -616,7 +648,15 @@
       audit: (filter) => request('GET', '/api/audit' + query(filter)),
       overview: (period) => request('GET', '/api/overview' + query({ period })),
       settings: () => request('GET', '/api/settings'),
+      // New Druzhe releases: status, "Check now", "Update" (progress comes as `update` events).
+      updates: () => request('GET', '/api/updates'),
+      checkUpdates: () => request('POST', '/api/updates/check', {}),
+      installUpdate: () => request('POST', '/api/updates/install', {}),
       saveSettings: (s) => request('PUT', '/api/settings', s),
+      // The profile: key names come with the settings; a value only when the user presses Show.
+      profileShow: (key) => request('GET', `/api/profile/${seg(key)}`),
+      profilePut: (key, value) => request('PUT', `/api/profile/${seg(key)}`, { value }),
+      profileDelete: (key) => request('DELETE', `/api/profile/${seg(key)}`),
       learned: () => request('GET', '/api/learned'),
       forgetLearned: (key) => request('DELETE', `/api/learned/${seg(key)}`),
       attention: () => request('GET', '/api/attention'),
@@ -627,6 +667,8 @@
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
+      // Settings › Tabs: take a tab back from Druzhe (an agent's own tab is closed).
+      releaseTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/release`, {}),
       agents: () => request('GET', '/api/agents'),
       // hosts: agent ids; omitted connects every agent found on this machine.
       connectAgents: (hosts) => request('POST', '/api/agents/connect', hosts ? { hosts } : {}),
@@ -777,9 +819,17 @@
     s.flows = s.flows || [];
     s.confirmations = s.confirmations || [];
     s.learned = s.learned || [];
+    // Mock profile values behind settings.profile_keys, shown only on request.
+    const profile = Object.fromEntries(((s.settings && s.settings.profile_keys) || []).map((k) => [k, `demo ${k}`]));
     let live = {
       run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || [],
       recaps: (s.recaps || []).slice().sort((a, b) => b.ended_at - a.ended_at),
+    };
+    // A newer release, so the banner and Settings › Updates have something to show.
+    let update = {
+      current: '0.1.0', latest: '0.1.2', url: 'https://github.com/turman17/druzhe/releases/tag/v0.1.2',
+      checked_at_ms: now() * 1000 - 3600e3, available: true, progress: null, error: null,
+      check: true, auto_install: false, extension: { version: '0.1.0', unpacked: true }, extension_outdated: false,
     };
     const subs = new Set();
     let script = (s.events || []).slice();
@@ -966,12 +1016,46 @@
         return json(200, overview(s.overview, period, Date.now()));
       }],
       ['GET', /^\/api\/settings$/, () => json(200, s.settings)],
+      ['GET', /^\/api\/updates$/, () => json(200, { ...update, ...s.settings.updates })],
+      ['POST', /^\/api\/updates\/check$/, () => {
+        if (!s.settings.updates.check) return json(200, { ...update, ...s.settings.updates });
+        update = { ...update, checked_at_ms: now() * 1000 };
+        emit('update', { ...update, ...s.settings.updates });
+        return json(200, { ...update, ...s.settings.updates });
+      }],
+      ['POST', /^\/api\/updates\/install$/, () => {
+        if (!update.available) return err(400, 'Druzhe is up to date');
+        update = { ...update, progress: `Updating to ${update.latest}…`, error: null };
+        emit('update', { ...update, ...s.settings.updates });
+        return json(200, { ...update, ...s.settings.updates });
+      }],
       ['PUT', /^\/api\/settings$/, (m, q, body) => {
-        const errs = view.settingsErrors(body);
+        // A section's change: absent fields keep what is saved, agents merge by id.
+        const next = { ...s.settings, ...body };
+        if (body.agents) next.agents = s.settings.agents.map((a) => ({ ...a, ...(body.agents.find((x) => x.id === a.id) || {}) }));
+        const errs = view.settingsErrors(next);
         const first = Object.entries(errs)[0];
         if (first) return err(400, `${first[0]}: ${first[1]}`);
-        s.settings = body;
+        s.settings = next;
         return json(200, s.settings);
+      }],
+      ['GET', /^\/api\/profile\/(.+)$/, (m) => {
+        const k = decodeURIComponent(m[1]);
+        return k in profile ? json(200, { key: k, value: profile[k] }) : err(400, `no profile value "${k}"`);
+      }],
+      ['PUT', /^\/api\/profile\/(.+)$/, (m, q, body) => {
+        const k = decodeURIComponent(m[1]);
+        if (!/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/.test(k)) return err(400, `"${k}" is not a profile key`);
+        profile[k] = String(body.value);
+        s.settings.profile_keys = Object.keys(profile);
+        return json(200, { keys: s.settings.profile_keys });
+      }],
+      ['DELETE', /^\/api\/profile\/(.+)$/, (m) => {
+        const k = decodeURIComponent(m[1]);
+        if (!(k in profile)) return err(400, `no profile value "${k}"`);
+        delete profile[k];
+        s.settings.profile_keys = Object.keys(profile);
+        return json(200, { keys: s.settings.profile_keys });
       }],
       ['GET', /^\/api\/learned$/, () => json(200, s.learned)],
       ['DELETE', /^\/api\/learned\/(.+)$/, (m) => {
@@ -991,7 +1075,17 @@
       ['POST', /^\/api\/connection\/tabs\/([^/]+)\/attach$/, (m) => {
         const c = live.connection;
         if (!c.tabs.some((t) => String(t.id) === m[1])) return err(404, 'tab not found');
-        const next = { ...c, tabs: c.tabs.map((t) => ({ ...t, attached: String(t.id) === m[1] })) };
+        const next = { ...c, tabs: c.tabs.map((t) => (String(t.id) === m[1] && !t.owner ? { ...t, owner: 'user' } : t)) };
+        emit('connection', next);
+        return json(200, next);
+      }],
+      // Settings › Tabs: a user tab is detached and its grant dropped; an agent tab is closed.
+      ['POST', /^\/api\/connection\/tabs\/([^/]+)\/release$/, (m) => {
+        const c = live.connection;
+        const t = c.tabs.find((x) => String(x.id) === m[1]);
+        if (!t) return err(404, 'tab not found');
+        const tabs = t.owner === 'agent' ? c.tabs.filter((x) => x !== t) : c.tabs.map((x) => (x === t ? { ...x, owner: null } : x));
+        const next = { ...c, tabs };
         emit('connection', next);
         return json(200, next);
       }],
@@ -1194,11 +1288,13 @@ function Select(_ref3) {
 function Seg({
   value,
   onChange,
-  items
+  items,
+  label
 }) {
   return /*#__PURE__*/React.createElement("div", {
     className: "ba-seg",
-    role: "group"
+    role: "group",
+    "aria-label": label
   }, items.map(it => /*#__PURE__*/React.createElement("button", {
     key: it.value,
     type: "button",
@@ -3862,21 +3958,30 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 
 /* ---- pages/Settings.jsx ---- */
 (function () {
+const _excluded = ["icon", "label"];
 function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
 function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t = null != arguments[r] ? arguments[r] : {}; r % 2 ? ownKeys(Object(t), !0).forEach(function (r) { _defineProperty(e, r, t[r]); }) : Object.getOwnPropertyDescriptors ? Object.defineProperties(e, Object.getOwnPropertyDescriptors(t)) : ownKeys(Object(t)).forEach(function (r) { Object.defineProperty(e, r, Object.getOwnPropertyDescriptor(t, r)); }); } return e; }
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
-/* Settings: providers (keys only as env: refs), tier -> model mapping incl. auto, allowlist defaults
-   and the folders uploads may read from.
-   The buttons the guard learned per site live on Approvals. */
+function _extends() { return _extends = Object.assign ? Object.assign.bind() : function (n) { for (var e = 1; e < arguments.length; e++) { var t = arguments[e]; for (var r in t) ({}).hasOwnProperty.call(t, r) && (n[r] = t[r]); } return n; }, _extends.apply(null, arguments); }
+function _objectWithoutProperties(e, t) { if (null == e) return {}; var o, r, i = _objectWithoutPropertiesLoose(e, t); if (Object.getOwnPropertySymbols) { var n = Object.getOwnPropertySymbols(e); for (r = 0; r < n.length; r++) o = n[r], -1 === t.indexOf(o) && {}.propertyIsEnumerable.call(e, o) && (i[o] = e[o]); } return i; }
+function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t = {}; for (var n in r) if ({}.hasOwnProperty.call(r, n)) { if (-1 !== e.indexOf(n)) continue; t[n] = r[n]; } return t; }
+/* Settings: the one place for Druzhe's settings (the extension's gear opens this page): approvals,
+   agents, sites, folders, your data (the profile values agents fill), tabs ("Any tab", which the
+   extension's switch edits too, and the tabs Druzhe may use), updates, token usage, and the models
+   standalone runs use. A section nav on the left (a strip on top when narrow) follows the scroll;
+   ?page=settings#tabs (or &section=tabs) opens a section. Switches and choices save at once and
+   show a "Saved" tick; lists and text keep Save/Discard, shown only while there are changes. Every
+   save sends only what changed. */
 (function () {
   const {
     Button,
-    Card,
+    Badge,
     Field,
     Input,
     Select,
+    Seg,
     Dot,
     Loading,
     ErrorLine,
@@ -3885,10 +3990,272 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
   } = window.BA.ui;
   const {
     settingsErrors,
-    uploadDirError
+    settingsPatch,
+    uploadDirError,
+    SECTIONS,
+    fmtAgo
   } = window.BA.view;
+  const NAV = [['approvals', 'Approvals'], ['agents', 'Agents'], ['sites', 'Sites'], ['folders', 'Folders'], ['data', 'Your data'], ['tabs', 'Tabs'], ['updates', 'Updates'], ['usage', 'Token usage'], ['models', 'Models']];
   const KINDS = ['anthropic', 'openai', 'openrouter', 'ollama', 'gemini'];
   const TIERS = [['cheap', 'single actions, form fills'], ['top', 'planning, recovery'], ['vision', 'screenshots when the AX tree is not enough']];
+  const OFF_WARNING = 'Druzhe will send payments, posts and forms without asking you. Anything it does is still logged.';
+  const ACCESS = [{
+    value: 'act',
+    label: 'Can act'
+  }, {
+    value: 'read',
+    label: 'Read only'
+  }, {
+    value: 'off',
+    label: 'Off'
+  }];
+  const NO_AUTO = {
+    save: () => {},
+    saved: null,
+    busy: null
+  };
+
+  // Stroke icons for the quiet buttons and tab rows; currentColor, 16px.
+  const ICONS = {
+    eye: 'M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8zM8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z',
+    eyeOff: 'M2 2l12 12M6.6 3.7A6.6 6.6 0 0 1 8 3.5c4 0 6.5 4.5 6.5 4.5a11 11 0 0 1-1.9 2.4M4.2 5A11 11 0 0 0 1.5 8S4 12.5 8 12.5c1 0 1.9-.3 2.7-.7M6.6 6.6a2 2 0 0 0 2.8 2.8',
+    edit: 'M11 2.5l2.5 2.5L6 12.5H3.5V10L11 2.5z',
+    trash: 'M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4',
+    x: 'M4 4l8 8M12 4l-8 8',
+    globe: 'M8 14.5A6.5 6.5 0 1 0 8 1.5a6.5 6.5 0 0 0 0 13zM1.5 8h13M8 1.5c1.8 1.8 2.6 4 2.6 6.5S9.8 12.7 8 14.5C6.2 12.7 5.4 10.5 5.4 8S6.2 3.3 8 1.5z',
+    check: 'M3 8.5l3 3 7-7'
+  };
+  function Icon({
+    name
+  }) {
+    return /*#__PURE__*/React.createElement("svg", {
+      width: "16",
+      height: "16",
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: "1.4",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      "aria-hidden": "true"
+    }, /*#__PURE__*/React.createElement("path", {
+      d: ICONS[name]
+    }));
+  }
+  function IconButton(_ref) {
+    let {
+        icon,
+        label
+      } = _ref,
+      rest = _objectWithoutProperties(_ref, _excluded);
+    return /*#__PURE__*/React.createElement(Button, _extends({
+      size: "sm",
+      variant: "ghost",
+      className: "ba-icon-btn",
+      "aria-label": label,
+      title: label.replace(/ .*/, '')
+    }, rest), /*#__PURE__*/React.createElement(Icon, {
+      name: icon
+    }));
+  }
+  function Saved({
+    on
+  }) {
+    return /*#__PURE__*/React.createElement("span", {
+      className: "ba-saved",
+      "data-on": on ? '' : undefined,
+      "aria-live": "polite"
+    }, on && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Icon, {
+      name: "check"
+    }), "Saved"));
+  }
+
+  // An on/off switch: a real checkbox (role=switch) so keyboard, labels and tests treat it as one.
+  function Switch({
+    id,
+    label,
+    checked,
+    disabled,
+    onChange
+  }) {
+    return /*#__PURE__*/React.createElement("span", {
+      className: "ba-switch"
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      role: "switch",
+      id: id,
+      "aria-label": label,
+      checked: checked,
+      disabled: disabled,
+      onChange: onChange
+    }), /*#__PURE__*/React.createElement("span", {
+      "aria-hidden": "true"
+    }));
+  }
+
+  // One setting: label and a one-line description on the left, the control on the right.
+  function Row({
+    label,
+    desc,
+    htmlFor,
+    tone,
+    children,
+    wide
+  }) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-row",
+      "data-tone": tone,
+      "data-wide": wide ? '' : undefined
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-text"
+    }, label && (htmlFor ? /*#__PURE__*/React.createElement("label", {
+      htmlFor: htmlFor,
+      className: "ba-set-label"
+    }, label) : /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-label"
+    }, label)), desc && /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-desc"
+    }, desc)), children && /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-control"
+    }, children));
+  }
+
+  // A switch row that saves at once.
+  function SwitchRow({
+    id,
+    label,
+    desc,
+    checked,
+    disabled,
+    onChange,
+    saved,
+    tone
+  }) {
+    return /*#__PURE__*/React.createElement(Row, {
+      label: label,
+      desc: desc,
+      htmlFor: `set-${id}`,
+      tone: tone
+    }, /*#__PURE__*/React.createElement(Saved, {
+      on: saved
+    }), /*#__PURE__*/React.createElement(Switch, {
+      id: `set-${id}`,
+      label: label,
+      checked: checked,
+      disabled: disabled,
+      onChange: e => onChange(e.target.checked)
+    }));
+  }
+
+  // A section: title, one-line description, rows; `bar` (Save/Discard) sticks to its bottom.
+  function Section({
+    id,
+    title,
+    desc,
+    badge,
+    tone,
+    bar,
+    children
+  }) {
+    return /*#__PURE__*/React.createElement("section", {
+      className: "ba-card ba-set",
+      id: id,
+      tabIndex: -1,
+      "data-tone": tone,
+      "aria-labelledby": `${id}-title`
+    }, /*#__PURE__*/React.createElement("header", {
+      className: "ba-set-head"
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        minWidth: 0
+      }
+    }, /*#__PURE__*/React.createElement("h2", {
+      id: `${id}-title`
+    }, title), /*#__PURE__*/React.createElement("p", null, desc)), badge), /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-body"
+    }, children), bar);
+  }
+
+  // A list of values (sites, folders) with a remove × each and an inline add field; Enter adds.
+  function ListEditor({
+    items,
+    onChange,
+    label,
+    placeholder,
+    addLabel,
+    empty,
+    validate,
+    hint
+  }) {
+    const [next, setNext] = React.useState('');
+    const list = items || [];
+    const v = next.trim();
+    const error = v ? validate && validate(v) || (list.includes(v) ? 'already listed' : null) : null;
+    const add = e => {
+      e.preventDefault();
+      if (!v || error) return;
+      onChange(list.concat([v]));
+      setNext('');
+    };
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-list"
+    }, list.length === 0 ? /*#__PURE__*/React.createElement("div", {
+      className: "ba-list-empty"
+    }, empty) : /*#__PURE__*/React.createElement("ul", null, list.map(d => /*#__PURE__*/React.createElement("li", {
+      key: d
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, d), /*#__PURE__*/React.createElement(IconButton, {
+      icon: "x",
+      label: `Remove ${d}`,
+      onClick: () => onChange(list.filter(x => x !== d))
+    })))), /*#__PURE__*/React.createElement("form", {
+      className: "ba-list-add",
+      onSubmit: add
+    }, /*#__PURE__*/React.createElement(Field, {
+      error: error,
+      hint: hint
+    }, /*#__PURE__*/React.createElement(Input, {
+      mono: true,
+      value: next,
+      placeholder: placeholder,
+      "aria-label": label,
+      onChange: e => setNext(e.target.value)
+    })), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      type: "submit",
+      disabled: !v || !!error
+    }, addLabel)));
+  }
+
+  // Unsaved changes in a list or text section: Discard and Save, stuck to the section's bottom.
+  function SaveBar({
+    busy,
+    bad,
+    onDiscard,
+    onSave
+  }) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-bar",
+      role: "region",
+      "aria-label": "Unsaved changes"
+    }, /*#__PURE__*/React.createElement(Dot, {
+      tone: "warn"
+    }), /*#__PURE__*/React.createElement("span", null, "Unsaved changes"), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      disabled: busy,
+      onClick: onDiscard,
+      style: {
+        marginLeft: 'auto'
+      }
+    }, "Discard"), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "primary",
+      disabled: busy || bad,
+      onClick: onSave
+    }, busy ? 'Saving…' : 'Save'));
+  }
   function TierRow({
     tier,
     hint,
@@ -3901,20 +4268,14 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     const [pid, ...rest] = auto ? ['auto'] : String(value || '').split('/');
     const model = rest.join('/');
     return /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'grid',
-        gridTemplateColumns: '110px 170px minmax(0, 1fr)',
-        gap: 10,
-        alignItems: 'start',
-        padding: '8px 0'
-      }
+      className: "ba-tier-row"
     }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
       className: "mono",
       style: {
         color: `var(--tier-${tier})`
       }
     }, tier), /*#__PURE__*/React.createElement("div", {
-      className: "ba-hint"
+      className: "ba-set-desc"
     }, hint)), /*#__PURE__*/React.createElement(Select, {
       value: pid,
       "aria-label": `${tier} provider`,
@@ -3938,133 +4299,446 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     })));
   }
 
-  // guard.upload_dirs: the only folders `upload` may read files from. Saved with the other settings.
+  // guard.upload_dirs: the only folders `upload` may read files from.
   function UploadFolders({
     dirs,
-    onChange
+    onChange,
+    bar
   }) {
-    const [next, setNext] = React.useState('');
-    const list = dirs || [];
-    const error = next.trim() ? uploadDirError(next) || (list.includes(next.trim()) ? 'already listed' : null) : null;
-    const add = () => {
-      onChange(list.concat([next.trim()]));
-      setNext('');
-    };
-    return /*#__PURE__*/React.createElement(Card, {
-      title: "Upload folders",
-      meta: "uploads may only read files from these folders"
-    }, list.length === 0 ? /*#__PURE__*/React.createElement("div", {
-      className: "ba-hint"
-    }, "No folders yet: every upload asks you to allow its folder first.") : list.map(d => /*#__PURE__*/React.createElement("div", {
-      key: d,
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'center',
-        padding: '4px 0'
-      }
-    }, /*#__PURE__*/React.createElement("span", {
-      className: "mono"
-    }, d), /*#__PURE__*/React.createElement(Button, {
-      size: "sm",
-      variant: "ghost",
-      "aria-label": `Remove ${d}`,
-      style: {
-        marginLeft: 'auto'
-      },
-      onClick: () => onChange(list.filter(x => x !== d))
-    }, "\u2715"))), /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'start',
-        marginTop: 8
-      }
-    }, /*#__PURE__*/React.createElement(Field, {
-      error: error,
-      hint: "absolute or ~/ path to an existing folder; not your whole home folder"
-    }, /*#__PURE__*/React.createElement(Input, {
-      mono: true,
-      value: next,
+    return /*#__PURE__*/React.createElement(Section, {
+      id: "folders",
+      title: "Folders",
+      desc: "Uploads may only read files from these folders.",
+      bar: bar
+    }, /*#__PURE__*/React.createElement(ListEditor, {
+      items: dirs,
+      onChange: onChange,
+      label: "Upload folder",
       placeholder: "~/Documents/cv",
-      "aria-label": "Upload folder",
-      onChange: e => setNext(e.target.value)
-    })), /*#__PURE__*/React.createElement(Button, {
-      size: "sm",
-      onClick: add,
-      disabled: !next.trim() || !!error
-    }, "Add folder")));
+      addLabel: "Add folder",
+      empty: "No folders yet: every upload asks you to allow its folder first.",
+      validate: uploadDirError,
+      hint: "Absolute or ~/ path to an existing folder; not your whole home folder."
+    }));
   }
-  function Settings({
+
+  // approvals.mode, approvals.trusted_sites and native_dialog. Turning approvals off is a caution
+  // switch: it takes a second, explicit click, then saves at once like the other switches.
+  function ApprovalsCard({
+    draft,
+    setDraft,
+    bar,
+    go,
+    auto = NO_AUTO
+  }) {
+    const [confirming, setConfirming] = React.useState(false);
+    const off = draft.approvals_mode === 'off';
+    return /*#__PURE__*/React.createElement(Section, {
+      id: "approvals",
+      title: "Approvals",
+      desc: "When and where Druzhe asks you before it sends anything.",
+      bar: bar,
+      tone: off ? 'warn' : undefined,
+      badge: off ? /*#__PURE__*/React.createElement(Badge, {
+        tone: "warn"
+      }, "Approvals off") : /*#__PURE__*/React.createElement(Badge, {
+        tone: "accent"
+      }, "Asking")
+    }, /*#__PURE__*/React.createElement(Row, {
+      desc: off ? 'Approvals are off: Druzhe sends without asking. Everything is still logged.' : 'Druzhe asks you before anything that sends data: forms, posts, payments.'
+    }), /*#__PURE__*/React.createElement(Row, {
+      label: "Trusted sites",
+      desc: "No asking when a page on one of these sites sends to one of them. Anything going elsewhere, or from another site's frame, is still asked and logged. Without http:// a site is trusted over https only.",
+      wide: true
+    }, /*#__PURE__*/React.createElement(ListEditor, {
+      items: draft.trusted_sites,
+      onChange: trusted_sites => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+        trusted_sites
+      })),
+      label: "Trusted site",
+      placeholder: "shop.example.com",
+      addLabel: "Add site",
+      empty: "None: Druzhe asks on every site."
+    })), /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "native",
+      label: "Also ask in a system dialog",
+      checked: draft.native_dialog === true,
+      disabled: auto.busy === 'native_dialog',
+      saved: auto.saved === 'native_dialog',
+      desc: "Off: approvals appear in the extension (side panel, popup, a Chrome notification) and on this dashboard; the system dialog shows only when neither is open.",
+      onChange: on => auto.save('native_dialog', {
+        native_dialog: on
+      })
+    }), /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "noask",
+      tone: "warn",
+      label: "Don't ask me (all sites)",
+      checked: off || confirming,
+      disabled: auto.busy === 'approvals_mode',
+      saved: auto.saved === 'approvals_mode',
+      desc: "Caution: Druzhe then sends forms, posts and payments with no approval. Off by default. CAPTCHAs still come to you; agents still never see your profile values.",
+      onChange: on => {
+        if (on) setConfirming(true);else {
+          setConfirming(false);
+          auto.save('approvals_mode', {
+            approvals_mode: 'ask'
+          });
+        }
+      }
+    }), confirming && !off && /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-confirm",
+      role: "alertdialog",
+      "aria-label": "Turn approvals off?"
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontWeight: 600
+      }
+    }, OFF_WARNING), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        gap: 8,
+        flexWrap: 'wrap'
+      }
+    }, /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      onClick: () => setConfirming(false)
+    }, "Keep asking"), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "danger",
+      onClick: () => {
+        setConfirming(false);
+        auto.save('approvals_mode', {
+          approvals_mode: 'off'
+        });
+      }
+    }, "Turn approvals off"))), /*#__PURE__*/React.createElement(Row, {
+      label: "Remembered buttons",
+      desc: "Buttons you chose to always allow or always ask."
+    }, /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      onClick: () => go && go('approvals')
+    }, "Open \u2192")));
+  }
+
+  // [agents.<id>] access: Can act, Read only (look, read, navigate) or Off (every tool refused).
+  function AgentAccess({
+    agents,
+    onChange,
+    auto = NO_AUTO
+  }) {
+    return /*#__PURE__*/React.createElement(Section, {
+      id: "agents",
+      title: "Agents",
+      desc: "What each agent may do through Druzhe."
+    }, (agents || []).map(a => /*#__PURE__*/React.createElement(Row, {
+      key: a.id,
+      label: a.label
+    }, /*#__PURE__*/React.createElement(Saved, {
+      on: auto.saved === `agent:${a.id}`
+    }), /*#__PURE__*/React.createElement(Seg, {
+      label: `${a.label} access`,
+      value: a.access,
+      items: ACCESS,
+      onChange: access => {
+        if (access !== a.access) onChange(_objectSpread(_objectSpread({}, a), {}, {
+          access
+        }));
+      }
+    }))), /*#__PURE__*/React.createElement(Row, {
+      desc: "Read only: looks, reads and navigates; never clicks, types, uploads or runs flows. Off: every tool is refused, and the agent is told why."
+    }), /*#__PURE__*/React.createElement(Row, {
+      tone: "warn",
+      desc: "A convenience, not a lock: agents are told apart by the name they report, and an agent that can run commands on this computer can still use the druzhe command line."
+    }));
+  }
+
+  // The profile (vault). Saved at once, not with the draft; a value is fetched only on Show or Edit.
+  function YourData({
     api,
+    keys,
+    onKeys,
     toast
   }) {
-    const res = useAsync(() => api.settings(), [api]);
-    const [draft, setDraft] = React.useState(null);
-    const [busy, setBusy] = React.useState(false);
-    React.useEffect(() => {
-      if (res.data) setDraft(JSON.parse(JSON.stringify(res.data)));
-    }, [res.data]);
-    if (!draft) return /*#__PURE__*/React.createElement("div", {
-      className: "ba-page"
-    }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Settings"
-    }), /*#__PURE__*/React.createElement(ErrorLine, {
-      error: res.error,
-      onRetry: res.reload
-    }), !res.error && /*#__PURE__*/React.createElement(Loading, null));
-    const errs = settingsErrors(draft);
-    const dirty = JSON.stringify(draft) !== JSON.stringify(res.data);
-    const setProvider = (i, patch) => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
-      providers: draft.providers.map((p, k) => k === i ? _objectSpread(_objectSpread({}, p), patch) : p)
-    }));
-    const save = async () => {
-      setBusy(true);
-      const clean = _objectSpread(_objectSpread({}, draft), {}, {
-        allowlist: _objectSpread(_objectSpread({}, draft.allowlist), {}, {
-          default_origins: draft.allowlist.default_origins.filter(Boolean)
-        })
-      });
+    const [shown, setShown] = React.useState({});
+    const [editing, setEditing] = React.useState(null);
+    const [key, setKey] = React.useState('');
+    const [value, setValue] = React.useState('');
+    const act = async work => {
       try {
-        res.setData(await api.saveSettings(clean));
-        toast('settings saved');
+        onKeys((await work()).keys);
+        return true;
+      } catch (e) {
+        toast(e.message, 'danger');
+        return false;
+      }
+    };
+    const fetch = async k => {
+      try {
+        return (await api.profileShow(k)).value;
+      } catch (e) {
+        toast(e.message, 'danger');
+        return null;
+      }
+    };
+    const show = async k => {
+      const v = await fetch(k);
+      if (v != null) setShown(_objectSpread(_objectSpread({}, shown), {}, {
+        [k]: v
+      }));
+    };
+    const hide = k => {
+      const n = _objectSpread({}, shown);
+      delete n[k];
+      setShown(n);
+    };
+    const edit = async k => {
+      const v = await fetch(k);
+      if (v != null) setEditing({
+        key: k,
+        value: v
+      });
+    };
+    const saveEdit = async e => {
+      e.preventDefault();
+      if (await act(() => api.profilePut(editing.key, editing.value))) {
+        hide(editing.key);
+        setEditing(null);
+      }
+    };
+    const add = e => {
+      e.preventDefault();
+      const k = key.trim();
+      if (!k) return;
+      hide(k);
+      act(() => api.profilePut(k, value));
+      setKey('');
+      setValue('');
+    };
+    return /*#__PURE__*/React.createElement(Section, {
+      id: "data",
+      title: "Your data",
+      desc: "Agents only ever see {{profile.key}}; Druzhe fills the value in at the page. Saved at once."
+    }, (keys || []).length === 0 ? /*#__PURE__*/React.createElement(Row, {
+      desc: "Nothing saved yet."
+    }) : /*#__PURE__*/React.createElement("div", {
+      className: "ba-table-wrap"
+    }, /*#__PURE__*/React.createElement("table", {
+      className: "ba-table ba-data"
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "Key"), /*#__PURE__*/React.createElement("th", null, "Value"), /*#__PURE__*/React.createElement("th", null, /*#__PURE__*/React.createElement("span", {
+      className: "ba-sr"
+    }, "Actions")))), /*#__PURE__*/React.createElement("tbody", null, keys.map(k => editing && editing.key === k ? /*#__PURE__*/React.createElement("tr", {
+      key: k
+    }, /*#__PURE__*/React.createElement("td", {
+      className: "mono"
+    }, k), /*#__PURE__*/React.createElement("td", {
+      colSpan: 2
+    }, /*#__PURE__*/React.createElement("form", {
+      className: "ba-list-add",
+      onSubmit: saveEdit
+    }, /*#__PURE__*/React.createElement(Input, {
+      mono: true,
+      autoFocus: true,
+      value: editing.value,
+      "aria-label": `Value of ${k}`,
+      onChange: e => setEditing(_objectSpread(_objectSpread({}, editing), {}, {
+        value: e.target.value
+      }))
+    }), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      onClick: () => setEditing(null)
+    }, "Cancel"), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "primary",
+      type: "submit"
+    }, "Save")))) : /*#__PURE__*/React.createElement("tr", {
+      key: k
+    }, /*#__PURE__*/React.createElement("td", {
+      className: "mono"
+    }, k), /*#__PURE__*/React.createElement("td", {
+      className: "mono ba-data-value",
+      "data-masked": k in shown ? undefined : ''
+    }, k in shown ? shown[k] : '••••••'), /*#__PURE__*/React.createElement("td", {
+      className: "ba-data-actions"
+    }, k in shown ? /*#__PURE__*/React.createElement(IconButton, {
+      icon: "eyeOff",
+      label: `Hide ${k}`,
+      onClick: () => hide(k)
+    }) : /*#__PURE__*/React.createElement(IconButton, {
+      icon: "eye",
+      label: `Show ${k}`,
+      onClick: () => show(k)
+    }), /*#__PURE__*/React.createElement(IconButton, {
+      icon: "edit",
+      label: `Edit ${k}`,
+      onClick: () => edit(k)
+    }), /*#__PURE__*/React.createElement(IconButton, {
+      icon: "trash",
+      label: `Delete ${k}`,
+      onClick: () => {
+        hide(k);
+        act(() => api.profileDelete(k));
+      }
+    }))))))), /*#__PURE__*/React.createElement("form", {
+      className: "ba-list-add ba-data-add",
+      onSubmit: add
+    }, /*#__PURE__*/React.createElement(Input, {
+      mono: true,
+      value: key,
+      placeholder: "key, e.g. phone",
+      "aria-label": "Profile key",
+      onChange: e => setKey(e.target.value)
+    }), /*#__PURE__*/React.createElement(Input, {
+      mono: true,
+      value: value,
+      placeholder: "value",
+      "aria-label": "Profile value",
+      onChange: e => setValue(e.target.value)
+    }), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      type: "submit",
+      disabled: !key.trim()
+    }, "Save value")));
+  }
+
+  // Settings › Tabs: "Any tab" (the extension's side panel switch is the same setting) and the tabs
+  // Druzhe may use, each with a way to take it back.
+  function TabsCard({
+    api,
+    toast,
+    anyTab,
+    onAnyTab,
+    busy,
+    saved,
+    connection
+  }) {
+    const c = connection;
+    const tabs = c && c.tabs || [];
+    const used = tabs.filter(t => t.owner);
+    const others = tabs.filter(t => !t.owner);
+    const act = async work => {
+      try {
+        await work();
       } catch (e) {
         toast(e.message, 'danger');
       }
-      setBusy(false);
     };
-    return /*#__PURE__*/React.createElement("div", {
-      className: "ba-page"
-    }, /*#__PURE__*/React.createElement(PageHead, {
-      title: "Settings",
-      sub: "saved to the daemon config; applies to the next run"
-    }, /*#__PURE__*/React.createElement(Button, {
-      variant: "ghost",
-      onClick: () => setDraft(JSON.parse(JSON.stringify(res.data))),
-      disabled: !dirty || busy
-    }, "Discard"), /*#__PURE__*/React.createElement(Button, {
-      variant: "primary",
-      onClick: save,
-      disabled: !dirty || busy || Object.keys(errs).length > 0
-    }, busy ? 'Saving…' : 'Save settings')), /*#__PURE__*/React.createElement("div", {
-      className: "ba-grid"
-    }, /*#__PURE__*/React.createElement(Card, {
-      title: "Providers",
-      meta: "keys are env: references; the key itself never touches this page",
-      actions: /*#__PURE__*/React.createElement(Button, {
-        size: "sm",
-        onClick: () => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
-          providers: draft.providers.concat([{
-            id: '',
-            kind: 'openai',
-            base_url: null,
-            api_key: '',
-            key_present: false
-          }])
-        }))
-      }, "+ Add provider"),
-      pad: false
+    const row = (t, action) => /*#__PURE__*/React.createElement("li", {
+      key: t.id,
+      className: "ba-tab-row"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "ba-tab-icon"
+    }, /*#__PURE__*/React.createElement(Icon, {
+      name: "globe"
+    })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        minWidth: 0,
+        flex: 1
+      }
     }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-ellipsis"
+    }, t.title || 'untitled'), /*#__PURE__*/React.createElement("div", {
+      className: "mono ba-ellipsis ba-set-desc"
+    }, t.url)), action);
+    return /*#__PURE__*/React.createElement(Section, {
+      id: "tabs",
+      title: "Tabs",
+      desc: "The tabs Druzhe may use, and taking them back."
+    }, /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "anytab",
+      label: "Any tab",
+      checked: anyTab === true,
+      disabled: busy,
+      saved: saved,
+      onChange: onAnyTab,
+      desc: "Druzhe can read and act in every tab you have open. Off: only the tabs it opened and the ones you hand it. The extension's side panel has the same switch."
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-sub"
+    }, "In use"), used.length === 0 ? /*#__PURE__*/React.createElement(Row, {
+      desc: c && c.status === 'connected' ? 'No tabs in use. Druzhe opens its own, or hand it one from the extension\'s side panel.' : 'Not connected to Chrome.'
+    }) : /*#__PURE__*/React.createElement("ul", {
+      className: "ba-tab-list"
+    }, used.map(t => {
+      const label = t.owner === 'agent' ? 'Close' : 'Detach';
+      return row(t, /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Badge, {
+        tone: t.owner === 'agent' ? 'accent' : 'outline'
+      }, t.owner === 'agent' ? 'Agent' : 'You'), /*#__PURE__*/React.createElement(Button, {
+        size: "sm",
+        "aria-label": `${label} ${t.title || t.url}`,
+        onClick: () => act(() => api.releaseTab(t.id))
+      }, label)));
+    })), others.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-sub"
+    }, "Other open tabs"), /*#__PURE__*/React.createElement("ul", {
+      className: "ba-tab-list"
+    }, others.map(t => row(t, /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      "aria-label": `Attach ${t.title || t.url}`,
+      onClick: () => act(() => api.attachTab(t.id)),
+      disabled: c.status !== 'connected'
+    }, "Attach"))))));
+  }
+
+  // Providers and tier mapping: only `druzhe run` with the user's own API keys needs them, so the
+  // section starts collapsed.
+  function ModelsCard({
+    draft,
+    setDraft,
+    errs,
+    bar
+  }) {
+    const [open, setOpen] = React.useState(false);
+    const setProvider = (i, patch) => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+      providers: draft.providers.map((p, k) => k === i ? _objectSpread(_objectSpread({}, p), patch) : p)
+    }));
+    return /*#__PURE__*/React.createElement(Section, {
+      id: "models",
+      title: "Models (standalone runs)",
+      desc: "Only needed for druzhe run with your own API keys; agents like Claude Code use their own model.",
+      bar: bar,
+      badge: /*#__PURE__*/React.createElement(Button, {
+        size: "sm",
+        variant: "ghost",
+        "aria-expanded": open,
+        "aria-controls": "models-body",
+        onClick: () => setOpen(!open)
+      }, open ? 'Hide' : 'Show')
+    }, !open ? /*#__PURE__*/React.createElement(Row, {
+      desc: `${draft.providers.length} ${draft.providers.length === 1 ? 'provider' : 'providers'} · tiers ${['cheap', 'top', 'vision'].map(t => draft.tiers[t]).join(', ')}`
+    }) : /*#__PURE__*/React.createElement("div", {
+      id: "models-body",
+      className: "ba-grid",
+      style: {
+        gap: 16,
+        paddingTop: 12
+      }
+    }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        marginBottom: 8,
+        flexWrap: 'wrap'
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "ba-set-label"
+    }, "Providers"), /*#__PURE__*/React.createElement("span", {
+      className: "ba-set-desc"
+    }, "keys are env: references; the key itself never touches this page"), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      style: {
+        marginLeft: 'auto'
+      },
+      onClick: () => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+        providers: draft.providers.concat([{
+          id: '',
+          kind: 'openai',
+          base_url: null,
+          api_key: '',
+          key_present: false
+        }])
+      }))
+    }, "+ Add provider")), /*#__PURE__*/React.createElement("div", {
       className: "ba-table-wrap"
     }, /*#__PURE__*/React.createElement("table", {
       className: "ba-table"
@@ -4096,7 +4770,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       "aria-label": "Provider kind"
     })), /*#__PURE__*/React.createElement("td", {
       style: {
-        minWidth: 220
+        minWidth: 200
       }
     }, /*#__PURE__*/React.createElement(Input, {
       mono: true,
@@ -4108,7 +4782,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       "aria-label": "Base URL"
     })), /*#__PURE__*/React.createElement("td", {
       style: {
-        minWidth: 240
+        minWidth: 220
       }
     }, /*#__PURE__*/React.createElement(Field, {
       error: errs['key:' + p.id],
@@ -4129,17 +4803,17 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
         api_key: e.target.value || null
       }),
       "aria-label": "API key reference"
-    }))), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(Button, {
-      size: "sm",
-      variant: "ghost",
-      "aria-label": `Remove ${p.id}`,
+    }))), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(IconButton, {
+      icon: "x",
+      label: `Remove ${p.id || 'provider'}`,
       onClick: () => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
         providers: draft.providers.filter((_, k) => k !== i)
       }))
-    }, "\u2715")))))))), /*#__PURE__*/React.createElement(Card, {
-      title: "Tier mapping",
-      meta: "replay needs no model; escalation goes cheap \u2192 top \u2192 vision"
-    }, TIERS.map(([tier, hint]) => /*#__PURE__*/React.createElement(TierRow, {
+    })))))))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-label"
+    }, "Tier mapping"), /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-desc"
+    }, "Replay needs no model; escalation goes cheap \u2192 top \u2192 vision."), TIERS.map(([tier, hint]) => /*#__PURE__*/React.createElement(TierRow, {
       key: tier,
       tier: tier,
       hint: hint,
@@ -4151,83 +4825,355 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
           [tier]: v
         })
       }))
-    }))), /*#__PURE__*/React.createElement(Card, {
-      title: "Allowlist defaults",
-      meta: "each task starts with these origins"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "ba-grid",
-      style: {
-        gap: 12
+    })))));
+  }
+
+  // Settings › Updates: versions, "Check now", Update (only when newer), and the two [updates]
+  // switches. An unpacked extension isn't updated by Chrome: say how to rebuild it.
+  function UpdatesCard({
+    api,
+    toast,
+    status,
+    draft,
+    auto = NO_AUTO
+  }) {
+    const [st, setSt] = React.useState(null);
+    const u = st || status;
+    const prefs = draft.updates || {
+      check: true,
+      auto_install: false
+    };
+    const act = async work => {
+      try {
+        setSt(await work());
+      } catch (e) {
+        toast(e.message, 'danger');
       }
-    }, /*#__PURE__*/React.createElement(Field, {
-      label: "Default origins",
-      hint: "one per line; * matches a subdomain"
-    }, /*#__PURE__*/React.createElement("textarea", {
-      className: "ba-textarea",
-      rows: 5,
-      value: draft.allowlist.default_origins.join('\n'),
-      onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
+    };
+    const set = (k, on) => auto.save(`updates.${k}`, {
+      updates: _objectSpread(_objectSpread({}, prefs), {}, {
+        [k]: on
+      })
+    });
+    return /*#__PURE__*/React.createElement(Section, {
+      id: "updates",
+      title: "Updates",
+      desc: "One request a day to GitHub; nothing when checks are off.",
+      badge: u && u.available ? /*#__PURE__*/React.createElement(Badge, {
+        tone: "accent"
+      }, u.latest, " available") : null
+    }, u ? /*#__PURE__*/React.createElement("div", {
+      className: "ba-versions"
+    }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      className: "eyebrow"
+    }, "This version"), /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, u.current)), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      className: "eyebrow"
+    }, "Latest"), /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, u.latest ? u.available ? `${u.latest} (new)` : u.latest : 'not checked yet')), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      className: "eyebrow"
+    }, "Last checked"), /*#__PURE__*/React.createElement("span", {
+      className: "mono"
+    }, u.checked_at_ms ? fmtAgo(u.checked_at_ms / 1000) : 'never'))) : /*#__PURE__*/React.createElement(Row, {
+      desc: "No update info from the daemon."
+    }), u && (u.progress || u.error) && /*#__PURE__*/React.createElement(Row, {
+      tone: u.error ? 'danger' : undefined,
+      desc: u.error || u.progress
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "ba-set-actions"
+    }, /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      disabled: !prefs.check,
+      onClick: () => act(() => api.checkUpdates())
+    }, "Check now"), u && u.available && !u.progress && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "primary",
+      onClick: () => act(() => api.installUpdate())
+    }, "Update to ", u.latest), u && u.url && /*#__PURE__*/React.createElement("a", {
+      className: "ba-btn ghost sm",
+      href: u.url,
+      target: "_blank",
+      rel: "noopener"
+    }, "What's new \u2197")), /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "upcheck",
+      label: "Check for updates",
+      desc: "Once a day. Off: Druzhe never asks GitHub.",
+      checked: prefs.check,
+      disabled: auto.busy === 'updates.check',
+      saved: auto.saved === 'updates.check',
+      onChange: on => set('check', on)
+    }), /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "upauto",
+      label: "Install updates by itself",
+      desc: "While nothing runs, then tells you.",
+      checked: prefs.auto_install,
+      disabled: !prefs.check || auto.busy === 'updates.auto_install',
+      saved: auto.saved === 'updates.auto_install',
+      onChange: on => set('auto_install', on)
+    }), u && u.extension_outdated && /*#__PURE__*/React.createElement(Row, {
+      tone: "warn",
+      desc: /*#__PURE__*/React.createElement("span", null, "Your extension is unpacked (", u.extension.version, "), so Chrome won't update it; rebuild it with ", /*#__PURE__*/React.createElement("code", null, "npm --prefix extension run build"), " and reload it in chrome://extensions.")
+    }));
+  }
+
+  // The section a link asks for: ?section=… (in-app links) or #… (shareable anchors; a #token=…
+  // fragment is the API's and never names a section).
+  function wantedSection(params) {
+    if (params && params.section) return params.section;
+    const h = typeof location !== 'undefined' ? String(location.hash || '').replace(/^#/, '') : '';
+    return NAV.some(([id]) => id === h) ? h : null;
+  }
+
+  // The section nav: anchors, the one in view marked aria-current.
+  function SectionNav({
+    current,
+    onPick
+  }) {
+    return /*#__PURE__*/React.createElement("nav", {
+      className: "ba-set-nav",
+      "aria-label": "Settings sections"
+    }, NAV.map(([id, label]) => /*#__PURE__*/React.createElement("a", {
+      key: id,
+      href: `#${id}`,
+      "aria-current": current === id ? 'true' : undefined,
+      onClick: e => onPick(e, id)
+    }, label)));
+  }
+  const pick = (o, keys) => Object.fromEntries(keys.filter(k => k in o).map(k => [k, o[k]]));
+  // Which section a settingsErrors key belongs to.
+  const errSection = k => k.startsWith('upload:') ? 'folders' : 'models';
+  function Settings({
+    api,
+    toast,
+    live,
+    go,
+    params
+  }) {
+    const res = useAsync(() => api.settings(), [api]);
+    const [edited, setDraft] = React.useState(null);
+    const [busy, setBusy] = React.useState(null);
+    const [saved, setSaved] = React.useState(null);
+    const wanted = wantedSection(params);
+    const [current, setCurrent] = React.useState(wanted || NAV[0][0]);
+    React.useEffect(() => {
+      const el = wanted && res.data && document.getElementById(wanted);
+      if (el && el.scrollIntoView) {
+        el.scrollIntoView({
+          block: 'start'
+        });
+        setCurrent(wanted);
+      }
+    }, [wanted, !!res.data]);
+    // Follow the scroll: the current section is the last one whose top has passed a third of the
+    // viewport (or the last section at the very bottom).
+    React.useEffect(() => {
+      if (!res.data) return undefined;
+      let frame = 0;
+      const onScroll = () => {
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => {
+          const line = window.innerHeight / 3;
+          let at = NAV[0][0];
+          for (const [id] of NAV) {
+            const el = document.getElementById(id);
+            if (el && el.getBoundingClientRect().top <= line) at = id;
+          }
+          if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) at = NAV[NAV.length - 1][0];
+          setCurrent(at);
+        });
+      };
+      window.addEventListener('scroll', onScroll, {
+        passive: true
+      });
+      return () => {
+        window.removeEventListener('scroll', onScroll);
+        cancelAnimationFrame(frame);
+      };
+    }, [!!res.data]);
+    // On narrow screens the nav is a strip: keep the current link in view.
+    React.useEffect(() => {
+      const a = typeof document !== 'undefined' && document.querySelector('.ba-set-nav [aria-current]');
+      if (a && a.scrollIntoView) a.scrollIntoView({
+        block: 'nearest',
+        inline: 'nearest'
+      });
+    }, [current]);
+    React.useEffect(() => {
+      if (!saved) return undefined;
+      const t = setTimeout(() => setSaved(null), 1800);
+      return () => clearTimeout(t);
+    }, [saved]);
+    const loaded = res.data;
+    const draft = edited || loaded;
+    if (!draft) return /*#__PURE__*/React.createElement("div", {
+      className: "ba-page"
+    }, /*#__PURE__*/React.createElement(PageHead, {
+      title: "Settings"
+    }), /*#__PURE__*/React.createElement(ErrorLine, {
+      error: res.error,
+      onRetry: res.reload
+    }), !res.error && /*#__PURE__*/React.createElement(Loading, null));
+    const errs = settingsErrors(draft);
+    // Saves `patch`, then shows what was saved for those fields only: other unsaved edits stay.
+    const commit = async (tag, patch, keys) => {
+      setBusy(tag);
+      try {
+        const next = await api.saveSettings(patch);
+        res.setData(next);
+        if (edited) setDraft(_objectSpread(_objectSpread(_objectSpread({}, edited), pick(next, keys)), {}, {
+          profile_keys: next.profile_keys
+        }));
+        setBusy(null);
+        return true;
+      } catch (e) {
+        toast(e.message, 'danger');
+        setBusy(null);
+        return false;
+      }
+    };
+    // Switches and choices: saved at once, with a tick.
+    const auto = {
+      busy,
+      saved,
+      save: async (tag, patch) => {
+        if (await commit(tag, patch, Object.keys(patch))) setSaved(tag);
+      }
+    };
+    // Lists and text: Discard and Save, shown while the section has changes.
+    const bar = sec => {
+      const patch = settingsPatch(draft, loaded, SECTIONS[sec]);
+      if (Object.keys(patch).length === 0) return null;
+      const bad = Object.keys(errs).some(k => errSection(k) === sec);
+      return /*#__PURE__*/React.createElement(SaveBar, {
+        busy: busy === sec,
+        bad: bad,
+        onDiscard: () => setDraft(_objectSpread(_objectSpread({}, draft), pick(loaded, SECTIONS[sec]))),
+        onSave: async () => {
+          if (await commit(sec, patch, SECTIONS[sec])) toast('saved');
+        }
+      });
+    };
+    const onPick = (e, id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      e.preventDefault();
+      el.scrollIntoView({
+        block: 'start',
+        behavior: 'smooth'
+      });
+      history.replaceState(null, '', location.pathname + location.search + '#' + id);
+      setCurrent(id);
+      el.focus({
+        preventScroll: true
+      });
+    };
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-page ba-settings"
+    }, /*#__PURE__*/React.createElement(PageHead, {
+      title: "Settings",
+      sub: "All of Druzhe's settings. Switches save at once; lists save with their section's Save."
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "ba-settings-layout"
+    }, /*#__PURE__*/React.createElement(SectionNav, {
+      current: current,
+      onPick: onPick
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "ba-settings-main"
+    }, /*#__PURE__*/React.createElement(ApprovalsCard, {
+      draft: draft,
+      setDraft: setDraft,
+      go: go,
+      auto: auto,
+      bar: bar('approvals')
+    }), /*#__PURE__*/React.createElement(AgentAccess, {
+      agents: draft.agents,
+      auto: auto,
+      onChange: a => auto.save(`agent:${a.id}`, {
+        agents: [a]
+      })
+    }), /*#__PURE__*/React.createElement(Section, {
+      id: "sites",
+      title: "Sites",
+      desc: "The sites Druzhe may open. Empty: any site; otherwise any other site is blocked.",
+      bar: bar('sites')
+    }, /*#__PURE__*/React.createElement(ListEditor, {
+      items: draft.allowlist.default_origins,
+      label: "Allowed site",
+      placeholder: "https://shop.example.com",
+      addLabel: "Add site",
+      empty: "Any site: no list yet.",
+      hint: "* matches a subdomain, e.g. https://*.substack.com",
+      onChange: default_origins => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
         allowlist: _objectSpread(_objectSpread({}, draft.allowlist), {}, {
-          default_origins: e.target.value.split('\n').map(s => s.trim()).filter((s, i, a) => s || i === a.length - 1)
+          default_origins
         })
       }))
-    })), /*#__PURE__*/React.createElement("label", {
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'center',
-        fontSize: 'var(--fs-sm)'
-      }
-    }, /*#__PURE__*/React.createElement("input", {
-      type: "checkbox",
-      checked: draft.allowlist.ask_on_new_origin,
-      onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
-        allowlist: _objectSpread(_objectSpread({}, draft.allowlist), {}, {
-          ask_on_new_origin: e.target.checked
-        })
-      }))
-    }), "Ask before visiting an origin outside the list (otherwise block it)"))), /*#__PURE__*/React.createElement(UploadFolders, {
+    })), /*#__PURE__*/React.createElement(UploadFolders, {
       dirs: draft.upload_dirs,
       onChange: upload_dirs => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
         upload_dirs
-      }))
-    }), /*#__PURE__*/React.createElement(Card, {
+      })),
+      bar: bar('folders')
+    }), /*#__PURE__*/React.createElement(YourData, {
+      api: api,
+      keys: draft.profile_keys,
+      toast: toast,
+      onKeys: profile_keys => {
+        res.setData(_objectSpread(_objectSpread({}, loaded), {}, {
+          profile_keys
+        }));
+        if (edited) setDraft(_objectSpread(_objectSpread({}, edited), {}, {
+          profile_keys
+        }));
+      }
+    }), /*#__PURE__*/React.createElement(TabsCard, {
+      api: api,
+      toast: toast,
+      connection: live && live.connection,
+      anyTab: draft.any_tab,
+      busy: busy === 'any_tab',
+      saved: saved === 'any_tab',
+      onAnyTab: on => auto.save('any_tab', {
+        any_tab: on
+      })
+    }), /*#__PURE__*/React.createElement(UpdatesCard, {
+      api: api,
+      toast: toast,
+      status: live && live.update,
+      draft: draft,
+      auto: auto
+    }), /*#__PURE__*/React.createElement(Section, {
+      id: "usage",
       title: "Token usage",
-      meta: "for the Overview page"
-    }, /*#__PURE__*/React.createElement("label", {
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'center',
-        fontSize: 'var(--fs-sm)'
-      }
-    }, /*#__PURE__*/React.createElement("input", {
-      type: "checkbox",
+      desc: "Where the Overview page gets token counts."
+    }, /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "agentlogs",
+      label: "Read my agents' logs",
       checked: draft.read_agent_logs !== false,
-      onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
-        read_agent_logs: e.target.checked
-      }))
-    }), "Read token usage from my agents' logs (Claude Code, Codex). Only usage numbers and the first words of each request are read; nothing is stored. Off: tokens are estimated from what Druzhe sent.")), /*#__PURE__*/React.createElement(Card, {
-      title: "Approvals",
-      meta: "where Druzhe asks you"
-    }, /*#__PURE__*/React.createElement("label", {
-      style: {
-        display: 'flex',
-        gap: 8,
-        alignItems: 'center',
-        fontSize: 'var(--fs-sm)'
-      }
-    }, /*#__PURE__*/React.createElement("input", {
-      type: "checkbox",
-      checked: draft.native_dialog === true,
-      onChange: e => setDraft(_objectSpread(_objectSpread({}, draft), {}, {
-        native_dialog: e.target.checked
-      }))
-    }), "Also ask in a system dialog. Off: approvals appear in the extension (side panel, popup and a Chrome notification) and on this dashboard; the system dialog only shows when neither is open."))));
+      disabled: busy === 'read_agent_logs',
+      saved: saved === 'read_agent_logs',
+      desc: "Claude Code and Codex. Only usage numbers and the first words of each request are read; nothing is stored. Off: tokens are estimated from what Druzhe sent.",
+      onChange: on => auto.save('read_agent_logs', {
+        read_agent_logs: on
+      })
+    })), /*#__PURE__*/React.createElement(ModelsCard, {
+      draft: draft,
+      setDraft: setDraft,
+      errs: errs,
+      bar: bar('models')
+    }))));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
     Settings,
-    UploadFolders
+    UploadFolders,
+    ApprovalsCard,
+    AgentAccess,
+    YourData,
+    TabsCard,
+    ModelsCard,
+    UpdatesCard
   });
 })();
 })();
@@ -4583,7 +5529,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
 /* ---- pages/Agents.jsx ---- */
 (function () {
 /* Agents: the coding agents Druzhe is connected to (the Welcome page's card), and how the daemon
-   reaches Chrome (auto-connect or extension): status, tabs, extension setup. */
+   reaches Chrome (auto-connect or extension): status and extension setup. The tabs Druzhe may use
+   are in Settings › Tabs. */
 (function () {
   const {
     Button,
@@ -4688,7 +5635,8 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
   function Agents({
     api,
     live,
-    toast
+    toast,
+    go
   }) {
     const c = live.connection;
     const [busy, setBusy] = React.useState(false);
@@ -4711,13 +5659,6 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
         toast(e.message, 'danger');
       }
       setBusy(false);
-    };
-    const attach = async id => {
-      try {
-        await api.attachTab(id);
-      } catch (e) {
-        toast(e.message, 'danger');
-      }
     };
     return /*#__PURE__*/React.createElement("div", {
       className: "ba-page"
@@ -4792,45 +5733,23 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       toast: toast
     }))), /*#__PURE__*/React.createElement(Card, {
       title: "Tabs",
-      meta: `${c.tabs.length}`,
-      pad: false
-    }, c.tabs.length === 0 ? /*#__PURE__*/React.createElement(Empty, null, "no tabs visible", c.status !== 'connected' ? ' — not connected' : '') : c.tabs.map((t, i) => /*#__PURE__*/React.createElement("div", {
-      key: t.id,
-      style: {
-        display: 'flex',
-        gap: 10,
-        alignItems: 'center',
-        padding: '9px 14px',
-        borderTop: i ? '1px solid var(--border-faint)' : 0
-      }
+      meta: `${c.tabs.filter(t => t.owner).length} in use`
     }, /*#__PURE__*/React.createElement("div", {
+      className: "ba-grid",
       style: {
-        minWidth: 0,
-        flex: 1
+        gap: 10
       }
     }, /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 'var(--fs-sm)',
-        whiteSpace: 'nowrap',
-        overflow: 'hidden',
-        textOverflow: 'ellipsis'
+        color: 'var(--text-mid)'
       }
-    }, t.title || 'untitled'), /*#__PURE__*/React.createElement("div", {
-      className: "mono",
-      style: {
-        fontSize: 'var(--fs-micro)',
-        color: 'var(--text-lo)',
-        whiteSpace: 'nowrap',
-        overflow: 'hidden',
-        textOverflow: 'ellipsis'
-      }
-    }, t.url)), t.attached ? /*#__PURE__*/React.createElement(Badge, {
-      tone: "accent"
-    }, "attached") : /*#__PURE__*/React.createElement(Button, {
+    }, "Which tabs Druzhe may use, and \"Any tab\", are in Settings."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(Button, {
       size: "sm",
-      onClick: () => attach(t.id),
-      disabled: c.status !== 'connected'
-    }, "Attach"))))));
+      onClick: () => go('settings', {
+        section: 'tabs'
+      })
+    }, "Settings \u203A Tabs \u2192"))))));
   }
   window.BA.pages = Object.assign(window.BA.pages || {}, {
     Agents
@@ -4910,7 +5829,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     connection: ['agents'],
     usage: ['overview']
   };
-  const PARAMS = ['flow', 'period', 'view', 'recap'];
+  const PARAMS = ['flow', 'period', 'view', 'recap', 'section'];
   function store(kind) {
     try {
       return window[kind];
@@ -4986,6 +5905,12 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     });
     const [link, setLink] = React.useState(mock || hasToken ? 'ok' : 'notoken');
     const [toastMsg, setToastMsg] = React.useState(null);
+    // The user's "Don't ask me" (settings approvals_mode), here or in the extension: read once,
+    // then kept live by the `settings` event.
+    const [approvalsOff, setApprovalsOff] = React.useState(false);
+    React.useEffect(() => {
+      api.settings().then(st => setApprovalsOff(st && st.approvals_mode === 'off'), () => {});
+    }, [api]);
     const toast = React.useCallback((text, t) => {
       setToastMsg({
         text,
@@ -5012,11 +5937,14 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     const loadLive = React.useCallback(async () => {
       try {
         const [run, confirmations, connection, attention] = await Promise.all([api.currentRun(), api.confirmations(), api.connection(), api.attention()]);
+        // An older daemon has no /api/updates: no banner, nothing else lost.
+        const update = await api.updates().catch(() => null);
         setLive({
           run,
           confirmations,
           connection,
-          attention
+          attention,
+          update
         });
       } catch (e) {
         setLink(e.status === 401 || e.status === 403 ? 'stale' : 'offline');
@@ -5025,7 +5953,10 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     React.useEffect(() => {
       if (link === 'notoken') return undefined;
       loadLive();
-      const sub = api.events((type, data) => setLive(s => applyEvent(s, type, data)), err => {
+      const sub = api.events((type, data) => {
+        if (type === 'settings') setApprovalsOff(data && data.approvals_mode === 'off');
+        setLive(s => applyEvent(s, type, data));
+      }, err => {
         if (!err) {
           setLink(l => {
             if (l === 'offline') loadLive();
@@ -5186,7 +6117,34 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       onClick: () => setTheme(theme === 'dark' ? 'light' : 'dark'),
       "aria-label": "Toggle theme",
       title: "Toggle light/dark"
-    }, theme === 'dark' ? '◐ light' : '◑ dark')), /*#__PURE__*/React.createElement(Page, {
+    }, theme === 'dark' ? '◐ light' : '◑ dark')), approvalsOff && /*#__PURE__*/React.createElement("div", {
+      className: "ba-banner",
+      role: "status",
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        padding: '8px 16px',
+        background: 'color-mix(in srgb, var(--amber-500) 16%, transparent)',
+        color: 'var(--warn)',
+        fontWeight: 600,
+        fontSize: 'var(--fs-sm)'
+      }
+    }, /*#__PURE__*/React.createElement(Dot, {
+      tone: "warn"
+    }), "Approvals off: Druzhe sends without asking you.", /*#__PURE__*/React.createElement("button", {
+      type: "button",
+      className: "ba-btn ghost sm",
+      style: {
+        marginLeft: 'auto'
+      },
+      onClick: () => go('settings')
+    }, "Settings")), /*#__PURE__*/React.createElement(UpdateBanner, {
+      api: api,
+      update: live.update,
+      toast: toast,
+      go: go
+    }), /*#__PURE__*/React.createElement(Page, {
       api: api,
       live: live,
       go: go,
@@ -5201,6 +6159,68 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
       role: "status",
       key: toastMsg.at
     }, toastMsg.text));
+  }
+
+  // "Druzhe X is available": Update (the daemon installs it and restarts) and What's new.
+  function UpdateBanner({
+    api,
+    update,
+    toast,
+    go
+  }) {
+    const u = update;
+    if (!u || !u.available && !u.progress && !u.error) return null;
+    const install = async () => {
+      try {
+        await api.installUpdate();
+      } catch (e) {
+        toast(e.message, 'danger');
+      }
+    };
+    return /*#__PURE__*/React.createElement("div", {
+      className: "ba-banner",
+      role: "status",
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        padding: '8px 16px',
+        background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+        fontSize: 'var(--fs-sm)'
+      }
+    }, /*#__PURE__*/React.createElement(Dot, {
+      tone: u.error ? 'danger' : 'accent'
+    }), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontWeight: 600
+      }
+    }, u.error || u.progress || `Druzhe ${u.latest} is available`), !u.error && !u.progress && /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--text-lo)'
+      }
+    }, "you run ", u.current), /*#__PURE__*/React.createElement("span", {
+      style: {
+        marginLeft: 'auto',
+        display: 'flex',
+        gap: 6
+      }
+    }, u.url && /*#__PURE__*/React.createElement("a", {
+      className: "ba-btn ghost sm",
+      href: u.url,
+      target: "_blank",
+      rel: "noopener"
+    }, "What's new \u2197"), u.available && !u.progress && /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "primary",
+      onClick: install
+    }, "Update"), /*#__PURE__*/React.createElement(Button, {
+      size: "sm",
+      variant: "ghost",
+      onClick: () => go('settings', {
+        section: 'updates'
+      })
+    }, "Settings")));
   }
   function loadScript(src) {
     return new Promise((resolve, reject) => {

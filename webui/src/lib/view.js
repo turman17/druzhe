@@ -186,19 +186,33 @@
     return errs;
   }
 
-  // What Save sends: the draft, minus the permission fields this page did not change, so a
-  // page loaded before a change made elsewhere (the extension, another tab) never undoes it.
-  // Changed agent rows only; profile_keys is read-only.
-  const PERMISSION_KEYS = ['approvals_mode', 'trusted_sites', 'native_dialog', 'upload_dirs'];
-  function settingsPatch(draft, loaded) {
-    const out = { ...draft };
-    delete out.profile_keys;
+  // The Settings page's sections and the fields each one saves.
+  const SECTIONS = {
+    approvals: ['approvals_mode', 'trusted_sites', 'native_dialog'],
+    agents: ['agents'],
+    sites: ['allowlist'],
+    folders: ['upload_dirs'],
+    tabs: ['any_tab'],
+    usage: ['read_agent_logs'],
+    updates: ['updates'],
+    models: ['providers', 'tiers'],
+  };
+  // What a save sends: only the fields (of `keys`, default all) that differ from what was loaded,
+  // and only the agents whose access changed, so a page loaded before a change made elsewhere (the
+  // extension, another tab) never writes back its stale copy. Providers and tiers go together.
+  function settingsPatch(draft, loaded, keys) {
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    for (const k of PERMISSION_KEYS) if (same(draft[k], loaded && loaded[k])) delete out[k];
-    const before = new Map(((loaded && loaded.agents) || []).map((a) => [a.id, a.access]));
-    const agents = (draft.agents || []).filter((a) => before.get(a.id) !== a.access);
-    if (agents.length > 0) out.agents = agents;
-    else delete out.agents;
+    const out = {};
+    for (const k of keys || Object.keys(draft || {})) {
+      if (k === 'profile_keys' || k === 'agents' || same(draft[k], loaded && loaded[k])) continue;
+      out[k] = draft[k];
+    }
+    if ('providers' in out || 'tiers' in out) { out.providers = draft.providers; out.tiers = draft.tiers; }
+    if (!keys || keys.includes('agents')) {
+      const before = new Map(((loaded && loaded.agents) || []).map((a) => [a.id, a.access]));
+      const agents = (draft.agents || []).filter((a) => before.get(a.id) !== a.access);
+      if (agents.length > 0) out.agents = agents;
+    }
     return out;
   }
 
@@ -259,6 +273,8 @@
   // Applies one SSE event to the live state {run, confirmations, connection, recaps}; returns a new state.
   function applyEvent(state, type, data) {
     switch (type) {
+      case 'update':
+        return { ...state, update: data };
       case 'run_step': {
         const run = state.run;
         if (!run || run.id !== data.run_id) return state;
@@ -422,7 +438,7 @@
   return {
     fmtUsd, fmtTokens, fmtMs, fmtAgo, fmtClock,
     locatorLabel, targetLabel, postconditionLabel, actionLabel, placeholders,
-    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, settingsPatch, tone, applyEvent,
+    sumTotals, filterAudit, validKeyRef, uploadDirError, settingsErrors, settingsPatch, SECTIONS, tone, applyEvent,
     rememberFor, siteOf, learnedRow, validSchedule, scheduleLabel, sendingTarget,
     agentState, agentParts, welcomeState, agentErrors,
     PERIODS, agentColor, approx, fmtPct, fmtMinutes, fmtWhen, chartAgents, stackDays, niceMax, overviewEmpty, outcomeShares,

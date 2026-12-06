@@ -16,19 +16,22 @@
       "id": "T1",
       "title": "Job Application for Senior Platform Engineer at Acme",
       "url": "https://boards.greenhouse.io/acme/jobs/4471",
-      "attached": true
+      "active": true,
+      "owner": "agent"
     },
     {
       "id": "T2",
       "title": "Drafts — Medium",
       "url": "https://medium.com/me/stories/drafts",
-      "attached": false
+      "active": false,
+      "owner": "user"
     },
     {
       "id": "T3",
       "title": "Inbox (3) — Mail",
       "url": "https://mail.example.com/",
-      "attached": false
+      "active": false,
+      "owner": null
     }
   ]
 }

@@ -16,9 +16,23 @@ druzhe flow run NAME [--var k=v] [--allow ORIGIN,...]
 druzhe run TASK [--flow NAME] [--var k=v] [--allow ORIGIN,...] [--tier-top M] [--tier-cheap M] [--no-overlay] [--record]
 druzhe bench TASKS.toml [--out DIR]        # run each task N times and write a cost report (default DIR: docs/bench)
 druzhe config path | show
+druzhe update [--check] [--yes]            # update to the latest release, the way Druzhe was installed
 ```
 
 `--json` prints raw JSON responses. Most commands start the daemon on demand, so they need no setup.
+
+`druzhe update` asks GitHub for the latest release and, if it is newer, installs it the way this
+binary was installed: Homebrew runs `brew upgrade druzhe`; install.sh (`~/.local/bin` or `BIN_DST`)
+downloads that release's install.sh and installs the checksum-verified binary; npm needs nothing
+(npx fetches the latest on its next run); cargo prints the `cargo install` command. Then it stops the
+running daemon, so the next command starts the new binary; agents' MCP servers use it once they
+reconnect. `--check` only prints both versions; `--yes` installs without asking.
+
+```toml
+[updates]
+check = true          # ask GitHub at most once a day; false: never
+auto_install = false  # install a new release by itself while nothing runs, then say so
+```
 
 Uploads read only from the directories in `config.toml`, and origins are allowed by `[guard] allowlist`:
 

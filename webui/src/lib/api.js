@@ -198,6 +198,10 @@
       audit: (filter) => request('GET', '/api/audit' + query(filter)),
       overview: (period) => request('GET', '/api/overview' + query({ period })),
       settings: () => request('GET', '/api/settings'),
+      // New Druzhe releases: status, "Check now", "Update" (progress comes as `update` events).
+      updates: () => request('GET', '/api/updates'),
+      checkUpdates: () => request('POST', '/api/updates/check', {}),
+      installUpdate: () => request('POST', '/api/updates/install', {}),
       saveSettings: (s) => request('PUT', '/api/settings', s),
       // The profile: key names come with the settings; a value only when the user presses Show.
       profileShow: (key) => request('GET', `/api/profile/${seg(key)}`),
@@ -213,6 +217,8 @@
       connection: () => request('GET', '/api/connection'),
       setConnectionMode: (mode) => request('PUT', '/api/connection', { mode }),
       attachTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/attach`, {}),
+      // Settings › Tabs: take a tab back from Druzhe (an agent's own tab is closed).
+      releaseTab: (id) => request('POST', `/api/connection/tabs/${seg(id)}/release`, {}),
       agents: () => request('GET', '/api/agents'),
       // hosts: agent ids; omitted connects every agent found on this machine.
       connectAgents: (hosts) => request('POST', '/api/agents/connect', hosts ? { hosts } : {}),

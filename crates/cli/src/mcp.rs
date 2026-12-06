@@ -12,7 +12,7 @@
 //! Each successful `act` is recorded as a flow step so `flow_save` can store the session.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -155,6 +155,8 @@ pub struct Mcp {
     call_session: Arc<str>,
     /// The host's `clientInfo.name` from `initialize`, e.g. `claude-code`.
     client: Arc<OnceLock<String>>,
+    /// The first tool result of the session carried the update note (if there was one).
+    noted: Arc<AtomicBool>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -442,6 +444,7 @@ impl Mcp {
             recording: Arc::default(),
             call_session: format!("{}-{}", std::process::id(), crate::now_ms()).into(),
             client: Arc::default(),
+            noted: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -492,7 +495,21 @@ impl Mcp {
         if let Err(e) = crate::overview::append(&self.svc.paths.calls_log(), &line) {
             tracing::warn!("call line not written: {e:#}");
         }
-        r
+        // The first result of the session says once that a newer Druzhe is out.
+        match r {
+            Ok(text) if !self.noted.swap(true, Ordering::SeqCst) => match self.update_note() {
+                Some(note) => Ok(format!("{text}\n\n{note}")),
+                None => Ok(text),
+            },
+            r => r,
+        }
+    }
+
+    /// "Druzhe X is available…", while the last check found a newer release. Never runs the
+    /// update: only the user does, with `druzhe update`.
+    fn update_note(&self) -> Option<String> {
+        let cache = crate::updates::Cache::load(&self.svc.paths.updates());
+        crate::updates::agent_note(&cache, crate::updates::CURRENT)
     }
 
     /// Runs a tool that runs no action (so leaves no audit line) and notes how long it took,
@@ -1185,7 +1202,10 @@ impl ServerHandler for Mcp {
                 "druzhe",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(instructions(&self.svc.profile_keys()))
+            .with_instructions(match self.update_note() {
+                Some(note) => format!("{} {note}", instructions(&self.svc.profile_keys())),
+                None => instructions(&self.svc.profile_keys()),
+            })
     }
 }
 
@@ -1359,16 +1379,7 @@ async fn claim_socket(paths: &Paths) -> Result<Claimed> {
         match status["mode"].as_str() {
             Some("daemon") => {}
             None if pid.is_some() && pid == daemon_pid => {}
-            Some("ui") => {
-                let port = std::fs::read_to_string(paths.ui_port_file())
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u16>().ok());
-                let token = std::fs::read_to_string(crate::ui::token_file(paths))
-                    .ok()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                dashboard = port.map(|p| (p, token));
-            }
+            Some("ui") => dashboard = crate::ui::announced(paths),
             _ => bail!(
                 "another Druzhe MCP session (pid {shown}) holds the Chrome connection; \
                  only one session at a time"
@@ -2045,6 +2056,43 @@ mod tests {
         );
     }
 
+    async fn ok_call(m: &Mcp) -> Result<String, String> {
+        m.logged("tabs", async { Ok("tabs".to_string()) }).await
+    }
+
+    #[tokio::test]
+    async fn a_newer_release_is_noted_once_and_never_installed_from_here() {
+        let dir = temp_dir("mcp-update-note");
+        let (m, _) = mcp_in(&dir, Decision::Approve).await;
+        let cache = |latest: &str| crate::updates::Cache {
+            checked_at_ms: 1,
+            latest: Some(latest.into()),
+            url: Some("https://x.test/r".into()),
+            ..Default::default()
+        };
+        // Not newer: nothing said.
+        cache(crate::updates::CURRENT)
+            .save(&m.svc.paths.updates())
+            .unwrap();
+        assert!(!m.get_info().instructions.unwrap().contains("is available"));
+        assert_eq!(ok_call(&m).await.unwrap(), "tabs");
+
+        let (m, _) = mcp_in(&dir, Decision::Approve).await;
+        cache("999.0.0").save(&m.svc.paths.updates()).unwrap();
+        let note = format!(
+            "Druzhe 999.0.0 is available (you run {}). Tell the user; run `druzhe update` only \
+             if they agree.",
+            crate::updates::CURRENT
+        );
+        assert!(m.get_info().instructions.unwrap().ends_with(&note));
+        assert_eq!(ok_call(&m).await.unwrap(), format!("tabs\n\n{note}"));
+        assert_eq!(ok_call(&m).await.unwrap(), "tabs", "once per session");
+        for t in Mcp::tool_router().list_all() {
+            let n = t.name.to_ascii_lowercase();
+            assert!(!n.contains("update") && !n.contains("install"), "tool {n}");
+        }
+    }
+
     #[tokio::test]
     async fn no_tool_can_answer_a_notice_or_add_an_upload_folder() {
         // Only the user's channels (the extension, the dashboard) fix notices.
@@ -2097,7 +2145,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.starts_with("act refused: Codex is read only"), "{e}");
-        assert!(e.contains("Permissions"), "{e}");
+        assert!(e.contains("Druzhe's Settings (Agents)"), "{e}");
         let batch = BatchArgs {
             steps: vec![act("click", "e2", None)],
         };

@@ -78,6 +78,7 @@ describe("Router", () => {
   it("reports file access in its hello once known", () => {
     expect(router.hello()).toEqual({ type: "hello", ext_version: "0.2.0" });
     expect(router.hello(false)).toEqual({ type: "hello", ext_version: "0.2.0", file_access: false });
+    expect(router.hello(undefined, true)).toEqual({ type: "hello", ext_version: "0.2.0", unpacked: true });
   });
 
   it("says a plain hello with the extension version", () => {
@@ -142,12 +143,10 @@ describe("access policy", () => {
     expect(router.state.owners.has(7)).toBe(false);
   });
 
-  it("sends policy on change only", async () => {
-    await router.setAnyTab(false);
+  it("takes any_tab from the daemon without echoing it back", async () => {
     await router.setAnyTab(true);
-    await router.setAnyTab(true);
-    expect(sent).toEqual([{ type: "policy", any_tab: true }]);
-    expect(router.policy()).toEqual({ type: "policy", any_tab: true });
+    expect(router.state.anyTab).toBe(true);
+    expect(sent).toEqual([]);
   });
 
   it("turning any_tab off detaches the tabs only it allowed", async () => {
@@ -156,10 +155,7 @@ describe("access policy", () => {
     await userTab(7);
     await router.setAnyTab(false);
     expect(router.state.attached).toEqual([7]);
-    expect(sent).toEqual([
-      { type: "policy", any_tab: false },
-      { type: "detached", tab_id: 8, reason: "policy" },
-    ]);
+    expect(sent).toEqual([{ type: "detached", tab_id: 8, reason: "policy" }]);
   });
 
   it("refuses to activate a tab it may not use", async () => {
@@ -207,6 +203,21 @@ describe("owners", () => {
     expect(browser.calls).toEqual(["detach 7"]);
     expect(router.state.owners.has(7)).toBe(false);
     expect(sent).toEqual([{ type: "detached", tab_id: 7, reason: "released" }]);
+  });
+
+  it("a release from the dashboard drops the grant like the popup's ×", async () => {
+    await userTab(7);
+    await router.handle({ type: "detach", tab_id: 7, release: true });
+    expect(router.state.owners.has(7)).toBe(false);
+    expect(router.state.attached).toEqual([]);
+    expect(sent).toEqual([{ type: "detached", tab_id: 7, reason: "released" }]);
+  });
+
+  it("a plain detach from the daemon keeps the grant", async () => {
+    await userTab(7);
+    await router.handle({ type: "detach", tab_id: 7 });
+    expect(router.state.owners.get(7)).toBe("user");
+    expect(sent).toEqual([{ type: "detached", tab_id: 7, reason: "daemon" }]);
   });
 
   it("releasing a user tab keeps it attached while any_tab is on", async () => {

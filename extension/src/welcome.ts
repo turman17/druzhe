@@ -4,6 +4,7 @@
 
 import { $, Requests, command, el, header, icon } from "./dom";
 import { DASHBOARD, EXAMPLE, NUDGE_MS, detectOs, welcomeView, type AgentRow, type Step } from "./onboarding";
+import { OPENING } from "./settings";
 import type { PopupState } from "./view";
 
 const nav = navigator as Navigator & { userAgentData?: { platform: string } };
@@ -127,7 +128,7 @@ function linked(s: Extract<Step, { kind: "linked" }>): Node[] {
       "p",
       { className: "lead" },
       "Choose what Druzhe may do without asking, and which agents may act: ",
-      el("button", { className: "secondary fit inline-button", id: "open-options", onclick: () => void requests.send({ kind: "open_options" }) }, "Permissions"),
+      el("button", { className: "secondary fit inline-button", id: "open-settings", onclick: () => void requests.busy(OPENING, { kind: "open_settings" }) }, "Settings"),
     ),
   ];
 }
@@ -136,7 +137,7 @@ function render(s: PopupState): void {
   const m = welcomeView(s, os);
   header(m);
   // Re-render only on news, so a Copied label and the spinner survive the nudges.
-  const key = JSON.stringify(m.step) + requests.error;
+  const key = JSON.stringify(m.step) + requests.error + requests.pending;
   waiting = m.step.kind === "missing" || m.step.kind === "forbidden";
   if (key === shown) return;
   shown = key;

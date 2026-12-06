@@ -33,11 +33,12 @@
       "https://jobs.lever.co",
       "https://medium.com",
       "https://*.substack.com"
-    ],
-    "ask_on_new_origin": true
+    ]
   },
   "read_agent_logs": true,
   "native_dialog": false,
+  "any_tab": false,
+  "updates": { "check": true, "auto_install": false },
   "upload_dirs": ["~/Documents/cv"],
   "approvals_mode": "ask",
   "trusted_sites": ["news.ycombinator.com"],

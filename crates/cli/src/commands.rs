@@ -187,6 +187,15 @@ pub enum Cmd {
     },
     /// Do a task with the standalone agent (your API keys); replays a saved flow when one fits.
     Run(RunOpts),
+    /// Update Druzhe to the latest release, the way it was installed.
+    Update {
+        /// Only print the running and latest versions.
+        #[arg(long)]
+        check: bool,
+        /// Don't ask before installing.
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Run each task in a TOML file N times (learn, then replay) and write a cost report.
     Bench {
         file: PathBuf,
@@ -411,6 +420,7 @@ impl Cmd {
             | Cmd::Setup { .. }
             | Cmd::Connect { .. }
             | Cmd::Run(_)
+            | Cmd::Update { .. }
             | Cmd::Bench { .. } => {
                 return Ok(None);
             }
@@ -532,6 +542,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
         Cmd::Connect { print, yes } => return connect(&paths, *print, *yes),
+        Cmd::Update { check, yes } => return crate::updates::cli(&paths, *check, *yes).await,
         Cmd::Setup {
             host: Some(host),
             print,

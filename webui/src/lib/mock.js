@@ -143,6 +143,12 @@
       run: s.run || null, confirmations: s.confirmations, connection: s.connection, attention: s.attention || [],
       recaps: (s.recaps || []).slice().sort((a, b) => b.ended_at - a.ended_at),
     };
+    // A newer release, so the banner and Settings › Updates have something to show.
+    let update = {
+      current: '0.1.0', latest: '0.1.2', url: 'https://github.com/turman17/druzhe/releases/tag/v0.1.2',
+      checked_at_ms: now() * 1000 - 3600e3, available: true, progress: null, error: null,
+      check: true, auto_install: false, extension: { version: '0.1.0', unpacked: true }, extension_outdated: false,
+    };
     const subs = new Set();
     let script = (s.events || []).slice();
     let playing = false;
@@ -328,11 +334,27 @@
         return json(200, overview(s.overview, period, Date.now()));
       }],
       ['GET', /^\/api\/settings$/, () => json(200, s.settings)],
+      ['GET', /^\/api\/updates$/, () => json(200, { ...update, ...s.settings.updates })],
+      ['POST', /^\/api\/updates\/check$/, () => {
+        if (!s.settings.updates.check) return json(200, { ...update, ...s.settings.updates });
+        update = { ...update, checked_at_ms: now() * 1000 };
+        emit('update', { ...update, ...s.settings.updates });
+        return json(200, { ...update, ...s.settings.updates });
+      }],
+      ['POST', /^\/api\/updates\/install$/, () => {
+        if (!update.available) return err(400, 'Druzhe is up to date');
+        update = { ...update, progress: `Updating to ${update.latest}…`, error: null };
+        emit('update', { ...update, ...s.settings.updates });
+        return json(200, { ...update, ...s.settings.updates });
+      }],
       ['PUT', /^\/api\/settings$/, (m, q, body) => {
-        const errs = view.settingsErrors(body);
+        // A section's change: absent fields keep what is saved, agents merge by id.
+        const next = { ...s.settings, ...body };
+        if (body.agents) next.agents = s.settings.agents.map((a) => ({ ...a, ...(body.agents.find((x) => x.id === a.id) || {}) }));
+        const errs = view.settingsErrors(next);
         const first = Object.entries(errs)[0];
         if (first) return err(400, `${first[0]}: ${first[1]}`);
-        s.settings = body;
+        s.settings = next;
         return json(200, s.settings);
       }],
       ['GET', /^\/api\/profile\/(.+)$/, (m) => {
@@ -371,7 +393,17 @@
       ['POST', /^\/api\/connection\/tabs\/([^/]+)\/attach$/, (m) => {
         const c = live.connection;
         if (!c.tabs.some((t) => String(t.id) === m[1])) return err(404, 'tab not found');
-        const next = { ...c, tabs: c.tabs.map((t) => ({ ...t, attached: String(t.id) === m[1] })) };
+        const next = { ...c, tabs: c.tabs.map((t) => (String(t.id) === m[1] && !t.owner ? { ...t, owner: 'user' } : t)) };
+        emit('connection', next);
+        return json(200, next);
+      }],
+      // Settings › Tabs: a user tab is detached and its grant dropped; an agent tab is closed.
+      ['POST', /^\/api\/connection\/tabs\/([^/]+)\/release$/, (m) => {
+        const c = live.connection;
+        const t = c.tabs.find((x) => String(x.id) === m[1]);
+        if (!t) return err(404, 'tab not found');
+        const tabs = t.owner === 'agent' ? c.tabs.filter((x) => x !== t) : c.tabs.map((x) => (x === t ? { ...x, owner: null } : x));
+        const next = { ...c, tabs };
         emit('connection', next);
         return json(200, next);
       }],

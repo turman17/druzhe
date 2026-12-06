@@ -64,4 +64,30 @@ function render(BA, Page, props) {
   return text(React.createElement(BA.pages[Page], { ...base, ...props }));
 }
 
-module.exports = { load, render, sync };
+// The element tree with function components expanded, for finding a control and calling its handler.
+function expand(node) {
+  if (node == null || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map(expand);
+  const { type, props, children } = node;
+  const kids = children && children.length ? children : props.children == null ? [] : [].concat(props.children);
+  if (typeof type === 'function') return expand(type({ ...props, children: kids.length === 1 ? kids[0] : kids }));
+  return { type, props, children: kids.map(expand) };
+}
+
+function tree(BA, Page, props) {
+  const base = { live: { confirmations: [], recaps: [], connection: null, run: null }, go: () => {}, toast: () => {}, params: {}, setParams: () => {} };
+  return expand(React.createElement(BA.pages[Page], { ...base, ...props }));
+}
+
+// The first host element in `node` for which `pred(props)` holds.
+function find(node, pred) {
+  if (node == null || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const n of node) { const f = find(n, pred); if (f) return f; }
+    return null;
+  }
+  if (pred(node.props || {}, node)) return node;
+  return find(node.children, pred);
+}
+
+module.exports = { load, render, sync, tree, find };

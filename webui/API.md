@@ -45,6 +45,9 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/overview?period=today\|7d\|30d\|all` | | `Overview` (the dashboard's first page; shape in `docs/api.md`, 400 for another period) |
 | GET | `/api/settings` | | `Settings` |
 | PUT | `/api/settings` | `Settings` | `Settings` (400 if an `api_key` is not an `env:` ref, or a newly added `upload_dirs` entry is not an existing absolute or `~/` folder, or is the root, the home folder, a hidden folder in it, or Druzhe's own folders) |
+| GET | `/api/updates` | | `UpdateStatus` |
+| POST | `/api/updates/check` | `{}` | `UpdateStatus` (asks GitHub now; nothing when `updates.check` is off) |
+| POST | `/api/updates/install` | `{}` | `UpdateStatus` (starts the update; progress comes as `update` events, and on success the process restarts on the new binary) |
 | GET | `/api/profile` | | `{ "keys": string[] }` (names only) |
 | GET | `/api/profile/{key}` | | `{ "key", "value" }` (the user pressed Show; 400 if missing) |
 | PUT | `/api/profile/{key}` | `{ "value" }` | `{ "keys" }` (keeps the sites the key is bound to; 400 for a bad key) |
@@ -54,6 +57,7 @@ only client is `webui/src/lib/api.js`; mock mode (`?mock=1`) serves the same sha
 | GET | `/api/connection` | | `Connection` |
 | PUT | `/api/connection` | `{ "mode": "auto_connect" \| "extension" }` | `Connection` |
 | POST | `/api/connection/tabs/{id}/attach` | `{}` | `Connection` |
+| POST | `/api/connection/tabs/{id}/release` | `{}` | `Connection` (extension: detaches the tab and drops its grant; an agent tab is closed) |
 | GET | `/api/agents` | | `Agents` |
 | POST | `/api/agents/connect` | `{ "hosts"?: AgentId[] }` (default: every agent found) | `Agents` + `{ results: AgentOutcome[], native_host: { ok, error? } }`; 400 for an unknown id |
 | POST | `/api/agents/disconnect` | `{ "hosts": AgentId[] }` (required) | `Agents` + `{ results: AgentOutcome[] }` |
@@ -84,23 +88,28 @@ Usage         { days, by_task: UsageRow[], by_day: UsageRow[] }
 UsageRow      { key, label, runs, llm_calls, input_tokens, output_tokens, cost_usd, replay_steps, llm_steps }
                 // by_task: key = run_id, label = task; by_day: key = label = "YYYY-MM-DD"
 Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist: Allowlist, read_agent_logs, native_dialog,
-                upload_dirs: string[], approvals_mode: "ask"|"off", trusted_sites: string[],
-                agents: AgentAccess[], profile_keys: string[] }
-                // upload_dirs: as in config.toml (absolute or ~/); on PUT, upload_dirs, native_dialog,
-                // approvals_mode, trusted_sites and agents ({ id: access }) are optional (absent keeps them);
-                // profile_keys is read-only. The extension's Permissions page edits the same settings.
+                upload_dirs: string[], approvals_mode: "ask"|"off", trusted_sites: string[], any_tab,
+                agents: AgentAccess[], profile_keys: string[], updates: { check, auto_install } }
+                // upload_dirs: as in config.toml (absolute or ~/); on PUT every field is optional (absent
+                // keeps it; each Settings section sends only what it changed) and agents lists only the
+                // changed ones ({ id, access }); profile_keys is read-only. any_tab is [chrome] any_tab,
+                // which the extension's "Any tab" switch also edits.
+UpdateStatus  { current, latest: string|null, url: string|null, checked_at_ms: number|null, available,
+                progress: string|null, error: string|null, check, auto_install,
+                extension: { version, unpacked } | null, extension_outdated }
+                // extension_outdated: an unpacked extension older than the program (Chrome won't update it)
 AgentAccess   { id: "claude"|"codex"|"gemini"|"agy"|"cursor"|"other"|"run", label, access: "act"|"read"|"off" }
 Provider      { id, kind: "anthropic"|"openai"|"openrouter"|"ollama"|"gemini", base_url: string|null,
                 api_key: "env:NAME"|null, key_present }   // key_present: the env var is set (read-only)
                 // tiers.*: "auto" or "<provider id>/<model>"
-Allowlist     { default_origins: string[], ask_on_new_origin }
+Allowlist     { default_origins: string[] }   // outside a non-empty list is blocked
 Learned       { key, origin, role, name, kind: "ui_only"|"commits", last?: "POST /path", seen,
                 user?: "allow"|"ask" }                   // user: the override from an approval
 Connection    { mode: "auto_connect"|"extension", status: ConnectionStatus, chrome: { version, endpoint } | null,
                 extension: { connected, version, last_seen, host_installed } | null, tabs: Tab[] }
 ConnectionStatus "connected"|"connecting"|"disconnected"|"not_set_up"|"waiting"
                  (extension mode: not_set_up = no native host manifest, waiting = installed but no link)
-Tab           { id, title, url, attached }
+Tab           { id, title, url, active, owner: "agent"|"user"|null }   // owner: extension mode, a tab Druzhe may use
 Agents        { first_run, agents: Agent[], extension: { store_url: string|null } }
                 // first_run: no connect yet; the UI opens on Welcome, which connects by itself
 Agent         { id: AgentId, label, present, mcp: bool|null, old_mcp, skill: { path, installed, foreign }|null, hint }
@@ -128,7 +137,8 @@ Standard SSE (`event:` + one JSON `data:` line). Sent with the Bearer header, so
 | `attention_resolved` | `{ id }` |
 | `connection` | `Connection` |
 | `run_recap` | `Recap` (a task finished) |
-| `settings` | `{ approvals_mode: "ask"\|"off" }` (settings changed here, in the extension, or by a notice fix) |
+| `update` | `UpdateStatus` (a check found a release, or an update's progress) |
+| `settings` | `{ approvals_mode: "ask"\|"off" }` (settings changed here, by the extension's "Any tab", or by a notice fix) |
 
 ## Live view (`GET /api/runs/current/screencast`)
 Same transport and auth as `/api/events` (Bearer header, `fetch` + stream parser). The server runs

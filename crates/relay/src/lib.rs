@@ -117,8 +117,11 @@ struct Inner {
     ext: Mutex<Option<ExtensionInfo>>,
     welcome: Mutex<Welcome>,
     tabs: Mutex<Tabs>,
-    /// The user lets the agent attach any tab (the extension's `policy`).
+    /// The user lets the agent attach any tab (the daemon's `settings`).
     any_tab: AtomicBool,
+    /// The last `Settings` and `Update`, sent again to each new link.
+    settings: Mutex<Option<RelayMsg>>,
+    update: Mutex<Option<RelayMsg>>,
     /// The extension's "Allow access to file URLs", once it said (`hello`, `file_access`).
     file_access: Mutex<Option<bool>>,
     next_id: AtomicU64,
@@ -143,6 +146,8 @@ pub struct ExtensionInfo {
     pub version: String,
     /// When it last sent anything (pongs included).
     pub last_seen: SystemTime,
+    /// Loaded unpacked, so Chrome won't update it.
+    pub unpacked: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -168,6 +173,8 @@ impl ExtRelay {
                 }),
                 tabs: Mutex::default(),
                 any_tab: AtomicBool::new(false),
+                settings: Mutex::default(),
+                update: Mutex::default(),
                 file_access: Mutex::default(),
                 next_id: AtomicU64::new(1),
                 asks: Mutex::default(),
@@ -241,7 +248,7 @@ impl ExtRelay {
         lock(&self.inner.tabs).attached.clone()
     }
 
-    /// Whether the user lets the agent use any tab (the popup's "Any tab").
+    /// Whether the user lets the agent use any tab, as last set by `set_settings`.
     pub fn any_tab(&self) -> bool {
         self.inner.any_tab.load(Ordering::SeqCst)
     }
@@ -293,7 +300,8 @@ impl ExtRelay {
     }
 
     /// The user's `Takeover`, `Stop`, `AttentionFix` and `AttentionDecline` (for an open
-    /// attention), and the options page's settings and profile requests, from the extension.
+    /// attention), "Any tab" (`Policy`), the gear's `DashboardOpen` and `UpdateRun`, from the
+    /// extension.
     pub fn controls(&self) -> broadcast::Receiver<RelayMsg> {
         self.inner.controls.subscribe()
     }
@@ -306,15 +314,35 @@ impl ExtRelay {
         }
     }
 
-    /// Answers the options page: `Settings` or `ProfileValue`, dropped when no extension is
-    /// linked (it asks again on its next link). Other messages are ignored.
-    pub fn reply(&self, msg: RelayMsg) {
-        if matches!(
-            msg,
-            RelayMsg::Settings { .. } | RelayMsg::ProfileValue { .. }
-        ) {
+    /// Tells the extension the settings it shows and enforces, now if linked and again on
+    /// every new link.
+    pub fn set_settings(&self, approvals_mode: &str, any_tab: bool) {
+        self.inner.any_tab.store(any_tab, Ordering::SeqCst);
+        let msg = RelayMsg::Settings {
+            approvals_mode: approvals_mode.to_string(),
+            any_tab,
+        };
+        *lock(&self.inner.settings) = Some(msg.clone());
+        let _ = self.inner.post(msg);
+    }
+
+    /// Tells the extension about versions and an update in progress (an `Update`), now if
+    /// linked and again on every new link. Other messages are ignored.
+    pub fn set_update(&self, msg: RelayMsg) {
+        if matches!(msg, RelayMsg::Update { .. }) {
+            *lock(&self.inner.update) = Some(msg.clone());
             let _ = self.inner.post(msg);
         }
+    }
+
+    /// Answers the extension's `DashboardOpen` with the dashboard URL or why there is none;
+    /// dropped when no extension is linked.
+    pub fn dashboard(&self, url: std::result::Result<String, String>) {
+        let (url, error) = match url {
+            Ok(u) => (Some(u), None),
+            Err(e) => (None, Some(e)),
+        };
+        let _ = self.inner.post(RelayMsg::Dashboard { url, error });
     }
 
     /// The CDP transport of one attached tab: commands carry its id and only its events
@@ -383,18 +411,25 @@ impl ExtRelay {
                         match line {
                         Ok(Some(l)) if l.trim().is_empty() => {}
                         Ok(Some(l)) => match serde_json::from_str::<RelayMsg>(&l) {
-                            Ok(RelayMsg::Hello { ext_version, file_access }) => {
+                            Ok(RelayMsg::Hello { ext_version, file_access, unpacked }) => {
                                 if file_access.is_some() {
                                     *lock(&inner.file_access) = file_access;
                                 }
                                 *lock(&inner.ext) = Some(ExtensionInfo {
                                     version: ext_version,
                                     last_seen: SystemTime::now(),
+                                    unpacked: unpacked == Some(true),
                                 });
                                 if let Some(o) = out.take() {
                                     generation = Some(inner.activate(o));
                                 }
                                 send(inner.welcome_msg());
+                                if let Some(m) = lock(&inner.settings).clone() {
+                                    send(m);
+                                }
+                                if let Some(m) = lock(&inner.update).clone() {
+                                    send(m);
+                                }
                                 // Questions asked while no popup was linked.
                                 let asks: Vec<RelayMsg> =
                                     lock(&inner.asks).values().cloned().collect();
@@ -476,8 +511,19 @@ impl ExtRelay {
 
     /// Detaches the debugger from one tab, leaving it open, and forgets it.
     pub fn detach(&self, tab_id: i64) -> Result<()> {
+        self.detach_tab(tab_id, false)
+    }
+
+    /// The user's release from the dashboard: detaches like `detach`, and the extension also
+    /// drops the tab's grant (closing it if the agent opened it).
+    pub fn release(&self, tab_id: i64) -> Result<()> {
+        self.detach_tab(tab_id, true)
+    }
+
+    fn detach_tab(&self, tab_id: i64, release: bool) -> Result<()> {
         self.inner.post(RelayMsg::Detach {
             tab_id: Some(tab_id),
+            release,
         })?;
         lock(&self.inner.tabs).detached(Some(tab_id));
         Ok(())
@@ -701,7 +747,6 @@ impl Inner {
                 drop(tabs);
                 let _ = self.events.send(ev);
             }
-            RelayMsg::Policy { any_tab } => self.any_tab.store(any_tab, Ordering::SeqCst),
             RelayMsg::FileAccess { allowed } => *lock(&self.file_access) = Some(allowed),
             m @ (RelayMsg::AttentionFix { .. } | RelayMsg::AttentionDecline { .. }) => {
                 let (RelayMsg::AttentionFix { id } | RelayMsg::AttentionDecline { id }) = m else {
@@ -736,11 +781,9 @@ impl Inner {
             }
             m @ (RelayMsg::Takeover { .. }
             | RelayMsg::Stop
-            | RelayMsg::SettingsGet
-            | RelayMsg::SettingsPut { .. }
-            | RelayMsg::ProfileShow { .. }
-            | RelayMsg::ProfilePut { .. }
-            | RelayMsg::ProfileDelete { .. }) => {
+            | RelayMsg::Policy { .. }
+            | RelayMsg::DashboardOpen
+            | RelayMsg::UpdateRun) => {
                 let _ = self.controls.send(m);
             }
             m @ (RelayMsg::Attached { .. }

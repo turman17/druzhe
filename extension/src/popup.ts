@@ -1,8 +1,8 @@
 // Thin DOM layer: asks the service worker for state, renders view(state), forwards clicks. The
 // popup shows status, approvals and checks; everything else lives in the side panel.
 
-import { $, Focus, Requests, approvalKeys, el, header, row, settingsButton } from "./dom";
-import { view, type PopupState } from "./view";
+import { $, Focus, Requests, approvalKeys, el, header, row, settingsButton, updateNotice } from "./dom";
+import { updateLine, view, type PopupState } from "./view";
 
 const focus = new Focus();
 const requests = new Requests(render);
@@ -31,9 +31,9 @@ function render(s: PopupState): void {
           el("button", { className: "primary", id: "open-panel", onclick: () => void openPanel() }, "Open side panel"),
         ]
       : requests.alert(b);
-  focus.replace($("body"), [...nodes, requests.errorLine()], b.kind === "approval" ? b.id : undefined);
+  focus.replace($("body"), [...nodes, ...updateNotice(updateLine(s.update), requests), requests.errorLine()], b.kind === "approval" ? b.id : undefined);
 }
 
 approvalKeys();
-settingsButton();
+settingsButton(requests);
 void requests.send({ kind: "get_state" });

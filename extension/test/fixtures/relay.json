@@ -32,6 +32,7 @@
   {"type": "pong"},
   {"type": "detach"},
   {"type": "detach", "tab_id": 7},
+  {"type": "detach", "tab_id": 7, "release": true},
   {"type": "open_tab", "url": "https://x.test/", "active": true},
   {"type": "opened", "tab_id": 8},
   {"type": "close_tab", "tab_id": 8},
@@ -43,12 +44,12 @@
   {"type": "cdp_result", "id": 1, "result": {"result": {"value": 2}}},
   {"type": "cdp_result", "id": 2, "error": {"code": -32000, "message": "nope"}},
   {"type": "cdp_event", "tab_id": 7, "session_id": "S", "method": "Page.loadEventFired", "params": {"timestamp": 1.5}},
-  {"type": "settings_get"},
-  {"type": "settings_put", "settings": {"approvals_mode": "off"}},
-  {"type": "settings", "settings": {"approvals_mode": "ask", "profile_keys": ["email"]}},
-  {"type": "settings", "settings": {}, "error": "trusted sites: bad origin pattern"},
-  {"type": "profile_show", "key": "email"},
-  {"type": "profile_value", "key": "email", "value": "me@x.test"},
-  {"type": "profile_put", "key": "email", "value": "me@x.test"},
-  {"type": "profile_delete", "key": "email"}
+  {"type": "settings", "approvals_mode": "off", "any_tab": true},
+  {"type": "dashboard_open"},
+  {"type": "update", "current": "0.1.0", "latest": "0.1.2", "url": "https://github.com/turman17/druzhe/releases/tag/v0.1.2"},
+  {"type": "update", "current": "0.1.0", "progress": "Updating…", "error": "update failed"},
+  {"type": "update_run"},
+  {"type": "hello", "ext_version": "0.1.0", "unpacked": true},
+  {"type": "dashboard", "url": "http://127.0.0.1:3100/#token=t"},
+  {"type": "dashboard", "error": "bind: denied"}
 ]

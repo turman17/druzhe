@@ -37,12 +37,13 @@
   an agent with a shell can run `druzhe act` (the socket API) as you; the approval rules above
   still apply there.
 - **Who can change these.** Approval mode, trusted sites, agent access, the allowlist, upload
-  folders and the profile are changed only from the extension's Permissions page (over the
-  native-messaging relay) and the dashboard (`/api/settings`, `/api/profile`). No MCP tool or
-  socket command reads or writes them. Changes apply at once, without a restart. The relay shares
-  the 0600 daemon socket, so a program running as you could still edit them, as it could edit
-  `config.toml` itself.
-- **Your data.** The Permissions page and the dashboard list profile keys, show a value only when
+  folders and the profile are changed only on the dashboard's Settings (`/api/settings`,
+  `/api/profile`, behind its token and exact Host/Origin checks); the extension's gear opens that
+  page. The extension itself only receives the approval mode and "Any tab", and can change only
+  "Any tab" (its side panel switch). No MCP tool or socket command reads or writes them. Changes
+  apply at once, without a restart. The relay shares the 0600 daemon socket, so a program running as
+  you could still flip "Any tab", as it could edit `config.toml` itself.
+- **Your data.** The dashboard's Settings lists profile keys, shows a value only when
   you press Show (fetched for that one key), and add, edit or delete values in `profile.toml`
   (written 0600; a key's bound sites are kept). Agents only ever see `{{profile.key}}`.
 - **Upload folders.** `upload` reads files only from the folders in `guard.upload_dirs` (after

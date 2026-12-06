@@ -80,6 +80,11 @@ impl Paths {
         self.data_dir.join("usage-cache.json")
     }
 
+    /// The last check for a new Druzhe release (`updates`).
+    pub fn updates(&self) -> PathBuf {
+        self.data_dir.join("updates.json")
+    }
+
     pub fn log_file(&self) -> PathBuf {
         self.data_dir.join("daemon.log")
     }
@@ -151,8 +156,8 @@ pub struct ChromeConfig {
     pub user_data_dir: Option<PathBuf>,
     /// Activity overlay (cursor, highlight, caption) in the tab while an MCP host acts.
     pub overlay: bool,
-    /// Direct mode: the agent may switch to any tab, not only those it opened or was attached
-    /// to. The extension keeps its own switch, in its popup.
+    /// The agent may use any tab, not only those it opened or was attached to, in direct mode
+    /// and through the extension (whose "Any tab" switch edits this).
     pub any_tab: bool,
 }
 
@@ -297,6 +302,25 @@ impl Default for UsageConfig {
     }
 }
 
+/// `[updates]`: new Druzhe releases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// Ask GitHub for the latest release at most once a day; off, no request at all.
+    pub check: bool,
+    /// Install a new release by itself while idle, then say so.
+    pub auto_install: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check: true,
+            auto_install: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalsConfig {
@@ -337,7 +361,7 @@ pub struct AgentConfig {
     pub access: Access,
 }
 
-/// The agents the Permissions page lists, by config id: the MCP hosts by their
+/// The agents Settings lists, by config id: the MCP hosts by their
 /// `clientInfo.name`, then every other MCP client, then `druzhe run`.
 pub const AGENTS: [(&str, &str); 7] = [
     ("claude", "Claude Code"),
@@ -400,6 +424,7 @@ pub struct Config {
     pub tiers: Tiers,
     pub usage: UsageConfig,
     pub approvals: ApprovalsConfig,
+    pub updates: UpdatesConfig,
     /// Per-agent access, by the ids in [`AGENTS`]; absent is `act`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentConfig>,

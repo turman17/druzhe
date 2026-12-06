@@ -199,6 +199,9 @@ impl Ui {
             .route("/api/usage", get(usage))
             .route("/api/overview", get(overview))
             .route("/api/settings", get(settings_get).put(settings_put))
+            .route("/api/updates", get(updates_get))
+            .route("/api/updates/check", post(updates_check))
+            .route("/api/updates/install", post(updates_install))
             .route("/api/profile", get(profile_keys))
             .route(
                 "/api/profile/{key}",
@@ -206,6 +209,7 @@ impl Ui {
             )
             .route("/api/connection", get(connection_get).put(connection_put))
             .route("/api/connection/tabs/{id}/attach", post(attach))
+            .route("/api/connection/tabs/{id}/release", post(release))
             .route("/api/attention", get(attention))
             .route("/api/attention/{id}/fix", post(attention_fix))
             .route("/api/attention/{id}/decline", post(attention_decline))
@@ -550,7 +554,7 @@ impl Ui {
         };
         let tabs: Vec<Value> = tabs
             .iter()
-            .map(|t| json!({"id": t["id"], "url": t["url"], "title": t["title"], "active": t["active"]}))
+            .map(|t| json!({"id": t["id"], "url": t["url"], "title": t["title"], "active": t["active"], "owner": t["owner"]}))
             .collect();
         let chrome = (s["transport"] == "direct").then(
             || json!({"version": s["chrome"]["version"], "endpoint": s["chrome"]["endpoint"]}),
@@ -1282,6 +1286,33 @@ async fn settings_put(State(ui): State<Arc<Ui>>, body: Bytes) -> ApiResult {
     Ok(Json(settings::view(&c, &ui.svc.profile_keys())))
 }
 
+/// Settings › Updates: versions, the last check, an update in progress.
+async fn updates_get(State(ui): State<Arc<Ui>>) -> ApiResult {
+    Ok(Json(ui.svc.update_status()))
+}
+
+/// "Check now": asks GitHub now, unless the user turned checks off.
+async fn updates_check(State(ui): State<Arc<Ui>>) -> ApiResult {
+    ui.svc
+        .check_updates(true)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))
+}
+
+/// "Update": installs in the background; progress comes as `update` events, and on success
+/// this process restarts on the new binary.
+async fn updates_install(State(ui): State<Arc<Ui>>) -> ApiResult {
+    let svc = ui.svc.clone();
+    tokio::spawn(async move {
+        if let Err(e) = svc.run_update().await {
+            tracing::warn!("update: {e:#}");
+            svc.update_failed(format!("{e:#}"));
+        }
+    });
+    Ok(Json(ui.svc.update_status()))
+}
+
 /// The profile's key names; values come one at a time, when the user presses Show.
 async fn profile_keys(State(ui): State<Arc<Ui>>) -> ApiResult {
     Ok(Json(json!({"keys": ui.svc.profile_keys()})))
@@ -1344,6 +1375,18 @@ async fn attach(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult 
         tab: Some(id),
     })
     .await?;
+    let c = ui.connection().await;
+    ui.emit("connection", c.clone());
+    Ok(Json(c))
+}
+
+/// Settings › Tabs: the user takes a tab back from Druzhe (the extension detaches it and drops
+/// its grant, closing it if the agent opened it).
+async fn release(State(ui): State<Arc<Ui>>, Path(id): Path<i64>) -> ApiResult {
+    ui.svc
+        .relay()
+        .release(id)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
     let c = ui.connection().await;
     ui.emit("connection", c.clone());
     Ok(Json(c))
@@ -1476,6 +1519,47 @@ pub async fn serve_dashboard(
     Ok(Dashboard { url, server })
 }
 
+/// Set (to "1") by the restart after an update when the old process served a dashboard: the
+/// new one serves it again from the port and token it announced. Never carries the token.
+pub const RESUME_ENV: &str = "DRUZHE_RESUME_DASHBOARD";
+
+/// The port and token a dashboard announced in the runtime dir.
+pub fn announced(paths: &Paths) -> Option<(u16, Option<String>)> {
+    let port = std::fs::read_to_string(paths.ui_port_file())
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())?;
+    let token = std::fs::read_to_string(token_file(paths))
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    Some((port, token))
+}
+
+/// The dashboard to serve again after an update's restart (see `RESUME_ENV`).
+pub fn resumed(paths: &Paths) -> Option<(u16, Option<String>)> {
+    std::env::var_os(RESUME_ENV)
+        .is_some_and(|v| v == "1")
+        .then(|| announced(paths))
+        .flatten()
+}
+
+/// A plain daemon restarted by an update: serves the dashboard it served before.
+pub async fn resume_for(svc: Arc<Service>) {
+    let Some((port, token)) = resumed(&svc.paths) else {
+        return;
+    };
+    match serve_dashboard(svc, port, token).await {
+        Ok(d) => {
+            tokio::spawn(async move {
+                if let Ok(Err(e)) = d.server.await {
+                    tracing::warn!("dashboard: {e:#}");
+                }
+            });
+        }
+        Err(e) => tracing::warn!("dashboard not served again: {e:#}"),
+    }
+}
+
 /// Removes what `serve_dashboard` announced.
 pub fn forget_dashboard(paths: &Paths) {
     let _ = std::fs::remove_file(paths.ui_port_file());
@@ -1483,25 +1567,38 @@ pub fn forget_dashboard(paths: &Paths) {
 }
 
 /// `ui_start` on the socket: the dashboard URL of this process, serving it first under
-/// `druzhe mcp`. A plain daemon refuses: it exits when idle, taking the dashboard with it.
+/// `druzhe mcp`. Any other process refuses, even one serving a dashboard the extension's gear
+/// opened: that URL (with its token) goes only to the extension.
 pub async fn start_for(svc: Arc<Service>, port: u16) -> Result<Value> {
-    if let Some(url) = svc.dashboard_url() {
-        return Ok(json!({"url": url}));
-    }
     if svc.mode() != "mcp" {
         anyhow::bail!(
             "the running Druzhe daemon serves no dashboard; stop it (`druzhe stop`) and run \
              `druzhe ui` again"
         );
     }
+    Ok(json!({"url": serve_once(svc, port).await?}))
+}
+
+/// The extension's gear (`dashboard_open` over the relay): the dashboard URL of this process,
+/// serving one on a free loopback port first, whatever runs it. The URL goes only to the
+/// extension.
+pub async fn open_for(svc: Arc<Service>) -> Result<String> {
+    serve_once(svc, 0).await
+}
+
+/// The dashboard this process serves, started on `port` if there is none; served until the
+/// process exits.
+async fn serve_once(svc: Arc<Service>, port: u16) -> Result<String> {
+    if let Some(url) = svc.dashboard_url() {
+        return Ok(url);
+    }
     let d = serve_dashboard(svc, port, None).await?;
-    // Served until this process exits.
     tokio::spawn(async move {
         if let Ok(Err(e)) = d.server.await {
             tracing::warn!("dashboard: {e:#}");
         }
     });
-    Ok(json!({"url": d.url}))
+    Ok(d.url)
 }
 
 /// `druzhe ui` while `druzhe mcp` holds the socket: that process serves the dashboard.
@@ -1549,7 +1646,12 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
         let svc = Arc::new(Service::open(paths.clone(), config).await?);
         // `druzhe mcp` takes over from this process, keeping the dashboard's port and token.
         svc.set_mode("ui");
-        let mut d = serve_dashboard(svc.clone(), port, None).await?;
+        // After an update's restart: the same port and token, and the tab that is already open.
+        let (port, token, open) = match resumed(&paths) {
+            Some((p, t)) => (p, t, false),
+            None => (port, None, open),
+        };
+        let mut d = serve_dashboard(svc.clone(), port, token).await?;
         println!("{}", d.url);
         if open {
             open_browser(&d.url);

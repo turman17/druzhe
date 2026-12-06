@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Connection, type PortLike } from "../src/connection";
 import type { Recap, Run } from "../src/runs";
-import { panelView, view, type PopupState } from "../src/view";
+import { panelView, updateLine, view, type PopupState } from "../src/view";
 
 const base: PopupState = { status: "connected", version: "0.2.0", tabs: [], attached: 0, anyTab: false, approvals: [], attention: [], takeover: [] };
 const FORBIDDEN = "Access to the specified native messaging host is forbidden.";
@@ -183,5 +183,26 @@ describe("panelView", () => {
     const m = panelView({ ...base, dashboardUrl: "http://127.0.0.1:3100/#token=t" });
     expect(m.flowsUrl).toBe("http://127.0.0.1:3100/?page=flows#token=t");
     expect(panelView(base).flowsUrl).toBeUndefined();
+  });
+});
+
+describe("update line", () => {
+  it("says a newer Druzhe is out, with What's new and Update", () => {
+    expect(updateLine({ current: "0.1.0", latest: "0.1.2", url: "https://x.test/r" })).toEqual({
+      text: "Druzhe 0.1.2 is available",
+      tone: "neutral",
+      url: "https://x.test/r",
+      canUpdate: true,
+    });
+  });
+
+  it("says nothing when up to date or not linked", () => {
+    expect(updateLine({ current: "0.1.0" })).toBeUndefined();
+    expect(updateLine(undefined)).toBeUndefined();
+  });
+
+  it("shows progress without a second Update, and an error with a retry", () => {
+    expect(updateLine({ current: "0.1.0", latest: "0.1.2", progress: "Updating to 0.1.2…" })).toEqual({ text: "Updating to 0.1.2…", tone: "neutral", canUpdate: false });
+    expect(updateLine({ current: "0.1.0", latest: "0.1.2", error: "update failed" })).toMatchObject({ tone: "danger", canUpdate: true });
   });
 });

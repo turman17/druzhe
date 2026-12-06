@@ -32,11 +32,14 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
     let result = async {
         let svc = Arc::new(Service::open(paths.clone(), config).await?);
         tracing::info!(socket = %paths.socket().display(), "daemon started");
+        crate::ui::resume_for(svc.clone()).await;
         serve(listener, svc, idle).await
     }
     .await;
     let _ = std::fs::remove_file(paths.socket());
     let _ = std::fs::remove_file(&pid_file);
+    // A dashboard the extension opened went with this process.
+    crate::ui::forget_dashboard(&paths);
     tracing::info!("daemon stopped");
     result
 }
@@ -103,10 +106,12 @@ async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> R
             }
             () = svc.shutdown_requested() => return Ok(()),
             _ = tick.tick() => {
-                // A scheduled flow needs the daemon up.
+                // A scheduled flow needs the daemon up, and so does a dashboard the
+                // extension's gear opened in a plain daemon.
                 if inflight.load(Ordering::SeqCst) == 0
                     && svc.idle_for() >= idle
                     && !svc.has_schedules()
+                    && !(svc.mode() == "daemon" && svc.dashboard_url().is_some())
                 {
                     tracing::info!("idle for {idle:?}, exiting");
                     return Ok(());
@@ -425,6 +430,31 @@ mod tests {
         )
         .await;
         assert!(done.is_ok(), "daemon did not exit when idle");
+    }
+
+    #[tokio::test]
+    async fn a_plain_daemon_never_hands_out_its_dashboard_token_on_the_socket() {
+        // The extension's gear started a dashboard in this daemon: its URL goes only to the
+        // extension, never to `ui_start` or `status` callers.
+        let p = paths("notoken");
+        let listener = bind(&p.socket()).await.unwrap();
+        let svc = service(&p).await;
+        assert_eq!(svc.mode(), "daemon");
+        svc.set_dashboard_url("http://127.0.0.1:3100/#token=s3cret".into());
+        let server = tokio::spawn(serve(listener, svc, Duration::from_secs(60)));
+        let mut c = Client::connect(&p.socket()).await.unwrap();
+        let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
+        assert!(!r.success, "{r:?}");
+        let r2 = c.call(Command::Status).await.unwrap();
+        assert!(r2.success, "{r2:?}");
+        for r in [r, r2] {
+            let text = serde_json::to_string(&r).unwrap();
+            assert!(
+                !text.contains("#token") && !text.contains("s3cret"),
+                "{text}"
+            );
+        }
+        server.abort();
     }
 
     #[tokio::test]

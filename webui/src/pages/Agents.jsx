@@ -1,5 +1,6 @@
 /* Agents: the coding agents Druzhe is connected to (the Welcome page's card), and how the daemon
-   reaches Chrome (auto-connect or extension): status, tabs, extension setup. */
+   reaches Chrome (auto-connect or extension): status and extension setup. The tabs Druzhe may use
+   are in Settings › Tabs. */
 (function () {
   const { Button, Badge, StatusBadge, Card, Field, Input, Seg, Empty, PageHead, useAgents, AgentsCard } = window.BA.ui;
   const { fmtAgo } = window.BA.view;
@@ -45,7 +46,7 @@
     return <Badge tone="danger">Disconnected</Badge>;
   }
 
-  function Agents({ api, live, toast }) {
+  function Agents({ api, live, toast, go }) {
     const c = live.connection;
     const [busy, setBusy] = React.useState(false);
     const agents = useAgents(api, toast, false);
@@ -55,9 +56,6 @@
       setBusy(true);
       try { await api.setConnectionMode(mode); } catch (e) { toast(e.message, 'danger'); }
       setBusy(false);
-    };
-    const attach = async (id) => {
-      try { await api.attachTab(id); } catch (e) { toast(e.message, 'danger'); }
     };
     return (
       <div className="ba-page">
@@ -87,16 +85,11 @@
               </div>
             )}
           </Card>
-          <Card title="Tabs" meta={`${c.tabs.length}`} pad={false}>
-            {c.tabs.length === 0 ? <Empty>no tabs visible{c.status !== 'connected' ? ' — not connected' : ''}</Empty> : c.tabs.map((t, i) => (
-              <div key={t.id} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '9px 14px', borderTop: i ? '1px solid var(--border-faint)' : 0 }}>
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontSize: 'var(--fs-sm)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{t.title || 'untitled'}</div>
-                  <div className="mono" style={{ fontSize: 'var(--fs-micro)', color: 'var(--text-lo)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{t.url}</div>
-                </div>
-                {t.attached ? <Badge tone="accent">attached</Badge> : <Button size="sm" onClick={() => attach(t.id)} disabled={c.status !== 'connected'}>Attach</Button>}
-              </div>
-            ))}
+          <Card title="Tabs" meta={`${c.tabs.filter((t) => t.owner).length} in use`}>
+            <div className="ba-grid" style={{ gap: 10 }}>
+              <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-mid)' }}>Which tabs Druzhe may use, and "Any tab", are in Settings.</div>
+              <div><Button size="sm" onClick={() => go('settings', { section: 'tabs' })}>Settings › Tabs →</Button></div>
+            </div>
           </Card>
         </div>
       </div>

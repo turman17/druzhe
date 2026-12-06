@@ -47,6 +47,9 @@ check), report what you found and ask which items to act on.
 Submit, pay, send, delete and publish are confirmed by the user out of band. If a step is held or denied,
 tell the user and stop. Never work around it by another route, a second tab or a different tool.
 
+If Druzhe says a newer version is available, tell the user once. Run `druzhe update` only if they agree;
+never update on your own.
+
 ## CLI fallback
 
 ```text

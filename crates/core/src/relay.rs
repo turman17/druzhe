@@ -7,23 +7,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A profile value on the wire: sent as a plain string, never shown by `Debug` (logs).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Secret(pub String);
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
-impl From<&str> for Secret {
-    fn from(s: &str) -> Self {
-        Self(s.into())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMsg {
@@ -33,6 +16,9 @@ pub enum RelayMsg {
         /// Chrome's "Allow access to file URLs" for the extension, which file uploads need.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_access: Option<bool>,
+        /// Loaded unpacked (`installType: development`): Chrome won't update it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unpacked: Option<bool>,
     },
     /// Extension -> daemon, after `Welcome` and when it changes: "Allow access to file URLs".
     FileAccess {
@@ -46,6 +32,10 @@ pub enum RelayMsg {
     Detach {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab_id: Option<i64>,
+        /// The user released the tab on the dashboard: also drop its grant (close it if the
+        /// agent opened it), as the side panel's × does.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        release: bool,
     },
     /// Daemon -> extension: open `url` in a new tab in the Druzhe tab group (agent-owned) and
     /// attach to it; answered by `Opened` or `Error`.
@@ -66,8 +56,9 @@ pub enum RelayMsg {
     ActivateTab {
         tab_id: i64,
     },
-    /// Extension -> daemon, after `Welcome` and on every change: whether the user lets the
-    /// agent use any tab, not only its own and the ones attached from the popup.
+    /// Extension -> daemon: the user switched "Any tab" in the side panel (the agent may use
+    /// any tab, not only its own and the ones attached from it). The daemon saves it and
+    /// answers with `Settings`.
     Policy {
         any_tab: bool,
     },
@@ -198,38 +189,42 @@ pub enum RelayMsg {
         version: String,
         agents: Vec<AgentStatus>,
     },
-    /// Extension -> daemon: the options page asks for the Permissions settings.
-    SettingsGet,
-    /// Extension -> daemon: the user changed Permissions settings on the options page (fields
-    /// as in the dashboard's `/api/settings`; absent ones are kept). Answered by `Settings`.
-    SettingsPut {
-        settings: Value,
-    },
-    /// Daemon -> extension: the Permissions settings, after `SettingsGet`, any change (also
-    /// one made on the dashboard), or a failed change (`error`, the settings unchanged).
-    /// Profile key names only, never values.
+    /// Daemon -> extension, on every link and every change (from the dashboard or the
+    /// extension's own "Any tab"): what the extension shows and enforces. Read only: the
+    /// dashboard is the one place settings are edited.
     Settings {
-        settings: Value,
+        /// `ask` or `off` ("Don't ask me"): the toolbar badge and banner.
+        approvals_mode: String,
+        /// The agent may use any tab (`[chrome] any_tab`).
+        any_tab: bool,
+    },
+    /// Extension -> daemon: open the dashboard's Settings (the gear). Answered by `Dashboard`,
+    /// serving a dashboard first if none runs.
+    DashboardOpen,
+    /// Daemon -> extension, on every link and change: the running and latest Druzhe versions,
+    /// and how an update the user started is going.
+    Update {
+        current: String,
+        /// The latest release, when one newer than `current` is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest: Option<String>,
+        /// Its release page ("What's new").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        /// While installing, or what happened: e.g. `Updating…`, `Updated; restarting`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// Extension -> daemon: the user pressed Show on a profile value.
-    ProfileShow {
-        key: String,
-    },
-    /// Daemon -> extension: the value the user asked to see (`ProfileShow`).
-    ProfileValue {
-        key: String,
-        value: Secret,
-    },
-    /// Extension -> daemon: the user set a profile value; answered by `Settings`.
-    ProfilePut {
-        key: String,
-        value: Secret,
-    },
-    /// Extension -> daemon: the user deleted a profile value; answered by `Settings`.
-    ProfileDelete {
-        key: String,
+    /// Extension -> daemon: the user pressed Update.
+    UpdateRun,
+    /// Daemon -> extension: the dashboard URL (with its token), or why there is none.
+    Dashboard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Daemon -> extension keepalive; MV3 service workers sleep after ~30 s idle.
     Ping,
@@ -342,19 +337,17 @@ mod tests {
     }
 
     #[test]
-    fn profile_values_never_show_in_debug() {
-        for m in [
-            RelayMsg::ProfilePut {
-                key: "email".into(),
-                value: "me@x.test".into(),
-            },
-            RelayMsg::ProfileValue {
-                key: "email".into(),
-                value: "me@x.test".into(),
-            },
+    fn the_extension_has_no_way_to_change_settings_or_profile_values() {
+        for t in [
+            "settings_get",
+            "settings_put",
+            "profile_show",
+            "profile_value",
+            "profile_put",
+            "profile_delete",
         ] {
-            let d = format!("{m:?}");
-            assert!(!d.contains("me@x.test") && d.contains("email"), "{d}");
+            let m = json!({"type": t, "key": "email", "value": "x", "settings": {}});
+            assert!(serde_json::from_value::<RelayMsg>(m).is_err(), "{t} parses");
         }
     }
 
@@ -364,6 +357,7 @@ mod tests {
             RelayMsg::Hello {
                 ext_version: "0.1.0".into(),
                 file_access: None,
+                unpacked: None,
             },
             json!({"type": "hello", "ext_version": "0.1.0"}),
         );
@@ -371,6 +365,7 @@ mod tests {
             RelayMsg::Hello {
                 ext_version: "0.4.0".into(),
                 file_access: Some(false),
+                unpacked: None,
             },
             json!({"type": "hello", "ext_version": "0.4.0", "file_access": false}),
         );
@@ -390,10 +385,26 @@ mod tests {
             RelayMsg::Attach { tab_id: 7 },
             json!({"type": "attach", "tab_id": 7}),
         );
-        rt(RelayMsg::Detach { tab_id: None }, json!({"type": "detach"}));
         rt(
-            RelayMsg::Detach { tab_id: Some(7) },
+            RelayMsg::Detach {
+                tab_id: None,
+                release: false,
+            },
+            json!({"type": "detach"}),
+        );
+        rt(
+            RelayMsg::Detach {
+                tab_id: Some(7),
+                release: false,
+            },
             json!({"type": "detach", "tab_id": 7}),
+        );
+        rt(
+            RelayMsg::Detach {
+                tab_id: Some(7),
+                release: true,
+            },
+            json!({"type": "detach", "tab_id": 7, "release": true}),
         );
         rt(
             RelayMsg::OpenTab {
@@ -415,52 +426,47 @@ mod tests {
             json!({"type": "activate_tab", "tab_id": 8}),
         );
         rt(RelayMsg::StatusAsk, json!({"type": "status_ask"}));
-        rt(RelayMsg::SettingsGet, json!({"type": "settings_get"}));
-        rt(
-            RelayMsg::SettingsPut {
-                settings: json!({"approvals_mode": "off"}),
-            },
-            json!({"type": "settings_put", "settings": {"approvals_mode": "off"}}),
-        );
         rt(
             RelayMsg::Settings {
-                settings: json!({"approvals_mode": "ask", "profile_keys": ["email"]}),
+                approvals_mode: "off".into(),
+                any_tab: true,
+            },
+            json!({"type": "settings", "approvals_mode": "off", "any_tab": true}),
+        );
+        rt(RelayMsg::DashboardOpen, json!({"type": "dashboard_open"}));
+        rt(
+            RelayMsg::Update {
+                current: "0.1.0".into(),
+                latest: Some("0.1.2".into()),
+                url: Some("https://github.com/turman17/druzhe/releases/tag/v0.1.2".into()),
+                progress: None,
                 error: None,
             },
-            json!({"type": "settings", "settings": {"approvals_mode": "ask", "profile_keys": ["email"]}}),
+            json!({"type": "update", "current": "0.1.0", "latest": "0.1.2",
+                   "url": "https://github.com/turman17/druzhe/releases/tag/v0.1.2"}),
+        );
+        rt(RelayMsg::UpdateRun, json!({"type": "update_run"}));
+        rt(
+            RelayMsg::Hello {
+                ext_version: "0.1.0".into(),
+                file_access: None,
+                unpacked: Some(true),
+            },
+            json!({"type": "hello", "ext_version": "0.1.0", "unpacked": true}),
         );
         rt(
-            RelayMsg::Settings {
-                settings: json!({}),
-                error: Some("trusted sites: bad origin pattern".into()),
+            RelayMsg::Dashboard {
+                url: Some("http://127.0.0.1:3100/#token=t".into()),
+                error: None,
             },
-            json!({"type": "settings", "settings": {}, "error": "trusted sites: bad origin pattern"}),
+            json!({"type": "dashboard", "url": "http://127.0.0.1:3100/#token=t"}),
         );
         rt(
-            RelayMsg::ProfileShow {
-                key: "email".into(),
+            RelayMsg::Dashboard {
+                url: None,
+                error: Some("bind: denied".into()),
             },
-            json!({"type": "profile_show", "key": "email"}),
-        );
-        rt(
-            RelayMsg::ProfileValue {
-                key: "email".into(),
-                value: "me@x.test".into(),
-            },
-            json!({"type": "profile_value", "key": "email", "value": "me@x.test"}),
-        );
-        rt(
-            RelayMsg::ProfilePut {
-                key: "email".into(),
-                value: "me@x.test".into(),
-            },
-            json!({"type": "profile_put", "key": "email", "value": "me@x.test"}),
-        );
-        rt(
-            RelayMsg::ProfileDelete {
-                key: "email".into(),
-            },
-            json!({"type": "profile_delete", "key": "email"}),
+            json!({"type": "dashboard", "error": "bind: denied"}),
         );
         rt(
             RelayMsg::Status {

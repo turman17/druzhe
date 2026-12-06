@@ -17,7 +17,7 @@
   ];
   // Pages that were merged, so old links still land somewhere sensible.
   const MOVED = { confirm: ['approvals'], recaps: ['activity'], audit: ['activity', { view: 'audit' }], connection: ['agents'], usage: ['overview'] };
-  const PARAMS = ['flow', 'period', 'view', 'recap'];
+  const PARAMS = ['flow', 'period', 'view', 'recap', 'section'];
 
   function store(kind) {
     try { return window[kind]; } catch (e) { return null; }
@@ -97,7 +97,9 @@
     const loadLive = React.useCallback(async () => {
       try {
         const [run, confirmations, connection, attention] = await Promise.all([api.currentRun(), api.confirmations(), api.connection(), api.attention()]);
-        setLive({ run, confirmations, connection, attention });
+        // An older daemon has no /api/updates: no banner, nothing else lost.
+        const update = await api.updates().catch(() => null);
+        setLive({ run, confirmations, connection, attention, update });
       } catch (e) {
         setLink(e.status === 401 || e.status === 403 ? 'stale' : 'offline');
       }
@@ -186,11 +188,31 @@
               <button type="button" className="ba-btn ghost sm" style={{ marginLeft: 'auto' }} onClick={() => go('settings')}>Settings</button>
             </div>
           )}
+          <UpdateBanner api={api} update={live.update} toast={toast} go={go} />
           <Page api={api} live={live} go={go} toast={toast} params={route.params} setParams={setParams} />
         </div>
         {link !== 'ok' ? <Banner link={link} /> : toastMsg && (
           <div className="ba-toast ba-row-in" data-tone={toastMsg.tone} role="status" key={toastMsg.at}>{toastMsg.text}</div>
         )}
+      </div>
+    );
+  }
+
+  // "Druzhe X is available": Update (the daemon installs it and restarts) and What's new.
+  function UpdateBanner({ api, update, toast, go }) {
+    const u = update;
+    if (!u || (!u.available && !u.progress && !u.error)) return null;
+    const install = async () => { try { await api.installUpdate(); } catch (e) { toast(e.message, 'danger'); } };
+    return (
+      <div className="ba-banner" role="status" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '8px 16px', background: 'color-mix(in srgb, var(--accent) 12%, transparent)', fontSize: 'var(--fs-sm)' }}>
+        <Dot tone={u.error ? 'danger' : 'accent'} />
+        <span style={{ fontWeight: 600 }}>{u.error || u.progress || `Druzhe ${u.latest} is available`}</span>
+        {!u.error && !u.progress && <span style={{ color: 'var(--text-lo)' }}>you run {u.current}</span>}
+        <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+          {u.url && <a className="ba-btn ghost sm" href={u.url} target="_blank" rel="noopener">What's new ↗</a>}
+          {u.available && !u.progress && <Button size="sm" variant="primary" onClick={install}>Update</Button>}
+          <Button size="sm" variant="ghost" onClick={() => go('settings', { section: 'updates' })}>Settings</Button>
+        </span>
       </div>
     );
   }

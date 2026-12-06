@@ -120,6 +120,31 @@ async fn connected_only_after_hello_which_gets_a_welcome() {
     );
     assert!(r.is_connected());
     assert_eq!(r.extension_info().unwrap().version, "0.2.0");
+    assert!(!r.extension_info().unwrap().unpacked);
+}
+
+#[tokio::test]
+async fn an_unpacked_extension_says_so_and_gets_the_update_on_link() {
+    let r = relay();
+    r.set_update(RelayMsg::Update {
+        current: "0.1.0".into(),
+        latest: Some("0.1.2".into()),
+        url: None,
+        progress: None,
+        error: None,
+    });
+    let (mut ext, _task) = link(&r);
+    ext.send(json!({"type": "hello", "ext_version": "0.0.9", "unpacked": true}))
+        .await;
+    assert_eq!(ext.recv_cmd().await.unwrap()["type"], "welcome");
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "update", "current": "0.1.0", "latest": "0.1.2"})
+    );
+    assert!(r.extension_info().unwrap().unpacked);
+    let mut controls = r.controls();
+    ext.send(json!({"type": "update_run"})).await;
+    assert_eq!(controls.recv().await.unwrap(), RelayMsg::UpdateRun);
 }
 
 #[tokio::test]
@@ -560,14 +585,64 @@ async fn activate_and_detach_are_sent_by_tab() {
 }
 
 #[tokio::test]
-async fn policy_sets_any_tab() {
+async fn the_daemon_owns_any_tab_and_pushes_it() {
     let r = relay();
+    let mut controls = r.controls();
     let mut ext = connected(&r).await;
     assert!(!r.any_tab());
+    // The extension's switch is a request: the daemon decides.
     ext.send(json!({"type": "policy", "any_tab": true})).await;
-    eventually("any_tab not set", || r.any_tab()).await;
-    ext.send(json!({"type": "policy", "any_tab": false})).await;
-    eventually("any_tab not cleared", || !r.any_tab()).await;
+    assert_eq!(
+        controls.recv().await.unwrap(),
+        RelayMsg::Policy { any_tab: true }
+    );
+    assert!(!r.any_tab());
+    r.set_settings("off", true);
+    assert!(r.any_tab());
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "settings", "approvals_mode": "off", "any_tab": true})
+    );
+    // A new link gets them right after its welcome.
+    drop(ext);
+    let mut ext = connected(&r).await;
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "settings", "approvals_mode": "off", "any_tab": true})
+    );
+}
+
+#[tokio::test]
+async fn dashboard_open_goes_to_the_daemon_and_the_url_comes_back() {
+    let r = relay();
+    let mut controls = r.controls();
+    let mut ext = connected(&r).await;
+    ext.send(json!({"type": "dashboard_open"})).await;
+    assert_eq!(controls.recv().await.unwrap(), RelayMsg::DashboardOpen);
+    r.dashboard(Ok("http://127.0.0.1:4100/#token=t".into()));
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "dashboard", "url": "http://127.0.0.1:4100/#token=t"})
+    );
+    r.dashboard(Err("bind: denied".into()));
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "dashboard", "error": "bind: denied"})
+    );
+}
+
+#[tokio::test]
+async fn release_detaches_and_drops_the_grant() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    ext.send(json!({"type": "attached", "tab_id": 4})).await;
+    eventually("not attached", || r.attached_tabs() == [4]).await;
+    r.release(4).unwrap();
+    assert_eq!(
+        ext.recv_cmd().await.unwrap(),
+        json!({"type": "detach", "tab_id": 4, "release": true})
+    );
+    assert!(r.attached_tabs().is_empty());
 }
 
 #[tokio::test]
