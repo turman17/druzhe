@@ -976,7 +976,7 @@ async fn a_withdrawn_confirmation_leaves_the_list_and_cannot_be_approved() {
 async fn connection_status_and_mode() {
     let e = env("ui-conn").await;
     let c = get_ok(&e.app, "/api/connection").await;
-    // The ext-v2 shape (docs/plans/ext-v2.status/brief.md); compare with webui/mock once it
+    // The ext-v2 shape; compare with webui/mock once it
     // follows.
     let shape = json!({
         "mode": "auto_connect", "status": "connected", "chrome": null,

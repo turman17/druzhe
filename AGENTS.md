@@ -23,7 +23,7 @@ constraints: cheaper and faster than Claude in Chrome, and never act irreversibl
 - `extension/`: MV3 extension in TypeScript, the Chrome side of the relay (`connectNative`, no pairing).
 - `webui/`: dashboard frontend; `tools/build_webui.js` builds `webui/dist`, which the CLI embeds.
 - `fixtures/`: offline test sites and an upload file, served by `scripts/e2e.sh`.
-- Plan `docs/plans/`, spec `docs/specs/v1.md`, research `docs/research.md`.
+- Local working notes (plans, specs, reviews) live in `docs/plans/`, `docs/specs/`, `docs/reviews/`; they are gitignored.
 
 ## Commands
 - Install: `cargo install --path crates/cli --locked` (binary `druzhe`). Extension: `npm --prefix extension ci && npm --prefix extension run build`, then `druzhe setup` (installs the native host manifest) and load `extension/dist` unpacked.
@@ -41,4 +41,4 @@ constraints: cheaper and faster than Claude in Chrome, and never act irreversibl
 - macOS: `touch target/.metadata_never_index` in each worktree, or Spotlight indexes the build output at full CPU. Builds use 4 jobs (`.cargo/config.toml`); run at most one Rust builder at a time, and `nice -n 15` long builds.
 
 ## Docs
-Specs `docs/specs/` · Plans `docs/plans/` · Decisions `docs/adr/` · Solved problems `docs/solutions/` · Agents and models `docs/agents.md`
+Decisions `docs/adr/` · Solved problems `docs/solutions/` · Benchmarks `docs/bench/` · Local, gitignored: specs `docs/specs/`, plans `docs/plans/`, models `docs/agents.md`

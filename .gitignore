@@ -1,4 +1,20 @@
-docs/plans/*.status/
+# Local working notes (agent-kit plans, reviews, specs, briefs, model routing)
+docs/plans/
+docs/reviews/
+docs/specs/
+docs/brief.md
+docs/design-brief.md
+docs/research.md
+docs/h2-checklist.md
+docs/agents.md
+.worktreeinclude
+
+# Build, test and tool output
+.cache/
+node_modules/
+test-results/
+playwright-report/
+*.log
 .worktree
 .claude/settings.local.json
 .env

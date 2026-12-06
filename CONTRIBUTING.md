@@ -28,5 +28,5 @@ under 72 characters; the body says why. One branch per change; PRs go to `main`.
 
 ## Where things are
 
-Plans in `docs/plans/`, decisions in `docs/adr/`, benchmark method in `docs/bench.md`, the dashboard
+Decisions in `docs/adr/`, benchmark method in `docs/bench.md`, the dashboard
 JSON API in `docs/api.md`, and the crate map in [AGENTS.md](AGENTS.md).
