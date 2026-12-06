@@ -2,7 +2,7 @@
 
 Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.
 
-Requires Node.js/npm and macOS or Linux. Starts `npx -y druzhe@0.1.0 mcp` over local stdio.
+Requires Node.js/npm and macOS or Linux. Starts `npx -y druzhe@0.1.1 mcp` over local stdio.
 
 Install with Claude Code:
 

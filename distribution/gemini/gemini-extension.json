@@ -1,6 +1,6 @@
 {
   "name": "druzhe",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
   "mcpServers": {
     "druzhe": {
@@ -8,7 +8,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "druzhe@0.1.0",
+        "druzhe@0.1.1",
         "mcp"
       ]
     }

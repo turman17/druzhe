@@ -1,7 +1,7 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "druzhe",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
   "author": {
     "name": "Turman",

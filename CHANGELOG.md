@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
 ### Added
 - Druzhe tells you when a new version is out: a line in the extension's popup and side panel and a
   dashboard banner ("Druzhe 0.1.2 is available", What's new, Update), and Settings › Updates with
