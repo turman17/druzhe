@@ -120,8 +120,15 @@ test('settings reject raw keys; connection mode', async () => {
   assert.equal(saved.tiers.cheap, 'auto');
   const c = await api.setConnectionMode('extension');
   assert.equal(c.status, 'not_set_up');
-  const a = await api.attachTab('T2');
-  assert.deepEqual(a.tabs.filter((t) => t.attached).map((t) => t.id), ['T2']);
+  const a = await api.attachTab('T3');
+  assert.deepEqual(a.tabs.filter((t) => t.owner).map((t) => [t.id, t.owner]), [['T1', 'agent'], ['T2', 'user'], ['T3', 'user']]);
+  const r = await api.releaseTab('T1');
+  assert.deepEqual(r.tabs.map((t) => t.id), ['T2', 'T3'], 'an agent tab is closed');
+  assert.equal((await api.releaseTab('T2')).tabs.find((t) => t.id === 'T2').owner, null, 'a user tab is released');
+  // A section's save keeps the rest.
+  const tabs = await api.saveSettings({ any_tab: true });
+  assert.equal(tabs.any_tab, true);
+  assert.deepEqual(tabs.providers, saved.providers);
 });
 
 test('mock event stream replays scripted run steps', async () => {

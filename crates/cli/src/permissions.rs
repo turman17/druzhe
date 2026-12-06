@@ -1,7 +1,7 @@
-//! The Permissions settings the extension's options page and the dashboard both edit: approval
-//! mode and trusted sites, per-agent access, the allowlist and upload folders. Only the user
-//! changes them, from those two places (the relay and the dashboard API); no socket command
-//! or MCP tool reaches this module.
+//! The permissions the dashboard's Settings edit: approval mode and trusted sites, per-agent
+//! access, the allowlist, upload folders and "Any tab". Only the user changes them: the
+//! dashboard API, and the extension's "Any tab" switch over the relay. No socket command or
+//! MCP tool reaches this module.
 
 use std::path::PathBuf;
 
@@ -30,6 +30,9 @@ pub struct Patch {
     /// Folders `upload` may read from (absolute or `~/`).
     #[serde(default)]
     pub upload_dirs: Option<Vec<PathBuf>>,
+    /// The agent may use any tab (`chrome.any_tab`).
+    #[serde(default)]
+    pub any_tab: Option<bool>,
 }
 
 /// One agent's row; the view's `label` is ignored on the way in.
@@ -52,6 +55,7 @@ pub fn view(c: &Config, profile_keys: &[String]) -> Value {
         "agents": agents,
         "sites": c.guard.allowlist,
         "upload_dirs": c.guard.upload_dirs,
+        "any_tab": c.chrome.any_tab,
         "profile_keys": profile_keys,
     })
 }
@@ -98,6 +102,9 @@ pub fn apply(c: &mut Config, p: Patch, own: &[PathBuf]) -> Result<()> {
     if let Some(dirs) = p.upload_dirs {
         c.guard.upload_dirs = dirs;
     }
+    if let Some(on) = p.any_tab {
+        c.chrome.any_tab = on;
+    }
     Ok(())
 }
 
@@ -105,11 +112,11 @@ pub fn apply(c: &mut Config, p: Patch, own: &[PathBuf]) -> Result<()> {
 pub fn refused(label: &str, access: Access, tool: &str) -> String {
     match access {
         Access::Off => format!(
-            "Druzhe is off for {label}: the user turned it off in Druzhe's Permissions \
+            "Druzhe is off for {label}: the user turned it off in Druzhe's Settings \
              (Agents). Every tool is refused; ask the user to turn it back on."
         ),
         _ => format!(
-            "{tool} refused: {label} is read only in Druzhe's Permissions (Agents). You can \
+            "{tool} refused: {label} is read only in Druzhe's Settings (Agents). You can \
              look, read and navigate, but not act on a page; ask the user to allow it."
         ),
     }
@@ -217,7 +224,7 @@ mod tests {
             assert!(!allows(Access::Read, t), "{t}");
             assert!(allows(Access::Act, t), "{t}");
         }
-        assert!(refused("Codex", Access::Off, "read").contains("Permissions"));
+        assert!(refused("Codex", Access::Off, "read").contains("Druzhe's Settings (Agents)"));
         assert!(refused("Codex", Access::Read, "act").starts_with("act refused"));
     }
 }

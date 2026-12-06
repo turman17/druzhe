@@ -234,3 +234,17 @@ test('settingsPatch: Save sends only the permissions this page changed, so a sta
   assert.deepEqual(changed.agents, [{ id: 'codex', label: 'Codex', access: 'read' }]);
   assert.ok(!('trusted_sites' in changed) && !('profile_keys' in changed));
 });
+
+test('settingsPatch: a section saves only its own fields; providers and tiers go together', () => {
+  const loaded = {
+    approvals_mode: 'ask', trusted_sites: [], any_tab: false, allowlist: { default_origins: [] },
+    providers: [{ id: 'a', kind: 'openai' }], tiers: { cheap: 'auto', top: 'auto', vision: 'auto' },
+    agents: [{ id: 'codex', label: 'Codex', access: 'act' }],
+  };
+  const draft = { ...loaded, approvals_mode: 'off', any_tab: true, tiers: { ...loaded.tiers, top: 'a/m' }, agents: [{ id: 'codex', label: 'Codex', access: 'off' }] };
+  assert.deepEqual(v.settingsPatch(draft, loaded, v.SECTIONS.tabs), { any_tab: true });
+  assert.deepEqual(v.settingsPatch(draft, loaded, v.SECTIONS.approvals), { approvals_mode: 'off' });
+  assert.deepEqual(v.settingsPatch(draft, loaded, v.SECTIONS.models), { providers: loaded.providers, tiers: draft.tiers });
+  assert.deepEqual(v.settingsPatch(draft, loaded, v.SECTIONS.agents), { agents: [{ id: 'codex', label: 'Codex', access: 'off' }] });
+  assert.deepEqual(v.settingsPatch(loaded, loaded, v.SECTIONS.sites), {});
+});

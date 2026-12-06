@@ -11,16 +11,24 @@ use crate::config::{ChromeMode, Config, ProviderConfig};
 
 const KINDS: [&str; 5] = ["anthropic", "openai", "openrouter", "ollama", "gemini"];
 
+/// A change from one Settings section; absent fields keep what is saved, so a page loaded
+/// before a change made elsewhere never writes back its stale copy.
 #[derive(Debug, Deserialize)]
 pub struct Settings {
-    pub providers: Vec<Provider>,
-    pub tiers: TierSettings,
-    pub allowlist: Allowlist,
+    #[serde(default)]
+    pub providers: Option<Vec<Provider>>,
+    #[serde(default)]
+    pub tiers: Option<TierSettings>,
+    #[serde(default)]
+    pub allowlist: Option<Allowlist>,
     /// Read token usage from the agents' session logs; absent keeps the current choice.
     #[serde(default)]
     pub read_agent_logs: Option<bool>,
-    /// Approvals, agent access, upload folders (the extension's Permissions page edits the
-    /// same); absent fields keep the current choice.
+    /// `[updates]`; absent keeps it.
+    #[serde(default)]
+    pub updates: Option<crate::config::UpdatesConfig>,
+    /// Approvals, agent access, upload folders, "Any tab" (the extension's switch edits that
+    /// one too); absent fields keep the current choice.
     #[serde(flatten)]
     pub permissions: crate::permissions::Patch,
 }
@@ -95,8 +103,9 @@ pub fn view(c: &Config, profile_keys: &[String]) -> Value {
             "vision": tier(&c.tiers.vision),
         },
         // The guard blocks every origin outside a non-empty allowlist; it never asks.
-        "allowlist": {"default_origins": c.guard.allowlist, "ask_on_new_origin": false},
+        "allowlist": {"default_origins": c.guard.allowlist},
         "read_agent_logs": c.usage.read_agent_logs,
+        "updates": c.updates,
         })
         .as_object()
         .expect("an object")
@@ -108,8 +117,55 @@ pub fn view(c: &Config, profile_keys: &[String]) -> Value {
 /// Applies `s` to `c`. Errors are for the user (400). `own` are Druzhe's own folders, never
 /// upload folders.
 pub fn apply(c: &mut Config, s: Settings, own: &[PathBuf]) -> Result<()> {
+    let providers = match s.providers {
+        Some(list) => providers(c, list)?,
+        None => c.providers.clone(),
+    };
+    let tier = |name: &str, v: String| -> Result<Option<String>> {
+        if v == "auto" {
+            return Ok(None);
+        }
+        match v.split_once('/') {
+            Some((id, model)) if providers.contains_key(id) && !model.is_empty() => Ok(Some(v)),
+            _ => bail!("tiers.{name} must be \"auto\" or \"<provider id>/<model>\", got {v:?}"),
+        }
+    };
+    let tiers = match s.tiers {
+        Some(t) => crate::config::Tiers {
+            cheap: tier("cheap", t.cheap)?,
+            top: tier("top", t.top)?,
+            vision: tier("vision", t.vision)?,
+        },
+        None => c.tiers.clone(),
+    };
+    if let Some(a) = &s.allowlist {
+        bagent_guard::OriginAllowlist::new(&a.default_origins).context("allowlist")?;
+    }
+    let mut next = c.clone();
+    crate::permissions::apply(&mut next, s.permissions, own)?;
+    next.providers = providers;
+    next.tiers = tiers;
+    if let Some(a) = s.allowlist {
+        next.guard.allowlist = a.default_origins;
+    }
+    if let Some(on) = s.read_agent_logs {
+        next.usage.read_agent_logs = on;
+    }
+    if let Some(u) = s.updates {
+        next.updates = u;
+    }
+    *c = next;
+    Ok(())
+}
+
+/// The provider list as saved: checked, with keys only as `env:NAME` (a literal one set by
+/// hand in config.toml, shown as null, is kept).
+fn providers(
+    c: &Config,
+    list: Vec<Provider>,
+) -> Result<std::collections::BTreeMap<String, ProviderConfig>> {
     let mut providers = std::collections::BTreeMap::new();
-    for p in s.providers {
+    for p in list {
         if p.id.is_empty() || p.id.contains('/') {
             bail!("provider id {:?} must be non-empty and have no '/'", p.id);
         }
@@ -136,31 +192,7 @@ pub fn apply(c: &mut Config, s: Settings, own: &[PathBuf]) -> Result<()> {
             bail!("provider {} is listed twice", p.id);
         }
     }
-    let tier = |name: &str, v: String| -> Result<Option<String>> {
-        if v == "auto" {
-            return Ok(None);
-        }
-        match v.split_once('/') {
-            Some((id, model)) if providers.contains_key(id) && !model.is_empty() => Ok(Some(v)),
-            _ => bail!("tiers.{name} must be \"auto\" or \"<provider id>/<model>\", got {v:?}"),
-        }
-    };
-    let tiers = crate::config::Tiers {
-        cheap: tier("cheap", s.tiers.cheap)?,
-        top: tier("top", s.tiers.top)?,
-        vision: tier("vision", s.tiers.vision)?,
-    };
-    bagent_guard::OriginAllowlist::new(&s.allowlist.default_origins).context("allowlist")?;
-    let mut next = c.clone();
-    crate::permissions::apply(&mut next, s.permissions, own)?;
-    next.providers = providers;
-    next.tiers = tiers;
-    next.guard.allowlist = s.allowlist.default_origins;
-    if let Some(on) = s.read_agent_logs {
-        next.usage.read_agent_logs = on;
-    }
-    *c = next;
-    Ok(())
+    Ok(providers)
 }
 
 pub fn connection_mode(c: &Config) -> &'static str {
@@ -203,7 +235,7 @@ mod tests {
         json!({
             "providers": [{"id": "anthropic", "kind": "anthropic", "base_url": null, "api_key": key}],
             "tiers": {"cheap": "auto", "top": "anthropic/claude-opus-5-5", "vision": "auto"},
-            "allowlist": {"default_origins": ["example.com"], "ask_on_new_origin": false},
+            "allowlist": {"default_origins": ["example.com"]},
         })
     }
 
@@ -275,6 +307,42 @@ mod tests {
         apply(&mut c, with(json!([dir])), &[]).unwrap();
         assert_eq!(c.guard.upload_dirs, std::slice::from_ref(&dir));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_section_saves_only_its_fields() {
+        let mut c = Config::default();
+        apply(&mut c, settings(body(json!("env:ANTHROPIC_API_KEY"))), &[]).unwrap();
+        let before = c.clone();
+        apply(&mut c, settings(json!({"any_tab": true})), &[]).unwrap();
+        assert!(c.chrome.any_tab);
+        assert_eq!(view(&c, &[])["any_tab"], true);
+        assert_eq!(
+            view(&c, &[])["updates"],
+            json!({"check": true, "auto_install": false})
+        );
+        apply(
+            &mut c,
+            settings(json!({"updates": {"check": false, "auto_install": false}})),
+            &[],
+        )
+        .unwrap();
+        assert!(!c.updates.check);
+        assert_eq!(
+            (&c.providers, &c.tiers, &c.guard.allowlist),
+            (&before.providers, &before.tiers, &before.guard.allowlist)
+        );
+        apply(
+            &mut c,
+            settings(json!({"allowlist": {"default_origins": ["b.test"]}})),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c.guard.allowlist, ["b.test"]);
+        assert_eq!(c.providers, before.providers);
+        // Tiers are checked against the saved providers when only they change.
+        let t = json!({"tiers": {"cheap": "nope/m", "top": "auto", "vision": "auto"}});
+        assert!(apply(&mut c, settings(t), &[]).is_err());
     }
 
     #[test]

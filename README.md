@@ -43,6 +43,9 @@ curl -fsSL https://raw.githubusercontent.com/turman17/druzhe/main/install.sh | s
 
 With Node.js you can skip the install and run `npx -y druzhe` instead.
 
+Later, `druzhe update` updates it the way you installed it; the dashboard and the extension say when a
+new version is out.
+
 **2. Your agents are connected.** The installer opens the Druzhe dashboard (run `druzhe` any time to
 open it again). It finds Claude Code, Codex, Gemini CLI and Antigravity, gives each one the Druzhe
 MCP server and the Druzhe skill, installs the native host for the extension, and shows
@@ -137,7 +140,7 @@ Per-run numbers: [docs/bench/2026-12-03-v2-matrix.md](docs/bench/2026-12-03-v2-m
   your yes.
 - Profile values fill placeholders the model never sees.
 - Every attempt is written to a local audit log.
-- You choose, in the extension's Permissions page, which sites skip approvals and what each agent may do.
+- You choose, in Settings (the extension's gear opens the dashboard), which sites skip approvals and what each agent may do.
 - The dashboard and the extension relay never listen on the network.
 
 Details: [docs/safety.md](docs/safety.md).

@@ -75,7 +75,7 @@ Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist:
 Provider      { id, kind: "anthropic"|"openai"|"openrouter"|"ollama"|"gemini", base_url: string|null,
                 api_key: "env:NAME"|null, key_present }   // key_present: the env var is set (read-only)
                 // tiers.*: "auto" or "<provider id>/<model>"
-Allowlist     { default_origins: string[], ask_on_new_origin }
+Allowlist     { default_origins: string[] }   // outside a non-empty list is blocked
 Connection    { mode: "auto_connect"|"extension", status: ConnectionStatus, chrome: { version, endpoint } | null,
                 extension: { connected, version, last_seen, host_installed } | null, tabs: Tab[] }
 ConnectionStatus "connected"|"connecting"|"disconnected"|"not_set_up"|"waiting"

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
-use bagent_core::relay::RelayMsg;
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, Element, FILES_NOT_ATTACHED, Flow, Hold, Postcondition,
     Snapshot, SnapshotOpts, Target, UPLOAD_REFUSED, upload_file,
@@ -409,6 +408,34 @@ pub struct Parts {
     pub confirm: Arc<dyn Confirm>,
 }
 
+/// After an update: replaces this process with the new binary, same arguments. The sockets
+/// close on exec, so the new process binds them again and the extension relinks. A dashboard
+/// this process serves is served again on the same port with the same token (read back from
+/// the runtime dir, see `ui::resumed`), so its open tab keeps working and no new one opens.
+/// If exec fails, the daemon stops instead and the next client starts the new binary.
+fn restart_as(bin: &Path, svc: &Service) {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(std::env::args_os().skip(1));
+    if svc.dashboard_url().is_some() {
+        cmd.env(crate::ui::RESUME_ENV, "1");
+    }
+    let err = cmd.exec();
+    tracing::warn!("restart on {}: {err}", bin.display());
+    svc.request_shutdown();
+}
+
+/// How often the daemon looks at whether a release check is due.
+const UPDATE_TICK: Duration = Duration::from_secs(60 * 60);
+
+/// How often a restart for an update looks again whether the user is still busy.
+const UPDATE_WAIT_POLL: Duration = Duration::from_secs(5);
+
+/// A scheduled flow starting this many seconds from now (or that started within the last
+/// half minute, before the schedule tick ran it) holds off a restart for an update.
+const SCHEDULE_AHEAD_SECS: i64 = 5 * 60;
+const SCHEDULE_BEHIND_SECS: i64 = 30;
+
 /// How long to wait for the extension link before saying it is not connected: a little
 /// more than the native host's 2 s retry.
 const EXTENSION_GRACE: Duration = Duration::from_secs(5);
@@ -477,6 +504,13 @@ pub struct Service {
     attention: Arc<Attention>,
     /// How long an action waits for the user to fix a notice.
     notice_timeout: Mutex<Duration>,
+    /// Where new releases are looked up (GitHub; a fake in tests).
+    releases: Mutex<Arc<dyn crate::updates::Releases>>,
+    /// How an update the user started is going: (progress, error).
+    update: Mutex<(Option<String>, Option<String>)>,
+    /// The release this process installed and has not restarted on yet (under `druzhe mcp`,
+    /// until the agent reconnects): installing it again does nothing.
+    installed: Mutex<Option<String>>,
 }
 
 impl Service {
@@ -505,7 +539,7 @@ impl Service {
         // Steps are shown as they are audited, so a flow's recap always follows its steps.
         let (a, c) = (activity.clone(), conn.clone());
         audit.observe(move |e| a.step(e, ext_tab(&c)));
-        Self {
+        let svc = Self {
             paths: p.paths,
             live_config: Arc::new(std::sync::RwLock::new(p.config.clone())),
             config_write: Mutex::default(),
@@ -535,7 +569,14 @@ impl Service {
             action: Arc::default(),
             holder: Mutex::default(),
             notice_timeout: Mutex::new(NOTICE_TIMEOUT),
-        }
+            // `open` sets GitHub; embedders and tests never reach the network for this.
+            releases: Mutex::new(Arc::new(crate::updates::NoReleases)),
+            update: Mutex::default(),
+            installed: Mutex::default(),
+        };
+        svc.push_settings();
+        svc.publish_update();
+        svc
     }
 
     /// The real daemon state: flow DB, audit log, vault and confirmation chain.
@@ -563,6 +604,7 @@ impl Service {
             confirm: hub.clone(),
         });
         hub.set_popup(svc.relay.clone());
+        svc.set_releases(Arc::new(crate::updates::GitHub));
         svc.hub = Some(hub);
         svc.grants = Arc::new(VaultGrants::load(&svc.paths.vault_grants())?);
         svc.learned = Arc::new(EffectsMemory::load(&svc.paths.learned())?);
@@ -648,13 +690,8 @@ impl Service {
         Ok(())
     }
 
-    /// The Permissions settings and the profile's key names, for the extension's options page.
-    pub fn permissions(&self) -> Value {
-        crate::permissions::view(&self.live_config(), &self.profile_keys())
-    }
-
-    /// The options page's change: saved to config.toml and applied at once, like the
-    /// dashboard's settings. Only the extension (over the relay) and the dashboard reach this.
+    /// A permissions change from the dashboard or the extension's "Any tab": saved to
+    /// config.toml and applied at once. Only the dashboard and the relay's `Policy` reach this.
     pub fn put_permissions(&self, patch: Value) -> Result<()> {
         let patch: crate::permissions::Patch = serde_json::from_value(patch)?;
         let _w = self.config_write();
@@ -680,7 +717,6 @@ impl Service {
         let _w = self.config_write();
         crate::profile::set(&self.paths.profile(), key, value)?;
         self.reload_vault()?;
-        self.push_permissions(None);
         Ok(())
     }
 
@@ -689,47 +725,242 @@ impl Service {
         let _w = self.config_write();
         crate::profile::delete(&self.paths.profile(), key)?;
         self.reload_vault()?;
-        self.push_permissions(None);
         Ok(())
     }
 
-    /// Tells the extension the current settings (and why a change failed, if one did).
-    fn push_permissions(&self, error: Option<String>) {
-        self.relay.reply(RelayMsg::Settings {
-            settings: self.permissions(),
-            error,
-        });
+    /// Uses `r` to look up new releases (tests).
+    pub fn set_releases(&self, r: Arc<dyn crate::updates::Releases>) {
+        *lock(&self.releases) = r;
     }
 
-    /// The options page's settings and profile requests, from the relay.
-    fn on_options_page(&self, m: RelayMsg) {
-        let failed = |e: anyhow::Error| Some(format!("{e:#}"));
-        match m {
-            RelayMsg::SettingsGet => self.push_permissions(None),
-            RelayMsg::SettingsPut { settings } => {
-                if let Err(e) = self.put_permissions(settings) {
-                    self.push_permissions(failed(e));
-                }
-            }
-            RelayMsg::ProfileShow { key } => match self.profile_value(&key) {
-                Ok(value) => self.relay.reply(RelayMsg::ProfileValue {
-                    key,
-                    value: bagent_core::relay::Secret(value),
-                }),
-                Err(e) => self.push_permissions(failed(e)),
-            },
-            RelayMsg::ProfilePut { key, value } => {
-                if let Err(e) = self.set_profile(&key, &value.0) {
-                    self.push_permissions(failed(e));
-                }
-            }
-            RelayMsg::ProfileDelete { key } => {
-                if let Err(e) = self.delete_profile(&key) {
-                    self.push_permissions(failed(e));
-                }
-            }
-            _ => {}
+    fn checker(&self) -> crate::updates::Checker {
+        crate::updates::Checker {
+            path: self.paths.updates(),
+            releases: lock(&self.releases).clone(),
         }
+    }
+
+    /// Versions, the last check and an update in progress, for the dashboard's Settings ›
+    /// Updates. `extension_outdated`: an unpacked extension older than this program, which
+    /// Chrome won't update.
+    pub fn update_status(&self) -> Value {
+        let cache = self.checker().cached();
+        let mut st = crate::updates::status(&cache, crate::updates::CURRENT);
+        st.available = self.pending(&cache).is_some();
+        let (progress, error) = lock(&self.update).clone();
+        let ext = self.relay.extension_info();
+        let outdated = ext.as_ref().is_some_and(|e| {
+            e.unpacked && crate::updates::is_newer(crate::updates::CURRENT, &e.version)
+        });
+        let c = self.live_config();
+        json!({
+            "current": st.current,
+            "latest": st.latest,
+            "url": st.url,
+            "checked_at_ms": st.checked_at_ms,
+            "available": st.available,
+            "progress": progress,
+            "error": error,
+            "check": c.updates.check,
+            "auto_install": c.updates.auto_install,
+            "extension": ext.map(|e| json!({"version": e.version, "unpacked": e.unpacked})),
+            "extension_outdated": outdated,
+        })
+    }
+
+    /// Tells the extension and the dashboard about versions and an update in progress.
+    fn publish_update(&self) {
+        let cache = self.checker().cached();
+        let newer = self.pending(&cache);
+        let (progress, error) = lock(&self.update).clone();
+        self.relay.set_update(bagent_core::relay::RelayMsg::Update {
+            current: crate::updates::CURRENT.into(),
+            url: newer.as_ref().and(cache.url.clone()),
+            latest: newer,
+            progress,
+            error,
+        });
+        self.activity.emit_update(self.update_status());
+    }
+
+    /// Asks GitHub for the latest release when the last check is a day old (`force`: now).
+    /// Nothing at all when `[updates] check` is off.
+    pub async fn check_updates(&self, force: bool) -> Result<Value> {
+        let enabled = self.live_config().updates.check;
+        self.checker()
+            .check(enabled, force, crate::updates::now_ms())
+            .await?;
+        self.publish_update();
+        Ok(self.update_status())
+    }
+
+    /// Installs the newer release the way this binary was installed, then restarts this
+    /// process on it (a `druzhe mcp` process says to reconnect instead). Only the user starts
+    /// it: the dashboard, the extension's Update button, or `auto_install`.
+    pub async fn run_update(self: &Arc<Self>) -> Result<()> {
+        let cache = self.checker().cached();
+        let latest = cache
+            .newer(crate::updates::CURRENT)
+            .map(String::from)
+            .context("Druzhe is up to date")?;
+        if self.pending(&cache).is_none() {
+            bail!(
+                "Druzhe {latest} is already installed; {}",
+                if self.mode() == "mcp" {
+                    "reconnect your agent's Druzhe to use it"
+                } else {
+                    "Druzhe restarts on it once the current task finishes"
+                }
+            );
+        }
+        {
+            let mut u = lock(&self.update);
+            if u.0.as_deref().is_some_and(|p| p.starts_with("Updating")) {
+                bail!("an update is already running");
+            }
+            *u = (Some(format!("Updating to {latest}…")), None);
+        }
+        self.publish_update();
+        let method = crate::updates::detect(
+            &crate::updates::current_exe()?,
+            &crate::updates::InstallEnv::from_env()?,
+        );
+        let res = crate::updates::install(&method, &format!("v{latest}")).await;
+        let restart = match res {
+            Ok(crate::updates::Outcome::Installed(bin)) if self.mode() == "mcp" => {
+                *lock(&self.installed) = Some(latest.clone());
+                *lock(&self.update) = (
+                    Some(format!(
+                        "Updated to {latest}. Your agent's Druzhe uses it once it reconnects \
+                         (restart the agent or reconnect its MCP server)."
+                    )),
+                    None,
+                );
+                tracing::info!("updated to {latest} at {}", bin.display());
+                None
+            }
+            Ok(crate::updates::Outcome::Installed(bin)) => {
+                *lock(&self.installed) = Some(latest.clone());
+                *lock(&self.update) = (Some(format!("Updated to {latest}; restarting")), None);
+                Some(bin)
+            }
+            Ok(crate::updates::Outcome::Manual(say)) => {
+                *lock(&self.update) = (None, Some(say));
+                None
+            }
+            Err(e) => {
+                *lock(&self.update) = (None, Some(format!("{e:#}")));
+                None
+            }
+        };
+        self.publish_update();
+        if let Some(bin) = restart {
+            // Held through exec: nothing new starts on the tab before the restart.
+            let _tab = self.quiesce(&latest).await;
+            // Let the extension and the dashboard hear it first; the extension relinks.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            restart_as(&bin, self);
+        }
+        Ok(())
+    }
+
+    /// The newer release, unless this process already installed it.
+    fn pending(&self, cache: &crate::updates::Cache) -> Option<String> {
+        let newer = cache.newer(crate::updates::CURRENT)?;
+        (lock(&self.installed).as_deref() != Some(newer)).then(|| newer.to_string())
+    }
+
+    /// Waits until no action or run holds the tab (so no approval is open), no notice is open
+    /// and no scheduled flow is about to start, then returns the tab's lock, so nothing new
+    /// starts before the restart. Says it is waiting while it waits.
+    async fn quiesce(&self, latest: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let wait = || {
+            *lock(&self.update) = (
+                Some(format!(
+                    "Updated to {latest}; restarting once the current task finishes"
+                )),
+                None,
+            );
+            self.publish_update();
+        };
+        loop {
+            let g = match self.action.clone().try_lock_owned() {
+                Ok(g) => g,
+                Err(_) => {
+                    wait();
+                    self.action.clone().lock_owned().await
+                }
+            };
+            if self.attention.open().is_empty() && !self.schedule_soon() {
+                *lock(&self.holder) = "an update (Druzhe is restarting)".into();
+                *lock(&self.update) = (Some(format!("Updated to {latest}; restarting")), None);
+                self.publish_update();
+                return g;
+            }
+            drop(g);
+            wait();
+            tokio::time::sleep(UPDATE_WAIT_POLL).await;
+        }
+    }
+
+    /// A scheduled flow starts within the next few minutes, or just started.
+    fn schedule_soon(&self) -> bool {
+        schedule_soon_at(&self.schedules_file(), local_now())
+    }
+
+    /// Says why an update could not start (already running, up to date).
+    pub fn update_failed(&self, error: String) {
+        lock(&self.update).1 = Some(error);
+        self.publish_update();
+    }
+
+    /// `auto_install`: the newer release, once per release, while nothing runs or waits.
+    async fn auto_update(self: &Arc<Self>) {
+        let c = self.live_config();
+        if !c.updates.check || !c.updates.auto_install || !self.is_idle() {
+            return;
+        }
+        let checker = self.checker();
+        let mut cache = checker.cached();
+        let Some(latest) = cache.newer(crate::updates::CURRENT).map(String::from) else {
+            return;
+        };
+        if cache.auto_installed.as_deref() == Some(latest.as_str()) {
+            return;
+        }
+        cache.auto_installed = Some(latest);
+        if let Err(e) = cache.save(&checker.path) {
+            tracing::warn!("updates: {e:#}");
+            return;
+        }
+        if let Err(e) = self.run_update().await {
+            tracing::warn!("auto update: {e:#}");
+        }
+    }
+
+    /// No action or run on the tab (so no approval open), no notice open, and no request in
+    /// the last minute.
+    fn is_idle(&self) -> bool {
+        self.action.try_lock().is_ok()
+            && self.attention.open().is_empty()
+            && self.idle_for() >= Duration::from_secs(60)
+            && !self.schedule_soon()
+    }
+
+    /// Tells the extension what it shows and enforces: the approval mode and "Any tab".
+    fn push_settings(&self) {
+        let c = self.live_config();
+        let mode = serde_json::to_value(c.approvals.mode).unwrap_or_default();
+        self.relay
+            .set_settings(mode.as_str().unwrap_or("ask"), c.chrome.any_tab);
+    }
+
+    /// The gear in the extension: the dashboard URL, serving a dashboard first if none runs.
+    async fn open_dashboard(self: &Arc<Self>) {
+        let url = crate::ui::open_for(self.clone())
+            .await
+            .map_err(|e| format!("{e:#}"));
+        self.relay.dashboard(url);
     }
 
     /// Reported by `status`, so `druzhe mcp` knows whether it may replace this process, and
@@ -1552,13 +1783,13 @@ impl Service {
                 Some((a, crate::config::Access::Read)) => {
                     p.read_only = Some(format!(
                         "read only: {} may look, read and navigate but not act on a page \
-                         (Druzhe's Permissions, Agents)",
+                         (Druzhe's Settings, Agents)",
                         crate::config::agent_label(a)
                     ));
                 }
                 Some((a, crate::config::Access::Off)) => {
                     p.refuse_all = Some(format!(
-                        "{} is off in Druzhe's Permissions (Agents); turn it back on there",
+                        "{} is off in Druzhe's Settings (Agents); turn it back on there",
                         crate::config::agent_label(a)
                     ));
                 }
@@ -1582,9 +1813,9 @@ impl Service {
             .live_config
             .write()
             .unwrap_or_else(PoisonError::into_inner) = config;
-        // The options page, the toolbar badge and the dashboard's banner follow changes
+        // The extension (badge, banner, "Any tab") and the dashboard's banner follow changes
         // made anywhere.
-        self.push_permissions(None);
+        self.push_settings();
         self.activity
             .settings(json!({"approvals_mode": self.live_config().approvals.mode}));
     }
@@ -2136,7 +2367,21 @@ impl Service {
                             tracing::warn!("notice decline: {e:#}");
                         }
                     }
-                    m => svc.on_options_page(m),
+                    bagent_core::relay::RelayMsg::Policy { any_tab } => {
+                        if let Err(e) = svc.put_permissions(json!({"any_tab": any_tab})) {
+                            tracing::warn!("any tab: {e:#}");
+                        }
+                    }
+                    bagent_core::relay::RelayMsg::DashboardOpen => svc.open_dashboard().await,
+                    bagent_core::relay::RelayMsg::UpdateRun => {
+                        let svc = svc.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = svc.run_update().await {
+                                svc.update_failed(format!("{e:#}"));
+                            }
+                        });
+                    }
+                    _ => {}
                 }
             }
         });
@@ -2161,7 +2406,20 @@ impl Service {
                 }
             }
         });
-        vec![user, quiet, schedules]
+        // New releases: at start, then hourly (the check itself asks GitHub at most daily).
+        let svc = Arc::downgrade(self);
+        let updates = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(UPDATE_TICK);
+            loop {
+                tick.tick().await;
+                let Some(svc) = svc.upgrade() else { return };
+                if let Err(e) = svc.check_updates(false).await {
+                    tracing::debug!("update check: {e:#}");
+                }
+                svc.auto_update().await;
+            }
+        });
+        vec![user, quiet, schedules, updates]
     }
 
     /// Flows due now by `flows.toml`; a bad file is logged and runs nothing.
@@ -2378,6 +2636,15 @@ const SCHEDULED: &str = "schedule";
 
 /// How often flow schedules are checked.
 const SCHEDULE_TICK: Duration = Duration::from_secs(20);
+
+/// Whether a flow in `file` has a slot starting between `SCHEDULE_BEHIND_SECS` before and
+/// `SCHEDULE_AHEAD_SECS` after `local`.
+fn schedule_soon_at(file: &Path, local: i64) -> bool {
+    bagent_flow::schedule::load(file).is_ok_and(|all| {
+        all.values()
+            .any(|s| s.slot(local - SCHEDULE_BEHIND_SECS) != s.slot(local + SCHEDULE_AHEAD_SECS))
+    })
+}
 
 /// Unix seconds now, shifted to local time (schedules are local).
 fn local_now() -> i64 {
@@ -3717,67 +3984,203 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_options_page_reads_and_changes_permissions_over_the_relay() {
-        let (s, _, paths, tx, mut rx) = linked("options-page", &[], hello()).await;
+    async fn any_tab_is_the_daemons_and_the_extension_follows_it() {
+        let (s, _, paths, tx, mut rx) = linked("any-tab", &[], hello()).await;
         let s = Arc::new(s);
         let _workers = s.start_workers();
-        tx.send(json!({"type": "settings_get"})).unwrap();
+        // Pushed on link.
         let m = next_of(&mut rx, "settings").await;
-        assert_eq!(m["settings"]["approvals_mode"], "ask");
-        assert_eq!(m["settings"]["profile_keys"], json!(["email"]));
-        assert!(!m.to_string().contains("me@x.test"), "{m}");
-
-        tx.send(json!({"type": "settings_put", "settings": {
-            "approvals_mode": "off", "trusted_sites": ["shop.test"],
-            "agents": [{"id": "codex", "access": "read"}]}}))
-            .unwrap();
-        let m = next_of(&mut rx, "settings").await;
-        assert_eq!(m["settings"]["approvals_mode"], "off");
-        assert!(m.get("error").is_none(), "{m}");
-        let saved = Config::load(&paths.config_file()).unwrap();
-        assert_eq!(saved.approvals.mode, crate::config::ApprovalMode::Off);
-        assert_eq!(saved.approvals.trusted_sites, ["shop.test"]);
-        assert_eq!(saved.access("codex"), crate::config::Access::Read);
-        assert_eq!(s.live_config(), saved);
-
-        // A bad change is refused whole, and says why.
-        tx.send(json!({"type": "settings_put", "settings": {
-            "approvals_mode": "ask", "trusted_sites": ["bad/site"]}}))
-            .unwrap();
-        let m = next_of(&mut rx, "settings").await;
-        assert!(
-            m["error"].as_str().unwrap().contains("trusted sites"),
-            "{m}"
-        );
-        assert_eq!(m["settings"]["approvals_mode"], "off");
-
-        // Profile: set, show, delete; the guard and the agent's key list follow.
-        tx.send(json!({"type": "profile_put", "key": "phone", "value": "+380 1"}))
-            .unwrap();
-        let m = next_of(&mut rx, "settings").await;
-        assert_eq!(m["settings"]["profile_keys"], json!(["phone"]));
-        assert!(!m.to_string().contains("+380"), "{m}");
-        assert_eq!(s.profile_keys(), ["phone"]);
         assert_eq!(
-            Vault::load(&paths.profile()).unwrap().keys(),
-            ["phone"],
-            "written to the vault file"
+            m,
+            json!({"type": "settings", "approvals_mode": "ask", "any_tab": false})
         );
-        tx.send(json!({"type": "profile_show", "key": "phone"}))
-            .unwrap();
-        let m = next_of(&mut rx, "profile_value").await;
-        assert_eq!(m["value"], "+380 1");
-        tx.send(json!({"type": "profile_delete", "key": "phone"}))
-            .unwrap();
-        let m = next_of(&mut rx, "settings").await;
-        assert_eq!(m["settings"]["profile_keys"], json!([]));
 
-        // A change made elsewhere (the dashboard) reaches the extension too.
-        let mut c = s.live_config();
-        c.approvals.mode = crate::config::ApprovalMode::Ask;
-        s.reload_config(c);
+        // The extension's switch is saved to config.toml and comes back.
+        tx.send(json!({"type": "policy", "any_tab": true})).unwrap();
         let m = next_of(&mut rx, "settings").await;
-        assert_eq!(m["settings"]["approvals_mode"], "ask");
+        assert_eq!(m["any_tab"], true);
+        assert!(Config::load(&paths.config_file()).unwrap().chrome.any_tab);
+        assert!(s.relay.any_tab() && s.live_config().chrome.any_tab);
+
+        // A change on the dashboard reaches the extension too.
+        s.put_permissions(json!({"any_tab": false, "approvals_mode": "off"}))
+            .unwrap();
+        let m = next_of(&mut rx, "settings").await;
+        assert_eq!(
+            m,
+            json!({"type": "settings", "approvals_mode": "off", "any_tab": false})
+        );
+        assert!(!s.relay.any_tab());
+
+        // The options page's old write paths are gone: nothing changes.
+        let before = Config::load(&paths.config_file()).unwrap();
+        for m in [
+            json!({"type": "settings_put", "settings": {"approvals_mode": "ask"}}),
+            json!({"type": "profile_put", "key": "phone", "value": "+380 1"}),
+            json!({"type": "profile_delete", "key": "email"}),
+        ] {
+            tx.send(m).unwrap();
+        }
+        tx.send(json!({"type": "policy", "any_tab": false}))
+            .unwrap();
+        next_of(&mut rx, "settings").await;
+        assert_eq!(Config::load(&paths.config_file()).unwrap(), before);
+        assert_eq!(s.profile_keys(), ["email"]);
+    }
+
+    struct FakeReleases(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::updates::Releases for FakeReleases {
+        async fn latest(&self) -> Result<(String, String)> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                "999.0.0".into(),
+                "https://x.test/releases/tag/v999.0.0".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_restart_waits_for_the_tab_and_holds_it_through_exec() {
+        let (s, _, _) = svc("quiesce", Decision::Approve).await;
+        let s = Arc::new(s);
+        let held = s.action.clone().lock_owned().await;
+        let s2 = s.clone();
+        let restart = tokio::spawn(async move {
+            let g = s2.quiesce("999.0.0").await;
+            // Held: a new action now waits, and is told why.
+            let busy = s2.action.try_lock().is_err();
+            let holder = lock(&s2.holder).clone();
+            drop(g);
+            (busy, holder)
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!restart.is_finished(), "restarted under a running task");
+        let progress = lock(&s.update).0.clone().unwrap();
+        assert!(
+            progress.contains("once the current task finishes"),
+            "{progress}"
+        );
+        drop(held);
+        let (busy, holder) = restart.await.unwrap();
+        assert!(busy);
+        assert!(holder.contains("update"), "{holder}");
+    }
+
+    #[test]
+    fn a_scheduled_flow_about_to_start_holds_off_a_restart() {
+        let file = crate::testkit::temp_dir("sched-soon").join("flows.toml");
+        bagent_flow::schedule::save(&file, "x", Some("daily 10:00".parse().unwrap())).unwrap();
+        let at = 10 * 3600;
+        assert!(schedule_soon_at(&file, at - 60), "a minute before");
+        assert!(schedule_soon_at(&file, at + 10), "just started");
+        assert!(!schedule_soon_at(&file, at - 3600), "an hour before");
+        assert!(!schedule_soon_at(&file, at + 120), "two minutes after");
+        assert!(!schedule_soon_at(&file.with_file_name("none.toml"), at));
+    }
+
+    #[tokio::test]
+    async fn an_installed_update_is_not_offered_or_installed_again() {
+        let (s, _, _) = svc("installed", Decision::Approve).await;
+        let s = Arc::new(s);
+        s.set_releases(Arc::new(FakeReleases(AtomicUsize::new(0))));
+        s.check_updates(true).await.unwrap();
+        assert_eq!(s.update_status()["available"], true);
+        *lock(&s.installed) = Some("999.0.0".into());
+        assert_eq!(s.update_status()["available"], false);
+        let e = s.run_update().await.unwrap_err().to_string();
+        assert!(e.contains("999.0.0 is already installed"), "{e}");
+        s.set_mode("mcp");
+        let e = s.run_update().await.unwrap_err().to_string();
+        assert!(e.contains("reconnect your agent"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_newer_release_reaches_the_extension_and_check_off_asks_nobody() {
+        let (s, _, _, _tx, mut rx) = linked("update-push", &[], hello()).await;
+        let fake = Arc::new(FakeReleases(AtomicUsize::new(0)));
+        s.set_releases(fake.clone());
+        let mut c = s.live_config();
+        c.updates.check = false;
+        s.reload_config(c);
+        s.check_updates(true).await.unwrap();
+        assert_eq!(fake.0.load(Ordering::SeqCst), 0, "check off: no request");
+        let m = next_of(&mut rx, "update").await;
+        assert!(m.get("latest").is_none(), "{m}");
+
+        let mut c = s.live_config();
+        c.updates.check = true;
+        s.reload_config(c);
+        let st = s.check_updates(false).await.unwrap();
+        assert_eq!(fake.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            (st["latest"].as_str(), st["available"].as_bool()),
+            (Some("999.0.0"), Some(true))
+        );
+        // Pushes from before the check (on link, check off) come first.
+        let mut m = next_of(&mut rx, "update").await;
+        while m.get("latest").is_none() {
+            m = next_of(&mut rx, "update").await;
+        }
+        assert_eq!(
+            m,
+            json!({"type": "update", "current": crate::updates::CURRENT, "latest": "999.0.0",
+                   "url": "https://x.test/releases/tag/v999.0.0"})
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_install_runs_once_per_release_and_only_when_idle() {
+        let (s, _, paths) = svc("auto-update", Decision::Approve).await;
+        let s = Arc::new(s);
+        s.set_releases(Arc::new(FakeReleases(AtomicUsize::new(0))));
+        let mut c = s.live_config();
+        c.updates.auto_install = true;
+        s.reload_config(c);
+        s.check_updates(true).await.unwrap();
+        let installed = || crate::updates::Cache::load(&paths.updates()).auto_installed;
+        // Just used: not idle.
+        s.auto_update().await;
+        assert_eq!(installed(), None);
+        *lock(&s.active) = Instant::now() - Duration::from_secs(120);
+        // An action holds the tab (an approval could be open): not idle either.
+        let held = s.action.clone().lock_owned().await;
+        s.auto_update().await;
+        assert_eq!(installed(), None);
+        drop(held);
+        s.auto_update().await;
+        assert_eq!(installed().as_deref(), Some("999.0.0"));
+        // A test binary is no known install: it says what to do instead.
+        let (_, error) = lock(&s.update).clone();
+        assert!(error.unwrap().contains("wasn't installed by"));
+        *lock(&s.update) = (None, None);
+        s.auto_update().await;
+        assert_eq!(lock(&s.update).clone(), (None, None), "once per release");
+    }
+
+    #[tokio::test]
+    async fn dashboard_open_serves_the_dashboard_once_and_tells_only_the_extension() {
+        let (s, _, _, tx, mut rx) = linked("dashboard-open", &[], hello()).await;
+        let s = Arc::new(s);
+        let _workers = s.start_workers();
+        assert_eq!(s.mode(), "daemon");
+        tx.send(json!({"type": "dashboard_open"})).unwrap();
+        let m = next_of(&mut rx, "dashboard").await;
+        let url = m["url"].as_str().expect("a url").to_string();
+        assert!(
+            url.starts_with("http://127.0.0.1:") && url.contains("/#token="),
+            "{url}"
+        );
+        assert_eq!(s.dashboard_url().as_deref(), Some(url.as_str()));
+        tx.send(json!({"type": "dashboard_open"})).unwrap();
+        let m = next_of(&mut rx, "dashboard").await;
+        assert_eq!(m["url"], url, "the same dashboard, not a second one");
+        // The URL is served.
+        let port = url["http://127.0.0.1:".len()..].split('/').next().unwrap();
+        tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -3794,6 +4197,12 @@ mod tests {
             "profile_delete",
             "set_profile",
             "reload_config",
+            "dashboard_open",
+            "open_dashboard",
+            "update",
+            "update_run",
+            "run_update",
+            "install",
         ] {
             let r = serde_json::from_value::<Request>(json!({
                 "id": "1", "action": action, "key": "email", "value": "x",
@@ -3867,7 +4276,7 @@ mod tests {
             policy()
                 .refuse_all
                 .unwrap()
-                .contains("off in Druzhe's Permissions")
+                .contains("off in Druzhe's Settings")
         );
         assert!(
             s.live_policy(None)().refuse_all.is_none(),

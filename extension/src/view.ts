@@ -4,10 +4,12 @@
 import type { Approval } from "./approvals";
 import { isNotice, type Attention } from "./attention";
 import type { ConnStatus } from "./connection";
-import { OFF_BANNER, approvalsOff, type Permissions } from "./permissions";
 import type { AgentStatus, Sending } from "./protocol";
 import type { Owner } from "./router";
 import { duration, type Recap, type Run } from "./runs";
+
+/** The banner the popup and side panel show while approvals are off. */
+export const OFF_BANNER = "Approvals off: Druzhe sends without asking you.";
 
 /** A tab Druzhe may use: opened by the agent or attached by the user. */
 export interface UsableTab {
@@ -44,14 +46,37 @@ export interface PopupState {
   takeover: number[];
   /** The daemon's version and agents, once it answered `status_ask`. */
   daemon?: DaemonStatus;
-  /** The Permissions settings, once the daemon sent them. */
-  permissions?: Permissions;
   /** Approvals were off when the daemon last said (kept while it is away). */
   approvalsOff?: boolean;
-  /** Why the last change to them was refused. */
-  permissionsError?: string;
-  /** Only in the reply to the options page's `profile_show`: the value it asked for. */
-  revealed?: { key: string; value: string };
+  /** Druzhe versions and an update the user started, from the daemon. */
+  update?: UpdateInfo;
+}
+
+export interface UpdateInfo {
+  current: string;
+  /** Only when newer than `current`. */
+  latest?: string;
+  url?: string;
+  progress?: string;
+  error?: string;
+}
+
+/** The popup's and side panel's update line, while there is something to say. */
+export interface UpdateLine {
+  text: string;
+  tone: "neutral" | "danger";
+  /** "What's new". */
+  url?: string;
+  /** Show the Update button. */
+  canUpdate: boolean;
+}
+
+export function updateLine(u: UpdateInfo | undefined): UpdateLine | undefined {
+  if (u === undefined) return undefined;
+  if (u.error !== undefined) return { text: u.error, tone: "danger", ...(u.url !== undefined && { url: u.url }), canUpdate: u.latest !== undefined };
+  if (u.progress !== undefined) return { text: u.progress, tone: "neutral", canUpdate: false };
+  if (u.latest === undefined) return undefined;
+  return { text: `Druzhe ${u.latest} is available`, tone: "neutral", ...(u.url !== undefined && { url: u.url }), canUpdate: true };
 }
 
 export interface DaemonStatus {
@@ -158,7 +183,7 @@ export function view(s: PopupState): ViewModel {
   const base = {
     version: s.version,
     ...(s.dashboardUrl !== undefined && { dashboardUrl: s.dashboardUrl }),
-    ...((s.approvalsOff === true || approvalsOff(s.permissions)) && { banner: OFF_BANNER }),
+    ...(s.approvalsOff === true && { banner: OFF_BANNER }),
   };
   switch (s.status) {
     case "connecting":

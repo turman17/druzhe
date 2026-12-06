@@ -23,6 +23,7 @@ pub mod service;
 pub mod setup;
 pub mod skills;
 pub mod ui;
+pub mod updates;
 pub mod usage_logs;
 
 #[cfg(test)]

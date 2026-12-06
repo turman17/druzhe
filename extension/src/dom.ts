@@ -3,7 +3,8 @@
 
 import { approvalKey, rememberFor, type Remember } from "./approvals";
 import type { PopupRequest } from "./background";
-import type { Body, PopupState, SendingView } from "./view";
+import { OPENING } from "./settings";
+import type { Body, PopupState, SendingView, UpdateLine } from "./view";
 
 export const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -34,10 +35,24 @@ export function command(text: string): HTMLElement {
   return el("div", { className: "command" }, el("code", {}, text), copy);
 }
 
-/** The gear button in a header: opens the Permissions page. */
-export function settingsButton(): void {
+/** The gear button in a header: opens the dashboard's Settings. */
+export function settingsButton(requests: Requests): void {
   const b = document.getElementById("settings");
-  if (b !== null) b.onclick = () => void chrome.runtime.sendMessage({ kind: "open_options" } satisfies PopupRequest).catch(() => {});
+  if (b !== null) b.onclick = () => void requests.busy(OPENING, { kind: "open_settings" });
+}
+
+/** "Druzhe 0.1.2 is available" with What's new and Update, or how the update is going. */
+export function updateNotice(u: UpdateLine | undefined, requests: Requests): HTMLElement[] {
+  if (u === undefined) return [];
+  return [
+    el(
+      "div",
+      { className: `update${u.tone === "danger" ? " failed" : ""}`, role: "status" },
+      el("span", { className: "update-text" }, u.text),
+      ...(u.url !== undefined ? [el("a", { href: u.url, target: "_blank", rel: "noopener" }, "What’s new")] : []),
+      ...(u.canUpdate ? [requests.act("Update", "secondary small", { kind: "update_run" })] : []),
+    ),
+  ];
 }
 
 /** The welcome page walks through installing and linking Druzhe; one tab of it is enough. */
@@ -56,11 +71,24 @@ export async function openWelcome(): Promise<void> {
 export class Requests {
   /** The last error, shown under the body until the next action. */
   error = "";
+  /** What a slow request is doing ("Opening Druzhe settings…"), until it answers. */
+  pending = "";
+  private pendingReq: PopupRequest | undefined;
+  private last: [PopupState, number | undefined] | undefined;
 
   constructor(private render: (s: PopupState, currentTabId?: number) => void) {
     chrome.runtime.onMessage.addListener((msg: { kind?: string }) => {
       if (msg.kind === "state_changed") void this.send({ kind: "get_state" });
     });
+  }
+
+  /** Sends `req`, saying `text` meanwhile; its error, if any, replaces the text. */
+  async busy(text: string, req: PopupRequest): Promise<void> {
+    this.error = "";
+    this.pending = text;
+    this.pendingReq = req;
+    if (this.last !== undefined) this.render(...this.last);
+    await this.send(req);
   }
 
   async send(req: PopupRequest): Promise<void> {
@@ -70,6 +98,10 @@ export class Requests {
     } catch (e) {
       res = { error: e instanceof Error ? e.message : String(e) };
     }
+    if (req === this.pendingReq) {
+      this.pending = "";
+      this.pendingReq = undefined;
+    }
     if (res === undefined || "error" in res) {
       // Never leave a blank Connecting: say why the service worker did not answer.
       this.error = res?.error ?? "The extension’s service worker did not answer.";
@@ -78,6 +110,7 @@ export class Requests {
       return;
     }
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    this.last = [res, tab?.id];
     this.render(res, tab?.id);
   }
 
@@ -95,6 +128,7 @@ export class Requests {
   }
 
   errorLine(): HTMLElement {
+    if (this.error === "" && this.pending !== "") return el("p", { className: "note", role: "status" }, this.pending);
     return el("p", { className: "error", role: "alert" }, this.error);
   }
 

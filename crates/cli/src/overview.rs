@@ -1283,8 +1283,12 @@ mod tests {
 #[tokio::test]
 #[ignore]
 async fn live_overview() {
-    let data = PathBuf::from(std::env::var("LIVE_DATA").unwrap());
-    let out = PathBuf::from(std::env::var("LIVE_OUT").unwrap());
+    // Only by hand: `scripts/e2e.sh` runs every ignored test, and this one needs real data.
+    let (Ok(data), Ok(out)) = (std::env::var("LIVE_DATA"), std::env::var("LIVE_OUT")) else {
+        eprintln!("live_overview: set LIVE_DATA and LIVE_OUT to run it");
+        return;
+    };
+    let (data, out) = (PathBuf::from(data), PathBuf::from(out));
     let db = out.join("flows.db");
     if data.join("flows.db").exists() {
         std::fs::copy(data.join("flows.db"), &db).unwrap();

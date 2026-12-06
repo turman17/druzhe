@@ -79,6 +79,11 @@ impl Activity {
         self.events.subscribe()
     }
 
+    /// Versions and an update in progress, for the dashboard's banner and Settings › Updates.
+    pub fn emit_update(&self, v: Value) {
+        let _ = self.events.send(("update", v));
+    }
+
     /// The settings changed (`approvals_mode`), for the dashboard's "Approvals off" banner.
     pub fn settings(&self, v: Value) {
         let _ = self.events.send(("settings", v));

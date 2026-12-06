@@ -66,9 +66,9 @@ function Select({ options, className, ...rest }) {
   );
 }
 
-function Seg({ value, onChange, items }) {
+function Seg({ value, onChange, items, label }) {
   return (
-    <div className="ba-seg" role="group">
+    <div className="ba-seg" role="group" aria-label={label}>
       {items.map((it) => (
         <button key={it.value} type="button" aria-pressed={value === it.value} onClick={() => onChange(it.value)}>{it.label}</button>
       ))}

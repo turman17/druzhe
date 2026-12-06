@@ -5,12 +5,26 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ## [Unreleased]
 
 ### Added
-- A Permissions page in the extension (the gear in the popup and side panel), with the same
-  settings in the dashboard's Settings: trusted sites where Druzhe sends without asking (still
-  logged), "Don't ask me (all sites)" behind a confirmation with an amber OFF badge and an
-  "Approvals off" banner while on, per-agent access (Can act, Read only, Off, plus "Other agents"
-  and standalone runs), the allowlist, upload folders, your profile values (hidden until Show) and
-  tabs. Only you can change them; no agent tool or socket command reaches them.
+- Druzhe tells you when a new version is out: a line in the extension's popup and side panel and a
+  dashboard banner ("Druzhe 0.1.2 is available", What's new, Update), and Settings › Updates with
+  "Check now". It asks GitHub at most once a day (one anonymous request; `[updates] check = false`
+  turns it off). Update installs it the way you installed Druzhe and restarts the daemon;
+  `[updates] auto_install = true` does that by itself while nothing runs.
+- `druzhe update` (`--check` to only compare, `--yes` to skip the prompt): Homebrew, install.sh,
+  npm (npx fetches the latest) or cargo (prints the command).
+- Agents are told once per session that a newer Druzhe is out, and to run `druzhe update` only if
+  you agree; no MCP tool or socket command can update.
+- One Settings page, on the dashboard; the extension's gear (popup and side panel) opens it,
+  starting a dashboard if none runs and reusing an open dashboard tab. In order: approvals (trusted
+  sites where Druzhe sends without asking, still logged; "Don't ask me (all sites)" behind a
+  confirmation, with an amber OFF badge and an "Approvals off" banner while on; also ask in a system
+  dialog), per-agent access (Can act, Read only, Off, plus "Other agents" and standalone runs),
+  sites (the allowlist), upload folders, your profile values (hidden until Show), tabs ("Any tab",
+  now saved in `[chrome] any_tab` and kept in sync with the side panel's switch, and the tabs Druzhe
+  may use, with Detach), token usage, and the models standalone runs use (collapsed). Each section
+  saves on its own and sends only what changed. Only you can change them; no agent tool or socket
+  command reaches them. The Sites section no longer shows the "Ask before visiting" switch, which
+  never did anything (outside a non-empty allowlist is always blocked).
 - The extension tells you when only you can unblock a step, with one button to fix it: file
   uploads need "Allow access to file URLs", a page Chrome won't let extensions control (do the
   step yourself, then "Done, continue"), a site outside your allowlist ("Allow this site"), or a

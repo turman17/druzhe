@@ -30,6 +30,8 @@
 - Refused submit: lists the missing `[required]` fields; get them from the user or the profile.
 - Stale ref: snapshot again. Paused: the user took over or `wait_for_user` is open; wait for them.
 - Extension not connected: `druzhe connect`, then `druzhe status`.
+- "Druzhe X.Y.Z is available": tell the user. `druzhe update` installs it only if they agree; it never
+  runs from MCP. `druzhe update --check` only prints the versions.
 
 ## CLI
 `druzhe tabs | attach | snapshot [-i] [-c] [-s SEL] [-d N] | act click @e3 | read [TARGET]`,

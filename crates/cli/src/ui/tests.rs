@@ -1184,6 +1184,11 @@ async fn a_linked_extension_shows_connected_with_its_tabs() {
             .contains("welcome")
     );
     let ext = tokio::spawn(async move {
+        // The settings and versions come right after the welcome.
+        for push in ["\"settings\"", "\"update\""] {
+            let l = lines.next_line().await.unwrap().unwrap();
+            assert!(l.contains(push), "{l}");
+        }
         let l = lines.next_line().await.unwrap().unwrap();
         assert!(l.contains("list_tabs"), "{l}");
         let tabs = json!({"type": "tabs", "tabs": [
@@ -1200,7 +1205,7 @@ async fn a_linked_extension_shows_connected_with_its_tabs() {
     // Our own dashboard tab is never offered.
     assert_eq!(
         c["tabs"],
-        json!([{"id": "7", "url": "https://en.wikipedia.org/", "title": "W", "active": true}])
+        json!([{"id": "7", "url": "https://en.wikipedia.org/", "title": "W", "active": true, "owner": null}])
     );
     let _link = ext.await.unwrap();
 }

@@ -5,8 +5,9 @@
 // and only the same user can open the daemon socket behind it.
 //
 // Access: the agent may attach to tabs it opened (owner "agent", kept in the Druzhe tab group), tabs
-// the user attached from the popup (owner "user"), or any tab while `anyTab` is on. Owners outlive a
-// debugger detach and last until the tab closes or the user releases it.
+// the user attached from the popup (owner "user"), or any tab while `anyTab` is on (the daemon's
+// setting, pushed in `settings`). Owners outlive a debugger detach and last until the tab closes or
+// the user releases it, in the side panel or on the dashboard.
 
 import type { CdpError, RelayMsg, TabInfo } from "./protocol";
 
@@ -54,9 +55,15 @@ export class Router {
     private onChange: () => void = () => {},
   ) {}
 
-  /** `fileAccess`: Chrome's "Allow access to file URLs" for us, once known (uploads need it). */
-  hello(fileAccess?: boolean): RelayMsg {
-    return { type: "hello", ext_version: this.extVersion, ...(fileAccess !== undefined && { file_access: fileAccess }) };
+  /** `fileAccess`: Chrome's "Allow access to file URLs" for us, once known (uploads need it).
+   *  `unpacked`: loaded unpacked, which Chrome never updates. */
+  hello(fileAccess?: boolean, unpacked?: boolean): RelayMsg {
+    return {
+      type: "hello",
+      ext_version: this.extVersion,
+      ...(fileAccess !== undefined && { file_access: fileAccess }),
+      ...(unpacked !== undefined && { unpacked }),
+    };
   }
 
   /** The tab a message without a tab_id means. */
@@ -66,10 +73,6 @@ export class Router {
 
   allowed(tabId: number): boolean {
     return this.state.anyTab || this.state.owners.has(tabId);
-  }
-
-  policy(): RelayMsg {
-    return { type: "policy", any_tab: this.state.anyTab };
   }
 
   async handle(msg: RelayMsg): Promise<void> {
@@ -107,7 +110,9 @@ export class Router {
         return;
       case "detach": {
         const tabId = msg.tab_id ?? this.lastTab;
-        if (tabId !== undefined) await this.detachTab(tabId, "daemon");
+        if (tabId === undefined) return;
+        if (msg.release === true) await this.removeTab(tabId);
+        else await this.detachTab(tabId, "daemon");
         return;
       }
       case "open_tab":
@@ -191,11 +196,10 @@ export class Router {
     if (!this.allowed(tabId)) await this.detachTab(tabId, "released");
   }
 
-  /** Turning it off detaches the tabs that only it allowed. */
+  /** The daemon's "Any tab"; turning it off detaches the tabs that only it allowed. */
   async setAnyTab(anyTab: boolean): Promise<void> {
     if (anyTab === this.state.anyTab) return;
     this.update({ anyTab });
-    this.send(this.policy());
     for (const tabId of this.state.attached) {
       if (!this.allowed(tabId)) await this.detachTab(tabId, "policy");
     }

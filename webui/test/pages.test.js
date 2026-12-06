@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { load, render, sync } = require('./render.js');
+const { load, render, sync, tree, find } = require('./render.js');
 const { overview } = require('../src/lib/mock.js');
 
 const fx = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'mock', name + '.json'), 'utf8'));
@@ -79,10 +79,15 @@ test('Activity: recaps by default, audit log with filters, one filter box', () =
   assert.ok(render(BA, 'Activity', { api: { recaps: () => sync({ recaps: [] }) } }).includes('no finished tasks yet'));
 });
 
-test('Agents: the agents card plus Chrome mode and tabs', () => {
+test('Agents: the agents card plus Chrome mode, and tabs link to Settings', () => {
   const connection = fx('connection');
-  const out = render(BA, 'Agents', { api: { agents: () => sync(fx('agents')) }, live: { confirmations: [], connection } });
-  for (const s of ['Agents', 'Chrome mode', 'Tabs', connection.tabs[0].title]) assert.ok(out.includes(s), `missing ${s}`);
+  const go = [];
+  const props = { api: { agents: () => sync(fx('agents')) }, live: { confirmations: [], connection }, go: (...a) => go.push(a) };
+  const out = render(BA, 'Agents', props);
+  for (const s of ['Agents', 'Chrome mode', 'Tabs', '2 in use', 'Settings › Tabs']) assert.ok(out.includes(s), `missing ${s}`);
+  assert.ok(!out.includes(connection.tabs[0].title), 'the tab list moved to Settings');
+  find(tree(BA, 'Agents', props), (p, n) => n.type === 'button' && /Settings › Tabs/.test(JSON.stringify(n.children))).props.onClick();
+  assert.equal(JSON.stringify(go), JSON.stringify([['settings', { section: 'tabs' }]]));
   const off = render(BA, 'Agents', { api: {}, live: { confirmations: [], connection: null } });
   assert.ok(off.includes('no Chrome connection info yet'));
 });
@@ -143,9 +148,116 @@ test('Settings: approvals with trusted sites and a guarded "Don\'t ask me", agen
 test('Settings: the upload folders card lists each folder with a remove button and an add field', () => {
   const S = load(['pages/Settings.jsx']);
   const out = render(S, 'UploadFolders', { dirs: ['~/Documents/cv', '/srv/uploads'], onChange: () => {} });
-  for (const s of ['Upload folders', '~/Documents/cv', '[aria-label=Remove ~/Documents/cv]', '[aria-label=Remove /srv/uploads]', '[aria-label=Upload folder]', 'Add folder']) {
+  for (const s of ['Folders', '~/Documents/cv', '[aria-label=Remove ~/Documents/cv]', '[aria-label=Remove /srv/uploads]', '[aria-label=Upload folder]', 'Add folder']) {
     assert.ok(out.includes(s), `missing ${s}`);
   }
   const empty = render(S, 'UploadFolders', { dirs: [], onChange: () => {} });
   assert.ok(empty.includes('No folders yet'));
+});
+
+test('Settings: one page, its sections in order, models collapsed', () => {
+  const S = load(['pages/Settings.jsx']);
+  const out = render(S, 'Settings', { api: { settings: () => sync(fx('settings')) }, live: { connection: fx('connection') } });
+  const order = ['Approvals', 'Agents', 'Sites', 'Folders', 'Your data', 'Tabs', 'Updates', 'Token usage', 'Models (standalone runs)'];
+  const body = out.slice(out.indexOf('Models') + 'Models'.length);
+  const at = order.map((t) => body.indexOf(`${t}\n`));
+  assert.ok(at.every((i) => i >= 0), `missing a section: ${order.filter((_, k) => at[k] < 0)}`);
+  assert.deepEqual([...at].sort((a, b) => a - b), at, 'sections out of order');
+  assert.ok(!out.includes('Allowlist defaults') && !out.includes('Upload folders'));
+  assert.ok(!out.includes('Ask before visiting'), 'no switch that does nothing');
+  assert.match(out, /only needed for druzhe run with your own API keys/i);
+  assert.ok(!out.includes('[aria-label=API key reference]'), 'models start collapsed');
+  // Nothing changed yet: no section offers Save.
+  assert.ok(!/\bSave\n/.test(out) && !out.includes('Save settings'));
+});
+
+test('Settings › Tabs: "Any tab" saves at once, and each tab in use can be taken back', () => {
+  const S = load(['pages/Settings.jsx']);
+  const saved = [];
+  const released = [];
+  const api = {
+    settings: () => sync(fx('settings')),
+    saveSettings: async (p) => { saved.push(p); return { ...fx('settings'), ...p }; },
+    releaseTab: async (id) => { released.push(id); },
+  };
+  const connection = fx('connection');
+  const props = { api, live: { connection } };
+  const out = render(S, 'Settings', props);
+  for (const s of ['[aria-label=Any tab]', `[aria-label=Close ${connection.tabs[0].title}]`, `[aria-label=Detach ${connection.tabs[1].title}]`, 'Other open tabs', connection.tabs[2].title]) {
+    assert.ok(out.includes(s), `missing ${s}`);
+  }
+  const t = tree(S, 'Settings', props);
+  find(t, (p) => p['aria-label'] === 'Any tab').props.onChange({ target: { checked: true } });
+  assert.equal(JSON.stringify(saved), '[{"any_tab":true}]', 'only any_tab is sent');
+  find(t, (p) => p['aria-label'] === `Detach ${connection.tabs[1].title}`).props.onClick();
+  find(t, (p) => p['aria-label'] === `Close ${connection.tabs[0].title}`).props.onClick();
+  assert.deepEqual(released, ['T2', 'T1']);
+});
+
+test('Settings › Updates: versions, Update when newer, the switches, and the unpacked extension hint', () => {
+  const S = load(['pages/Settings.jsx']);
+  const settings = fx('settings');
+  const status = {
+    current: '0.1.0', latest: '0.1.2', url: 'https://x.test/r', checked_at_ms: Date.now() - 7200e3, available: true,
+    progress: null, error: null, check: true, auto_install: false, extension: { version: '0.0.9', unpacked: true }, extension_outdated: true,
+  };
+  const props = (st) => ({ api: {}, toast: () => {}, status: st, draft: settings, setDraft: () => {} });
+  const out = render(S, 'UpdatesCard', props(status));
+  for (const s of ['This version', '0.1.0', '0.1.2 (new)', '2h ago', 'Check now', 'Update to 0.1.2', "What's new", '[aria-label=Check for updates]', '[aria-label=Install updates by itself]', 'npm --prefix extension run build']) {
+    assert.ok(out.includes(s), `missing ${s}`);
+  }
+  const same = render(S, 'UpdatesCard', props({ ...status, latest: '0.1.0', available: false, extension_outdated: false }));
+  assert.ok(!same.includes('Update to') && !same.includes('(new)') && !same.includes('unpacked'));
+  const busy = render(S, 'UpdatesCard', props({ ...status, progress: 'Updating to 0.1.2…' }));
+  assert.ok(busy.includes('Updating to 0.1.2…') && !busy.includes('Update to 0.1.2'));
+});
+
+test('Settings: a section nav with an anchor per section, in page order; a section param marks one current', () => {
+  const S = load(['pages/Settings.jsx']);
+  const props = { api: { settings: () => sync(fx('settings')) }, live: { connection: fx('connection') } };
+  const t = tree(S, 'Settings', props);
+  const nav = find(t, (p, n) => n.type === 'nav');
+  assert.equal(nav.props['aria-label'], 'Settings sections');
+  const links = nav.children.flat().filter((n) => n && n.type === 'a');
+  assert.deepEqual(links.map((a) => a.props.href), ['#approvals', '#agents', '#sites', '#folders', '#data', '#tabs', '#updates', '#usage', '#models']);
+  assert.deepEqual(links.map((a) => a.children.join('')), ['Approvals', 'Agents', 'Sites', 'Folders', 'Your data', 'Tabs', 'Updates', 'Token usage', 'Models']);
+  for (const a of links) assert.ok(find(t, (p, n) => n.type === 'section' && p.id === a.props.href.slice(1)), `no section for ${a.props.href}`);
+  assert.equal(links.filter((a) => a.props['aria-current']).map((a) => a.props.href).join(), '#approvals');
+  const tabs = find(tree(S, 'Settings', { ...props, params: { section: 'tabs' } }), (p, n) => n.type === 'nav');
+  assert.equal(tabs.children.flat().filter((a) => a && a.props['aria-current']).map((a) => a.props.href).join(), '#tabs');
+});
+
+test('Settings: switches and agent access save at once, each sending only its own field', async () => {
+  const S = load(['pages/Settings.jsx']);
+  const saved = [];
+  const api = { settings: () => sync(fx('settings')), saveSettings: async (p) => { saved.push(p); return { ...fx('settings'), ...p }; } };
+  const t = tree(S, 'Settings', { api, live: { connection: fx('connection'), update: null } });
+  for (const label of ['Also ask in a system dialog', "Don't ask me (all sites)", 'Any tab', 'Check for updates', 'Install updates by itself', "Read my agents' logs"]) {
+    const sw = find(t, (p) => p['aria-label'] === label);
+    assert.ok(sw, `missing switch ${label}`);
+    assert.equal(sw.props.role, 'switch', label);
+    assert.ok(find(t, (p, n) => n.type === 'label' && p.htmlFor === sw.props.id), `${label} has no tied label`);
+  }
+  find(t, (p) => p['aria-label'] === 'Also ask in a system dialog').props.onChange({ target: { checked: true } });
+  find(t, (p) => p['aria-label'] === "Read my agents' logs").props.onChange({ target: { checked: false } });
+  find(t, (p) => p['aria-label'] === 'Install updates by itself').props.onChange({ target: { checked: true } });
+  const codex = find(t, (p) => p['aria-label'] === 'Codex access');
+  codex.children.flat().find((b) => b.children.join('') === 'Off').props.onClick();
+  // "Don't ask me" only asks to confirm: nothing is saved by the switch itself.
+  find(t, (p) => p['aria-label'] === "Don't ask me (all sites)").props.onChange({ target: { checked: true } });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(JSON.stringify(saved), JSON.stringify([
+    { native_dialog: true },
+    { read_agent_logs: false },
+    { updates: { check: true, auto_install: true } },
+    { agents: [{ id: 'codex', label: 'Codex', access: 'off' }] },
+  ]));
+});
+
+test('Settings: approvals off shows the amber state on the section', () => {
+  const S = load(['pages/Settings.jsx']);
+  const t = tree(S, 'ApprovalsCard', { draft: { ...fx('settings'), approvals_mode: 'off' }, setDraft: () => {} });
+  assert.equal(find(t, (p, n) => n.type === 'section').props['data-tone'], 'warn');
+  assert.ok(find(t, (p) => p['aria-label'] === "Don't ask me (all sites)").props.checked);
+  assert.ok(render(S, 'ApprovalsCard', { draft: { ...fx('settings'), approvals_mode: 'off' }, setDraft: () => {} }).includes('Approvals off'));
 });

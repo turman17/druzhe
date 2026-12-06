@@ -1,6 +1,6 @@
-//! Edits the profile (`profile.toml`, the vault) for the user: the extension's options page
-//! and the dashboard. A value goes back only to the user who asked to see it; agents only
-//! ever see `{{profile.key}}`.
+//! Edits the profile (`profile.toml`, the vault) for the user, from the dashboard's Settings.
+//! A value goes back only to the user who asked to see it; agents only ever see
+//! `{{profile.key}}`.
 
 use std::io::Write;
 use std::path::Path;

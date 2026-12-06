@@ -679,7 +679,7 @@ async fn run_task(
     let config = svc.live_config();
     let access = config.access(crate::config::STANDALONE);
     if access == crate::config::Access::Off {
-        bail!("standalone runs are off in Druzhe's Permissions (Agents); turn them back on there");
+        bail!("standalone runs are off in Druzhe's Settings (Agents); turn them back on there");
     }
     let router = router(&config, &args, meter)?;
     let (vault, keys) = load_profile(&svc.paths)?;
