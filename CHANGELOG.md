@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+- The Druzhe extension is on the Chrome Web Store:
+  https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
