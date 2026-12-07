@@ -40,9 +40,10 @@ client to avoid duplicate servers:
 
 ## 3. The Chrome extension (the user does this)
 
-Ask the user to add the Druzhe extension to Chrome. Until the Chrome Web Store listing is live:
-`npm --prefix extension ci && npm --prefix extension run build`, then **Load unpacked**
-`extension/dist` in `chrome://extensions`. Without the extension, Chrome 144+ can be attached
+Ask the user to add the Druzhe extension from the Chrome Web Store:
+https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln
+(From a checkout: `npm --prefix extension ci && npm --prefix extension run build`, then **Load
+unpacked** `extension/dist` in `chrome://extensions`.) Without the extension, Chrome 144+ can be attached
 directly; see [docs/setup.md](docs/setup.md#without-the-extension).
 
 ## 4. Check

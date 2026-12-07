@@ -9,13 +9,11 @@
 [![npm installs](https://img.shields.io/npm/dt/druzhe?style=flat-square&label=npm%20installs&color=0F766E)](https://www.npmjs.com/package/druzhe)
 [![Stars](https://img.shields.io/github/stars/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/stargazers)
 [![License](https://img.shields.io/github/license/turman17/druzhe?style=flat-square&color=0F766E)](LICENSE)
+[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/oemdeijodppippofjpfebpjdbomgocln?style=flat-square&label=Chrome%20Web%20Store&color=0F766E)](https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln)
 [![Glama MCP score](https://glama.ai/mcp/servers/turman17/druzhe/badges/score.svg)](https://glama.ai/mcp/servers/turman17/druzhe)
 
 ![Druzhe booking a cabin: the payment request is held until you approve](docs/druzhe.webp)
 
-> **Chrome Web Store:** the Druzhe extension is submitted and waiting for Google's review. Until it's
-> approved, load it unpacked from this repo ([step 3](#start-locally)); everything else installs
-> normally.
 
 Ask Claude, Codex or Gemini to do something on the web, and Druzhe does it in your logged-in Chrome,
 on the subscription you already pay for. It clicks, types and reads like you would. The moment a
@@ -57,13 +55,12 @@ MCP server and the Druzhe skill, installs the native host for the extension, and
 In Claude Code you can use the plugin instead: `claude plugin marketplace add turman17/druzhe`,
 then `claude plugin install druzhe@druzhe`.
 
-**3. Add the extension to Chrome.** The extension is waiting for Chrome Web Store review; until
-it's approved, run
-`npm --prefix extension ci && npm --prefix extension run build` and **Load unpacked** `extension/dist`
-from `chrome://extensions`. The extension opens a setup page that checks for the Druzhe program:
-if it's missing it shows the install command for your system, and the page turns green by itself
-once Druzhe is installed and linked, with the agents it's connected to and what to do next. You can
-also install the extension first; the same page walks you through the rest.
+**3. Add the extension to Chrome:** [Druzhe on the Chrome Web Store](https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln). It opens a setup page
+that checks for the Druzhe program: if it's missing it shows the install command for your system,
+and the page turns green by itself once Druzhe is linked, with the agents it's connected to and what
+to do next. You can also add the extension first; the same page walks you through the rest.
+(Developers: `npm --prefix extension ci && npm --prefix extension run build`, then **Load unpacked**
+`extension/dist` from `chrome://extensions`.)
 
 Restart your host app and ask it something like *"book a lakeside cabin for two this weekend, under
 $200 a night, with my details"*. The Druzhe skill tells the agent when to reach for Druzhe instead of

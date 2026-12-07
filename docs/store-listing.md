@@ -80,7 +80,8 @@ All in `extension/store/`, cut from a real run on the offline Larchwick demo sit
    both builds can reach it. Then pin it as the default in `crates/cli/src/setup.rs`.
 
 ## Status
-Submitted for review on 2026-12-05 as item `oemdeijodppippofjpfebpjdbomgocln`, which is pinned as
-`STORE_ID` in `crates/cli/src/setup.rs`. Screenshots 1-4 are uploaded as the `.jpg` copies (the
-store rejects PNGs with alpha). Chrome does not let any extension script the Web Store pages, so
-the listing is filled by hand.
+Published (public) on 2026-12-07: https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln
+(item `oemdeijodppippofjpfebpjdbomgocln`, pinned as `STORE_ID` in `crates/cli/src/setup.rs`). The listing
+runs 0.1.0; upload `extension/pack/druzhe-<version>.zip` (`extension/scripts/pack.sh`) for each
+release. Screenshots 1-4 are the `.jpg` copies (the store rejects PNGs with alpha). Chrome does not
+let any extension script the Web Store pages, so the listing is edited by hand.
