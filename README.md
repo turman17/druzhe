@@ -4,12 +4,12 @@
 
 [Website](https://turman17.github.io/Druzhe-website/) · [Install](https://turman17.github.io/Druzhe-website/docs/install/) · [Compare](https://turman17.github.io/Druzhe-website/compare/claude-in-chrome/) · [Changelog](CHANGELOG.md)
 
-[![Release](https://img.shields.io/github/v/release/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/releases)
-[![Downloads](https://img.shields.io/github/downloads/turman17/druzhe/total?style=flat-square&label=downloads&color=0F766E)](https://github.com/turman17/druzhe/releases)
-[![npm installs](https://img.shields.io/npm/dt/druzhe?style=flat-square&label=npm%20installs&color=0F766E)](https://www.npmjs.com/package/druzhe)
-[![Stars](https://img.shields.io/github/stars/turman17/druzhe?style=flat-square&color=0F766E)](https://github.com/turman17/druzhe/stargazers)
-[![License](https://img.shields.io/github/license/turman17/druzhe?style=flat-square&color=0F766E)](LICENSE)
-[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/oemdeijodppippofjpfebpjdbomgocln?style=flat-square&label=Chrome%20Web%20Store&color=0F766E)](https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln)
+[![Release](https://badgen.net/github/release/turman17/druzhe?color=0F766E)](https://github.com/turman17/druzhe/releases)
+[![Downloads](https://badgen.net/github/assets-dl/turman17/druzhe?label=latest%20downloads&color=0F766E)](https://github.com/turman17/druzhe/releases)
+[![npm installs](https://badgen.net/npm/dt/druzhe?label=npm%20installs&color=0F766E)](https://www.npmjs.com/package/druzhe)
+[![Stars](https://badgen.net/github/stars/turman17/druzhe?color=0F766E)](https://github.com/turman17/druzhe/stargazers)
+[![License](https://badgen.net/github/license/turman17/druzhe?color=0F766E)](LICENSE)
+[![Chrome Web Store](https://badgen.net/chrome-web-store/v/oemdeijodppippofjpfebpjdbomgocln?label=Chrome%20Web%20Store&color=0F766E)](https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln)
 [![Glama MCP score](https://glama.ai/mcp/servers/turman17/druzhe/badges/score.svg)](https://glama.ai/mcp/servers/turman17/druzhe)
 
 ![Druzhe booking a cabin: the payment request is held until you approve](docs/druzhe.webp)
