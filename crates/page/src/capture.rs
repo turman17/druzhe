@@ -6,7 +6,7 @@
 //! resolve_selector_backend_ids, resolve_iframe_frame, HINT_FUNCTION). Changed: results are
 //! collected into a serializable `Capture` instead of rendered inline.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bagent_cdp::CdpTransport;
 use bagent_core::{Error, Result};
@@ -22,7 +22,9 @@ use crate::snapshot::{
 const SCOPE_GROUP: &str = "bagent-snapshot-scope";
 const CURSOR_GROUP: &str = "bagent-cursor-scan";
 
-/// Describes a control from its icon, image file, stable attribute and nearest row.
+/// Describes a control from its icon, image file, stable attribute, nearest row, where it is
+/// in the window (`at:top-right`) and the text beside it (`by:`), for icon buttons that carry
+/// no name, class or title.
 const HINT_FUNCTION: &str = r#"function() {
     const tail = (s, sep) => (s || '').split(sep).pop();
     const use = this.querySelector('svg use');
@@ -37,7 +39,18 @@ const HINT_FUNCTION: &str = r#"function() {
     const key = ['data-testid', 'name', 'id'].find((k) => /^(?!.*\d{3})[a-z][\w-]*$/i.test(this.getAttribute(k) || ''));
     const row = this.closest('tr, li, article, [role=row], [role=listitem]');
     const near = row ? row.innerText.replace(this.innerText, '').replace(/\s+/g, ' ').trim() : '';
-    return [icon && 'icon:' + icon, file && 'img:' + file, key && key + ':' + this.getAttribute(key), near && 'in:' + near]
+    const text = (n) => (n && n.innerText || '').replace(/\s+/g, ' ').trim();
+    let by = '';
+    for (let el = this, d = 0; el && !by && !near && d < 3; el = el.parentElement, d++) {
+        by = text(el.previousElementSibling) || text(el.nextElementSibling);
+    }
+    const r = this.getBoundingClientRect(), w = innerWidth, h = innerHeight;
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const at = r.right <= 0 || r.left >= w ? ''
+        : (cy < 0 ? 'above' : cy < h / 3 ? 'top' : cy < 2 * h / 3 ? 'middle' : cy < h ? 'bottom' : 'below')
+          + '-' + (cx < w / 3 ? 'left' : cx < 2 * w / 3 ? 'center' : 'right');
+    return [icon && 'icon:' + icon, file && 'img:' + file, key && key + ':' + this.getAttribute(key), near && 'in:' + near,
+            at && 'at:' + at, by && 'by:' + by]
         .filter(Boolean).map((s) => s.slice(0, 48)).join('; ');
 }"#;
 
@@ -141,6 +154,128 @@ const CURSOR_SCAN_JS: &str = r#"
     return result;
 })()
 "#;
+
+/// Backend ids of the elements laid out where no scrolling reaches: wholly past the left or
+/// right edge of the page, or above its top. One layout read for the whole document; bounds are
+/// in page coordinates and include CSS transforms (a panel slid shut with `translateX(100%)`).
+async fn offscreen_scan(cdp: &dyn CdpTransport, session: Option<&str>) -> Result<BTreeSet<i64>> {
+    let s = cdp
+        .send(
+            session,
+            "DOMSnapshot.captureSnapshot",
+            json!({"computedStyles": []}),
+        )
+        .await?;
+    Ok(offscreen_ids(&s))
+}
+
+/// The ids `offscreen_scan` reports, from a `DOMSnapshot.captureSnapshot` result.
+fn offscreen_ids(s: &Value) -> BTreeSet<i64> {
+    let d = &s["documents"][0];
+    let width = d["contentWidth"].as_f64().unwrap_or(0.0);
+    let ids = d["nodes"]["backendNodeId"].as_array();
+    let index = d["layout"]["nodeIndex"].as_array();
+    let bounds = d["layout"]["bounds"].as_array();
+    let (Some(ids), Some(index), Some(bounds)) = (ids, index, bounds) else {
+        return BTreeSet::new();
+    };
+    index
+        .iter()
+        .zip(bounds)
+        .filter_map(|(i, b)| {
+            let b: Vec<f64> = b.as_array()?.iter().filter_map(Value::as_f64).collect();
+            let &[x, y, w, h] = b.as_slice() else {
+                return None;
+            };
+            let off = w > 0.0 && h > 0.0 && (x >= width || x + w <= 0.0 || y + h <= 0.0);
+            off.then(|| ids.get(i.as_u64()? as usize)?.as_i64())?
+        })
+        .collect()
+}
+
+/// Elements that look chosen though nothing but styling says so: a class word like `selected`
+/// or `is-active`, or, among similar sibling controls, the few with a coloured background
+/// while the rest are white, grey or clear (a filled category pill, a filled "Yes"). A pair
+/// counts only at equal widths or with the same classes (one component), so a primary "Save"
+/// beside "Cancel" is not a choice; a form's submit button never is. Returns elements.
+const CHOSEN_SCAN_JS: &str = r#"
+(function() {
+    var out = [];
+    if (!document.body) return out;
+    var word = /(^|[-_\s])(selected|checked|chosen|active|current)($|[-_\s])/i;
+    var rgb = function(c) {
+        var m = c.match(/[\d.]+/g);
+        return m ? m.map(Number) : [0, 0, 0, 0];
+    };
+    var filled = function(el) {
+        var c = rgb(getComputedStyle(el).backgroundColor);
+        if (c.length > 3 && c[3] < 0.5) return false;
+        return (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2])) / 255 >= 0.25;
+    };
+    var control = function(el) {
+        if ((el.type === 'submit' && el.form) || el.disabled) return false;
+        if (el.matches('button, [role=button], [role=tab], [role=option], [role=radio], [onclick]')) return true;
+        return getComputedStyle(el).cursor === 'pointer';
+    };
+    var shown = function(el) {
+        var r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    };
+    var seen = new Set();
+    var all = document.body.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+        var el = all[i];
+        var cls = typeof el.className === 'string' ? el.className : '';
+        if (cls && word.test(cls) && control(el) && shown(el)) seen.add(el);
+        var kids = [];
+        for (var k = el.firstElementChild; k; k = k.nextElementSibling) {
+            if (k.tagName === (kids[0] || k).tagName && control(k) && shown(k)) kids.push(k);
+        }
+        if (kids.length < 2 || kids.length > 30) continue;
+        var on = kids.filter(filled);
+        if (on.length === 0 || on.length * 2 > kids.length) continue;
+        if (kids.length === 2) {
+            var w = kids.map(function(k) { return k.getBoundingClientRect().width; });
+            var same = kids[0].className && kids[0].className === kids[1].className;
+            if (Math.abs(w[0] - w[1]) > 2 && !same) continue;
+        }
+        on.forEach(function(k) { seen.add(k); });
+    }
+    seen.forEach(function(el) { out.push(el); });
+    return out;
+})()
+"#;
+
+/// Backend ids of the elements `CHOSEN_SCAN_JS` finds. Best effort.
+async fn chosen_scan(cdp: &dyn CdpTransport, session: Option<&str>) -> Result<BTreeSet<i64>> {
+    let r = chosen_scan_inner(cdp, session).await;
+    release(cdp, session, CURSOR_GROUP).await;
+    r
+}
+
+async fn chosen_scan_inner(cdp: &dyn CdpTransport, session: Option<&str>) -> Result<BTreeSet<i64>> {
+    let r = cdp
+        .send(
+            session,
+            "Runtime.evaluate",
+            json!({"expression": CHOSEN_SCAN_JS, "returnByValue": false, "objectGroup": CURSOR_GROUP}),
+        )
+        .await?;
+    let Some(list) = r["result"]["objectId"].as_str() else {
+        return Ok(BTreeSet::new());
+    };
+    let objects = array_object_ids(cdp, session, list).await?;
+    let described = join_all(
+        objects
+            .iter()
+            .map(|id| cdp.send(session, "DOM.describeNode", json!({ "objectId": id }))),
+    )
+    .await;
+    Ok(described
+        .into_iter()
+        .filter_map(|d| d.ok()?["node"]["backendNodeId"].as_i64())
+        .collect())
+}
 
 /// Reads a snapshot capture of the page attached as `page_session`. `frame_sessions` maps
 /// out-of-process iframe frame ids to their own flat sessions.
@@ -252,6 +387,15 @@ async fn capture_frame(
     };
     drop_natively_interactive(&mut cursor, &nodes);
 
+    let (offscreen, chosen) = if frame_id.is_none() {
+        (
+            offscreen_scan(cdp, session).await.unwrap_or_default(),
+            chosen_scan(cdp, session).await.unwrap_or_default(),
+        )
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+
     let targets = hint_candidates(&nodes, &cursor);
     let hints = call_on_nodes(cdp, session, &targets, HINT_FUNCTION)
         .await
@@ -295,6 +439,8 @@ async fn capture_frame(
         nodes,
         cursor,
         hints,
+        offscreen,
+        chosen,
         scope: None,
         children,
     })
@@ -549,6 +695,26 @@ async fn describe_iframe(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn offscreen_ids_are_past_the_page_edges_but_not_below() {
+        let snap = json!({"documents": [{
+            "contentWidth": 1000,
+            "nodes": {"backendNodeId": [1, 2, 3, 4, 5, 6]},
+            "layout": {
+                "nodeIndex": [1, 2, 3, 4, 5],
+                "bounds": [
+                    [1000, 0, 300, 600],   // slid out to the right
+                    [-200, 0, 200, 50],    // slid out to the left
+                    [10, -80, 100, 40],    // above the top
+                    [10, 5000, 100, 40],   // below the fold: scrolling reaches it
+                    [1200, 0, 0, 0],       // no box
+                ],
+            },
+        }]});
+        assert_eq!(offscreen_ids(&snap), BTreeSet::from([2, 3, 4]));
+    }
+
     use super::*;
 
     #[test]

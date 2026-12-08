@@ -34,6 +34,9 @@ async fn serve() -> u16 {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let path = req.split_whitespace().nth(1).unwrap_or("/");
                 let file = path.split('?').next().unwrap().trim_start_matches('/');
+                if path.contains("?slow") {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
                 let (status, body) = match std::fs::read(fixtures().join(file)) {
                     Ok(b) if !file.contains("..") => ("200 OK", b),
                     _ => ("404 Not Found", b"not found".to_vec()),
@@ -488,6 +491,212 @@ async fn click_hit_test_on_pseudo_elements() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("covered by <span.wrap>"), "{err}");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn clicks_in_a_background_tab_wait_for_no_animation() {
+    let e = open().await;
+    e.go("drawer.html").await;
+    // Another tab in front: Chrome renders no frames here, so transitions never advance.
+    e.t.send(None, "Target.createTarget", json!({"url": "about:blank"}))
+        .await
+        .unwrap();
+    assert_eq!(e.eval("document.visibilityState").await, "hidden");
+
+    // The panel's slide-in is jumped to its end, and the tab stays where it is.
+    e.eval("openPanel()").await;
+    e.act(Action::Click {
+        target: css("#category"),
+    })
+    .await
+    .unwrap();
+    assert_eq!(e.eval("document.title").await, "category");
+    assert_eq!(e.eval("document.visibilityState").await, "hidden");
+
+    // The backdrop goes only on `transitionend`, which a hidden tab never fires: the click
+    // brings the tab to the front once and lands after it is gone.
+    e.eval("closeBackdrop()").await;
+    e.act(Action::Click {
+        target: css("#behind"),
+    })
+    .await
+    .unwrap();
+    assert_eq!(e.eval("document.title").await, "behind");
+    assert_eq!(e.eval("document.visibilityState").await, "visible");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_new_tab_is_read_only_once_its_page_loaded() {
+    let e = open().await;
+    let t =
+        e.t.send(
+            None,
+            "Target.createTarget",
+            json!({"url": format!("{}/drawer.html?slow", e.base)}),
+        )
+        .await
+        .unwrap();
+    let s =
+        e.t.send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": t["targetId"], "flatten": true}),
+        )
+        .await
+        .unwrap();
+    let s = s["sessionId"].as_str().unwrap();
+    bagent_page::act::wait_opened(e.t.as_ref(), Some(s)).await;
+    let r =
+        e.t.send(
+            Some(s),
+            "Runtime.evaluate",
+            json!({"expression": "document.title", "returnByValue": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["result"]["value"], "Drawer");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_click_waits_for_the_navigation_its_request_leads_to() {
+    let e = open().await;
+    e.go("create.html").await;
+    let out = e
+        .act(Action::Click {
+            target: Locator::role("button", "Start Draft").into(),
+        })
+        .await
+        .unwrap();
+    assert!(out.navigated, "{out:?}");
+    assert!(out.url.ends_with("/drawer.html"), "{}", out.url);
+    assert_eq!(e.eval("document.title").await, "Drawer");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn upload_through_the_file_picker_a_click_opens() {
+    let e = open().await;
+    e.go("picker.html").await;
+    let dir = std::env::temp_dir().join(format!("bagent-picker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("cover.png");
+    std::fs::write(&file, "x").unwrap();
+    e.b.set_upload_dirs(vec![dir.clone()]).await;
+    let upload = |target: Target| Action::Upload {
+        target,
+        paths: vec![file.to_string_lossy().into_owned()],
+    };
+
+    e.act(upload(Locator::role("button", "Browse File").into()))
+        .await
+        .unwrap();
+    e.until(text_in("#got", "cover.png")).await;
+    e.act(upload(css("#drop"))).await.unwrap();
+    e.until(text_in("#dropped", "cover.png")).await;
+
+    // Nothing opens a picker: refused, which says nothing was sent.
+    let err = e.act(upload(css("#plain"))).await.unwrap_err();
+    assert!(
+        matches!(&err, bagent_core::Error::Refused(m) if m.contains("no file picker")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn snapshot_marks_a_closed_side_panel_offscreen() {
+    let e = open().await;
+    e.go("drawer.html").await;
+    let line = |text: &str, name: &str| {
+        text.lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("no {name} in {text}"))
+            .to_string()
+    };
+    let opts = SnapshotOpts {
+        interactive: true,
+        ..Default::default()
+    };
+    let s = e.b.snapshot(&opts).await.unwrap();
+    assert!(
+        line(&s.text, "\"Category\"").contains("offscreen"),
+        "{}",
+        s.text
+    );
+    assert!(
+        !line(&s.text, "\"Behind\"").contains("offscreen"),
+        "{}",
+        s.text
+    );
+
+    e.eval("document.getElementById('panel').style.transition = 'none'; openPanel()")
+        .await;
+    let s = e.b.snapshot(&opts).await.unwrap();
+    assert!(
+        !line(&s.text, "\"Category\"").contains("offscreen"),
+        "{}",
+        s.text
+    );
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn unnamed_icon_buttons_say_where_they_are_and_what_is_beside_them() {
+    let e = open().await;
+    e.go("icons.html").await;
+    let s =
+        e.b.snapshot(&SnapshotOpts {
+            interactive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let hints: Vec<&str> = s.text.lines().filter(|l| l.contains("button")).collect();
+    assert_eq!(hints.len(), 2, "{}", s.text);
+    assert!(
+        hints[0].contains("at:top-right; by:Words written: 120"),
+        "{}",
+        s.text
+    );
+    assert!(hints[1].contains("-left; by:Draft"), "{}", s.text);
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn choices_shown_only_by_styling_look_selected() {
+    let e = open().await;
+    e.go("chosen.html").await;
+    let s =
+        e.b.snapshot(&SnapshotOpts {
+            interactive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let marked = |name: &str| {
+        s.text
+            .lines()
+            .find(|l| l.contains(&format!("\"{name}\"")))
+            .unwrap_or_else(|| panic!("no {name} in {}", s.text))
+            .contains("looks-selected")
+    };
+    for on in ["AI and ML", "Yes", "Original", "Drafts"] {
+        assert!(marked(on), "{on}: {}", s.text);
+    }
+    for off in [
+        "Web3",
+        "Business",
+        "No",
+        "Repost",
+        "Overview",
+        "Save draft",
+        "Cancel",
+    ] {
+        assert!(!marked(off), "{off}: {}", s.text);
+    }
 }
 
 #[tokio::test]

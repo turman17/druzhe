@@ -346,11 +346,43 @@ fn parse_var(s: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("expected key=value, got {s:?}"))
 }
 
+/// `@e3` (a ref), `text=Some text` (the innermost element showing it, e.g. a paragraph in an
+/// editor, which has no ref), `xpath=…` or `//…`, else a CSS selector.
 pub fn parse_target(s: &str) -> Target {
-    match s.parse::<Ref>() {
-        Ok(r) => Target::Ref(r),
-        Err(_) => Target::Locator(Locator::css(s)),
+    if let Ok(r) = s.parse::<Ref>() {
+        return Target::Ref(r);
     }
+    let xpath = |x: String| {
+        Target::Locator(Locator {
+            xpath: Some(x),
+            ..Locator::default()
+        })
+    };
+    if let Some(t) = s.strip_prefix("text=") {
+        return xpath(format!(
+            "//*[contains(normalize-space(.), {0}) and not(*[contains(normalize-space(.), {0})])]",
+            xpath_string(t)
+        ));
+    }
+    if let Some(x) = s.strip_prefix("xpath=") {
+        return xpath(x.into());
+    }
+    if s.starts_with("//") {
+        return xpath(s.into());
+    }
+    Target::Locator(Locator::css(s))
+}
+
+/// `s` as an XPath string literal (XPath 1.0 has no escapes: quotes are joined with concat).
+fn xpath_string(s: &str) -> String {
+    if !s.contains('\'') {
+        return format!("'{s}'");
+    }
+    if !s.contains('"') {
+        return format!("\"{s}\"");
+    }
+    let parts: Vec<String> = s.split('\'').map(|p| format!("'{p}'")).collect();
+    format!("concat({})", parts.join(", \"'\", "))
 }
 
 fn parse_wait(s: &str) -> Result<WaitCond> {
@@ -580,14 +612,100 @@ pub async fn run(cli: Cli) -> Result<i32> {
             .and_then(|s| s.trim().parse().ok());
     }
     let mut client = Client::connect_or_spawn(&paths).await?;
+    let reveals = matches!(&api_cmd, Command::Act { step, .. } if reveals(step));
     let resp = client.call(api_cmd).await?;
-    if let (Cmd::Snapshot { .. }, Some(g)) = (
-        &cmd,
-        resp.data.as_ref().and_then(|d| d["generation"].as_u64()),
-    ) {
-        std::fs::write(&seen, format!("{g}\n"))?;
+    if let (Cmd::Snapshot { .. }, Some(d)) = (&cmd, resp.data.as_ref()) {
+        remember_snapshot(
+            &paths,
+            d,
+            matches!(
+                cmd,
+                Cmd::Snapshot {
+                    interactive: true,
+                    compact: false,
+                    selector: None,
+                    depth: None
+                }
+            ),
+        )?;
     }
-    print_response(&cmd, &resp, cli.json)
+    let code = print_response(&cmd, &resp, cli.json)?;
+    if reveals && resp.success && !cli.json {
+        print_change(&paths, &mut client).await;
+    }
+    Ok(code)
+}
+
+/// Actions that can open or close parts of the page (a menu, a panel, suggestions).
+fn reveals(step: &Action) -> bool {
+    matches!(
+        step,
+        Action::Click { .. }
+            | Action::Type { .. }
+            | Action::Select { .. }
+            | Action::Check { .. }
+            | Action::Press { .. }
+    )
+}
+
+/// Saves a snapshot's generation (its refs stay valid until the next one) and, for a
+/// whole-page interactive one, its text for the next action's change summary.
+fn remember_snapshot(paths: &Paths, d: &Value, whole: bool) -> Result<()> {
+    if let Some(g) = d["generation"].as_u64() {
+        std::fs::write(paths.snapshot_generation(), format!("{g}\n"))?;
+    }
+    match d["text"].as_str().filter(|_| whole) {
+        Some(t) => std::fs::write(paths.snapshot_text(), t)?,
+        None => {
+            let _ = std::fs::remove_file(paths.snapshot_text());
+        }
+    }
+    Ok(())
+}
+
+/// A fenced snapshot without its fence, whose boundary differs every time.
+fn unfenced(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.starts_with("<<<") && !l.starts_with("The text between these markers"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// After an action that can open things: snapshots again and prints what changed against the last
+/// interactive snapshot (what an unnamed button opened, or that a click changed nothing).
+/// Best effort; silent without a saved snapshot.
+async fn print_change(paths: &Paths, client: &mut Client) {
+    let Ok(before) = std::fs::read_to_string(paths.snapshot_text()) else {
+        return;
+    };
+    let opts = SnapshotOpts {
+        interactive: true,
+        ..SnapshotOpts::default()
+    };
+    let Ok(resp) = client.call(Command::Snapshot { opts }).await else {
+        return;
+    };
+    let Some(d) = resp.data.as_ref().filter(|_| resp.success) else {
+        return;
+    };
+    if remember_snapshot(paths, d, true).is_err() {
+        return;
+    }
+    let after = d["text"].as_str().unwrap_or_default();
+    let diff = bagent_page::diff_snapshots(&unfenced(&before), &unfenced(after));
+    if !diff.changed() {
+        println!("no visible change");
+    } else if diff.summary.is_empty() {
+        println!(
+            "changed: {} lines (snapshot to see them)",
+            diff.additions + diff.removals
+        );
+    } else {
+        // Control names come from the page: fenced like the snapshot itself.
+        let url = d["url"].as_str().unwrap_or_default();
+        let line = format!("changed: {}", diff.summary);
+        println!("{}", bagent_guard::wrap_untrusted(url, &line));
+    }
 }
 
 /// Runs (or prints) the host's own command that adds `<exe> mcp` as `druzhe` for the user.
@@ -870,6 +988,52 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn text_and_xpath_targets_become_xpath_locators() {
+        let xp = |s: &str| match parse_target(s) {
+            Target::Locator(l) => l.xpath.unwrap_or_default(),
+            t => panic!("{t:?}"),
+        };
+        assert_eq!(
+            xp("text=[IMAGE HERE: a.png]"),
+            "//*[contains(normalize-space(.), '[IMAGE HERE: a.png]') and \
+             not(*[contains(normalize-space(.), '[IMAGE HERE: a.png]')])]"
+        );
+        assert_eq!(xp("//p[2]"), "//p[2]");
+        assert_eq!(xp("xpath=(//p)[2]"), "(//p)[2]");
+        assert_eq!(xpath_string("it's"), "\"it's\"");
+        assert_eq!(xpath_string("it's \"x\""), "concat('it', \"'\", 's \"x\"')");
+        assert!(
+            matches!(parse_target("#id"), Target::Locator(l) if l.css.as_deref() == Some("#id"))
+        );
+    }
+
+    #[test]
+    fn unfenced_drops_the_random_fence() {
+        let a = bagent_guard::wrap_untrusted("https://a.test/", "- button \"Go\" [ref=e1]");
+        let b = bagent_guard::wrap_untrusted("https://a.test/", "- button \"Go\" [ref=e1]");
+        assert_ne!(a, b);
+        assert_eq!(unfenced(&a), unfenced(&b));
+        assert_eq!(unfenced(&a), "- button \"Go\" [ref=e1]\n");
+    }
+
+    #[test]
+    fn only_actions_that_can_open_things_get_a_change_summary() {
+        let Command::Act { step, .. } = cmd(&["act", "click", "@e3"]) else {
+            panic!()
+        };
+        assert!(reveals(&step));
+        let Command::Act { step, .. } = cmd(&["act", "press", "/"]) else {
+            panic!()
+        };
+        assert!(reveals(&step));
+        let Command::Act { step, .. } = cmd(&["act", "wait", "250"]) else {
+            panic!()
+        };
+        assert!(!reveals(&step));
+    }
+
     use super::*;
 
     #[test]

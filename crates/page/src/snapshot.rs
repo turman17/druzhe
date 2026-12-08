@@ -6,7 +6,7 @@
 //! compact_tree, iframe inlining). Changed: CDP I/O split out into `capture.rs`, refs are
 //! `bagent_core::Ref`, the link `url=` option and per-node frame contexts are dropped.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bagent_core::{Error, RefInfo, Result, Snapshot, SnapshotOpts};
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,14 @@ pub struct FrameCapture {
     /// Disambiguation hints by backend node id, for controls with empty or shared labels.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hints: BTreeMap<i64, String>,
+    /// Backend ids laid out where no scrolling reaches: past the page's left or right edge or
+    /// above its top, like a side panel slid shut (top document only).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub offscreen: BTreeSet<i64>,
+    /// Backend ids that look chosen by styling alone (a filled pill among white ones; top
+    /// document only).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub chosen: BTreeSet<i64>,
     /// Backend ids under the scope selector, mapped to the page-order index of their match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<BTreeMap<i64, usize>>,
@@ -169,6 +177,8 @@ struct TreeNode {
     display_name: Option<String>,
     level: Option<i64>,
     checked: Option<String>,
+    /// `aria-pressed` of a toggle button: true, false or mixed.
+    pressed: Option<String>,
     expanded: Option<bool>,
     selected: bool,
     disabled: bool,
@@ -181,6 +191,10 @@ struct TreeNode {
     ref_id: Option<bagent_core::Ref>,
     cursor: Option<CursorInfo>,
     hint: Option<String>,
+    /// Laid out where no scrolling reaches (a closed side panel).
+    offscreen: bool,
+    /// Looks chosen by styling alone; shown only when no ARIA state says so.
+    looks_selected: bool,
 }
 
 impl TreeNode {
@@ -191,6 +205,23 @@ impl TreeNode {
             _ => &self.name,
         }
     }
+}
+
+/// A field value longer than this is cut in the snapshot; `read` gives all of it.
+const VALUE_MAX_CHARS: usize = 300;
+
+/// `v`, cut to `VALUE_MAX_CHARS` with how much was left out (a rich editor holds a whole
+/// article).
+fn clip_value(v: &str) -> String {
+    let n = v.chars().count();
+    if n <= VALUE_MAX_CHARS {
+        return v.to_string();
+    }
+    let head: String = v.chars().take(VALUE_MAX_CHARS).collect();
+    format!(
+        "{head}… ({} more chars; `read` the ref for all of it)",
+        n - VALUE_MAX_CHARS
+    )
 }
 
 fn normalize_name(name: &str) -> String {
@@ -292,6 +323,13 @@ fn apply_properties(t: &mut TreeNode, props: &[AxProperty]) {
             "level" => t.level = v.and_then(Value::as_i64),
             "checked" => {
                 t.checked = v.map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => "false".into(),
+                })
+            }
+            "pressed" => {
+                t.pressed = v.map(|v| match v {
                     Value::String(s) => s.clone(),
                     Value::Bool(b) => b.to_string(),
                     _ => "false".into(),
@@ -425,6 +463,11 @@ fn assign_refs(
         refs.insert(r, entry, page_session, frame);
         n.ref_id = Some(r);
         n.hint = n.backend_node_id.and_then(|b| fc.hints.get(&b).cloned());
+        n.offscreen = n.backend_node_id.is_some_and(|b| fc.offscreen.contains(&b));
+        n.looks_selected = n.backend_node_id.is_some_and(|b| fc.chosen.contains(&b))
+            && !n.selected
+            && n.checked.is_none()
+            && n.pressed.is_none();
     }
 }
 
@@ -498,6 +541,9 @@ fn render_tree(
     if let Some(c) = &node.checked {
         attrs.push(format!("checked={c}"));
     }
+    if let Some(p) = &node.pressed {
+        attrs.push(format!("pressed={p}"));
+    }
     if let Some(e) = node.expanded {
         attrs.push(format!("expanded={e}"));
     }
@@ -505,6 +551,8 @@ fn render_tree(
         (node.selected, "selected"),
         (node.disabled, "disabled"),
         (node.required, "required"),
+        (node.looks_selected, "looks-selected"),
+        (node.offscreen, "offscreen"),
     ] {
         if on {
             attrs.push(a.to_string());
@@ -526,7 +574,8 @@ fn render_tree(
         && !v.is_empty()
         && v != &node.name
     {
-        line.push_str(&format!(": {v}"));
+        line.push_str(": ");
+        line.push_str(&clip_value(v));
     }
     out.push_str(&line);
     out.push('\n');
@@ -723,6 +772,18 @@ pub fn render(capture: &Capture, opts: &SnapshotOpts, live: &RefMap) -> Result<(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn long_values_are_clipped_with_what_was_left_out() {
+        assert_eq!(clip_value("short"), "short");
+        let v = clip_value(&"é".repeat(VALUE_MAX_CHARS + 5));
+        assert!(v.starts_with(&"é".repeat(VALUE_MAX_CHARS)), "{v}");
+        assert!(
+            v.ends_with("(5 more chars; `read` the ref for all of it)"),
+            "{v}"
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

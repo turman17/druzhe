@@ -9,6 +9,15 @@
   does open and read in one call.
 - `wait` accepts ms, `load`, `idle`, text or a URL; prefer text or a URL.
 
+## Reading a snapshot
+- `offscreen`: laid out where no scrolling reaches, like a closed side panel. Open what holds it first.
+- `looks-selected`: chosen by styling alone (a filled pill, a coloured "Yes"); `pressed=` and `checked=`
+  are the page's own state.
+- Unnamed controls carry hints: `at:` (where in the window) and `by:` (the text beside them).
+- After an action, `changed:` says what was `revealed`, `new`, `gone` or `hidden`: try an unnamed button
+  and read what it opened. `no visible change` means the action did nothing visible.
+- CLI targets: `@e3`, a CSS selector, `text=Some text` (e.g. a paragraph in an editor) or `//xpath`.
+
 ## Tabs
 - `tabs` lists tabs with `owner` and `allowed`. Open your own tab with `tab_open` for each new site; use the
   user's tabs only when `allowed=true`. `tab_switch`, `tab_close` and `attach` manage them.

@@ -1477,10 +1477,16 @@ impl Service {
         let t = self
             .attach_tab(&source, &cdp, tab.clone(), Some(Owner::Agent))
             .await?;
+        let page = t.page.clone();
         let c = conn.as_mut().context("not connected")?;
         c.tabs.insert(id.clone(), t);
         c.current = Some(id);
+        drop(conn);
         self.bump();
+        // The new tab starts on about:blank: without this, a read right after sees nothing.
+        if let Some(p) = page.filter(|_| url != "about:blank") {
+            p.wait_opened().await;
+        }
         Ok(json!({"tab": tab}))
     }
 
@@ -3561,6 +3567,10 @@ mod tests {
                 }
                 "Target.attachToTarget" => {
                     json!({"sessionId": format!("S-{}", params["targetId"])})
+                }
+                // A new tab has loaded its page (`wait_opened`).
+                "Runtime.evaluate" if params["expression"].to_string().contains("about:blank") => {
+                    json!({"result": {"value": true}})
                 }
                 "Target.getTargets" => {
                     let mut infos = vec![json!({"targetId": "U", "type": "page",

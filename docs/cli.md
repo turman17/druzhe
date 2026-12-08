@@ -10,7 +10,8 @@ druzhe tabs
 druzhe setup                               # install the native messaging host for the extension
 druzhe snapshot [-i] [-c] [-s SELECTOR] [-d DEPTH]
 druzhe act click @e3                       # one guarded action: click, fill, type, select, check, upload, press, scroll, navigate, wait
-druzhe read [TARGET]                       # page text, or one ref or CSS selector
+druzhe act click "text=[IMAGE HERE]"       # TARGET: @e3, a CSS selector, text=… or //xpath; prints what changed
+druzhe read [TARGET]                       # page text, or one ref, CSS selector, text=… or //xpath
 druzhe flow list | show NAME | export NAME [-o FILE] | import FILE | delete NAME
 druzhe flow run NAME [--var k=v] [--allow ORIGIN,...]
 druzhe run TASK [--flow NAME] [--var k=v] [--allow ORIGIN,...] [--tier-top M] [--tier-cheap M] [--no-overlay] [--record]

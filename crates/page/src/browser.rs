@@ -259,6 +259,11 @@ impl CdpBrowser {
         self.state.lock().await.upload_dirs = dirs;
     }
 
+    /// Waits for a page just opened in a new tab to load; see [`act::wait_opened`].
+    pub async fn wait_opened(&self) {
+        act::wait_opened(self.cdp.as_ref(), self.top.as_deref()).await;
+    }
+
     /// Shows or hides the activity overlay on this page and every document it loads next.
     pub async fn set_overlay(&self, on: bool) -> Result<()> {
         let mut st = self.state.lock().await;
@@ -363,7 +368,7 @@ impl CdpBrowser {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                act::upload(cdp, node()?, paths, &dirs).await
+                act::upload(cdp, frames, node()?, paths, &dirs).await
             }
             Action::Press { key } => act::press(cdp, self.top.as_deref(), key).await,
             Action::Scroll { dx, dy, .. } => {

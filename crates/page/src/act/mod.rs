@@ -33,6 +33,7 @@ pub(crate) use mouse::frame_offset;
 pub use mouse::{click, clickable_point, scroll};
 pub use wait::{
     IDLE_CAP, NAV_TIMEOUT, SETTLE_CAP, navigate, settle, top_frame, wait_idle, wait_load,
+    wait_opened,
 };
 
 /// Object group for remote objects created by actions; released after each action.

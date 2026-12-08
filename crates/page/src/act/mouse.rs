@@ -1,5 +1,7 @@
 //! Mouse input: click at the center of an element's largest content quad after a hit-test,
-//! and wheel or element scrolling.
+//! and wheel or element scrolling. A background tab renders no frames, so its CSS animations
+//! never advance: a click there first jumps them to their end, and brings the tab to the front
+//! once if the element is still off-screen or covered.
 
 use bagent_cdp::CdpTransport;
 use bagent_core::{Error, Result};
@@ -26,6 +28,29 @@ const COVER_JS: &str = r#"function(hit) {
         ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
     const text = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40);
     return '<' + el.tagName.toLowerCase() + id + cls + '>' + (text ? ' "' + text + '"' : '');
+}"#;
+
+/// Jumps the finite animations of the node's document to their end, if `always` or the
+/// document is hidden (a background tab). Returns whether it is hidden.
+const FINISH_ANIMATIONS_JS: &str = r#"function(always) {
+    const doc = this.ownerDocument || document;
+    const hidden = doc.visibilityState === 'hidden';
+    if (hidden || always) for (const a of doc.getAnimations()) {
+        try {
+            if (a.playState === 'running' && isFinite(a.effect.getComputedTiming().endTime)) a.finish();
+        } catch (_) {}
+    }
+    return hidden;
+}"#;
+
+/// Resolves after two frames, so work waiting for rendering (animation events, rAF) has run;
+/// gives up after a second when nothing renders (a minimized window).
+const TWO_FRAMES_JS: &str = r#"function() {
+    const w = (this.ownerDocument || document).defaultView;
+    return new Promise((done) => {
+        w.requestAnimationFrame(() => w.requestAnimationFrame(done));
+        w.setTimeout(done, 1000);
+    });
 }"#;
 
 /// Area of a CDP quad `[x1,y1,..,x4,y4]` (shoelace).
@@ -170,7 +195,19 @@ pub async fn clickable_point(
 
 /// Left-clicks the element at its center like a mouse: move, press, release.
 pub async fn click(cdp: &dyn CdpTransport, frames: &Frames, node: &ResolvedNode) -> Result<()> {
-    let (x, y) = clickable_point(cdp, frames, node).await?;
+    let hidden = call(cdp, node, FINISH_ANIMATIONS_JS, json!([{ "value": false }])).await?;
+    let (x, y) = match clickable_point(cdp, frames, node).await {
+        // What the page does once it renders again (rAF, `transitionend`) may move it.
+        Err(e) if hidden == true && off_screen_or_covered(&e) => {
+            cdp.send(frames.top.as_deref(), "Page.bringToFront", json!({}))
+                .await?;
+            call(cdp, node, TWO_FRAMES_JS, json!([])).await?;
+            call(cdp, node, FINISH_ANIMATIONS_JS, json!([{ "value": true }])).await?;
+            call(cdp, node, TWO_FRAMES_JS, json!([])).await?;
+            clickable_point(cdp, frames, node).await?
+        }
+        r => r?,
+    };
     let s = frames.top.as_deref();
     cdp.send(
         s,
@@ -187,6 +224,14 @@ pub async fn click(cdp: &dyn CdpTransport, frames: &Frames, node: &ResolvedNode)
         .await?;
     }
     Ok(())
+}
+
+fn off_screen_or_covered(e: &Error) -> bool {
+    match e {
+        Error::Refused(_) => true,
+        Error::NotFound(m) => m.contains("outside the viewport"),
+        _ => false,
+    }
 }
 
 /// With a node: scrolls it into view, or scrolls inside it by (dx, dy). Without: turns the
@@ -240,6 +285,7 @@ mod tests {
     use super::*;
     use crate::act::Oopif;
     use crate::act::fake::Fake;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     fn node(session: &str, bid: i64) -> ResolvedNode {
         ResolvedNode {
@@ -287,7 +333,9 @@ mod tests {
             (ev[1].1["x"].as_i64(), ev[1].1["y"].as_i64()),
             (Some(20), Some(15))
         );
-        assert!(f.calls("Runtime.callFunctionOn").is_empty());
+        // Only the background-tab check: no cover lookup.
+        assert_eq!(f.calls("Runtime.callFunctionOn").len(), 1);
+        assert!(f.calls("Page.bringToFront").is_empty());
     }
 
     #[tokio::test]
@@ -323,6 +371,50 @@ mod tests {
             .to_string();
         assert!(e.contains("covered by <div#overlay>"), "{e}");
         assert!(f.calls("Input.dispatchMouseEvent").is_empty());
+    }
+
+    /// A covered element in a tab that is hidden (`hidden`) until it is brought to the front,
+    /// after which the hit-test finds the element itself.
+    fn background_page(hidden: bool) -> Fake {
+        let front = AtomicBool::new(false);
+        Fake::new(move |_, m, p| {
+            let shown = front.load(SeqCst);
+            match m {
+                "Page.bringToFront" => {
+                    front.store(true, SeqCst);
+                    Ok(json!({}))
+                }
+                "DOM.getContentQuads" => Ok(json!({"quads": [[10, 10, 30, 10, 30, 20, 10, 20]]})),
+                "DOM.getNodeForLocation" => Ok(json!({"backendNodeId": if shown { 5 } else { 9 }})),
+                "DOM.resolveNode" => Ok(json!({"object": {"objectId": "hitobj"}})),
+                "Runtime.callFunctionOn" if p["functionDeclaration"] == FINISH_ANIMATIONS_JS => {
+                    Ok(json!({"result": {"value": hidden && !shown}}))
+                }
+                "Runtime.callFunctionOn" => Ok(json!({"result": {"value": "<div.screen>"}})),
+                _ => Ok(json!({})),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn covered_in_a_background_tab_brings_it_to_the_front_once() {
+        let f = background_page(true);
+        click(&f, &Frames::new(Some("T")), &node("T", 5))
+            .await
+            .unwrap();
+        assert_eq!(f.calls("Page.bringToFront").len(), 1);
+        assert_eq!(f.calls("Input.dispatchMouseEvent").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn covered_in_the_front_tab_is_refused_without_switching() {
+        let f = background_page(false);
+        let e = click(&f, &Frames::new(Some("T")), &node("T", 5))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("covered by <div.screen>"), "{e}");
+        assert!(f.calls("Page.bringToFront").is_empty());
     }
 
     #[tokio::test]
