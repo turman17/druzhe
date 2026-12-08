@@ -7,6 +7,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Added
 - The Druzhe extension is on the Chrome Web Store:
   https://chromewebstore.google.com/detail/druzhe/oemdeijodppippofjpfebpjdbomgocln
+- Every install ends with the way to the extension: `brew install` prints "run `druzhe`, then add
+  the extension" with the store link, `druzhe connect` prints the store link, and so does the
+  installer when it can't open the dashboard.
 
 ## [0.1.1] - 2026-12-06
 

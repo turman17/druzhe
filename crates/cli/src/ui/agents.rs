@@ -28,10 +28,7 @@ impl Ui {
     }
 
     fn agents_view(&self, env: &agents::Env) -> Value {
-        let store_url = setup::store_id()
-            .ok()
-            .flatten()
-            .map(|id| format!("https://chromewebstore.google.com/detail/{id}"));
+        let store_url = setup::store_url().ok().flatten();
         json!({
             "first_run": !onboarded_file(&self.svc.paths).exists(),
             "agents": env.agents(),

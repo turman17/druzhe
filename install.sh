@@ -185,4 +185,6 @@ else
   echo "Next, connect Druzhe to your agents and Chrome:"
   echo "    $BIN_DST/druzhe                  # opens the dashboard and connects them"
   echo "    $BIN_DST/druzhe connect --yes    # the same, headless"
+  echo "Then add the Druzhe extension to Chrome:"
+  echo "    https://chromewebstore.google.com/detail/oemdeijodppippofjpfebpjdbomgocln"
 fi
