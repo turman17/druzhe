@@ -6,6 +6,7 @@ pub mod act;
 mod ax;
 mod browser;
 mod capture;
+mod dialogs;
 mod diff;
 mod effects;
 pub mod overlay;

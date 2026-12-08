@@ -11,6 +11,43 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   the extension" with the store link, `druzhe connect` prints the store link, and so does the
   installer when it can't open the dashboard.
 
+### Fixed
+- Clicks in a background tab no longer fail as "outside the viewport" or "covered" on panels that
+  slide or fade in (HackerNoon's story settings, for one). Chrome pauses animations in hidden
+  tabs, so a click first skips them to their end; if the element is still off-screen or covered,
+  Druzhe brings its tab to the front once and tries again.
+- `tab_open` waits for the new page to load, so a `read` right after it no longer sees an empty
+  `about:blank`.
+- A click that makes the page ask its server first and then navigate ("Start draft", "Create")
+  now waits for that navigation and reports the new URL, instead of returning the old page.
+- `upload` works on buttons and drop areas that open the file picker, not only on
+  `<input type=file>`. An upload that can't start (no picker, a file outside the allowed
+  folders) now says nothing was sent, instead of "the approved action may have run".
+- Snapshots mark controls laid out where no scrolling reaches, such as a closed side panel, as
+  `offscreen`; show `pressed=` on toggle buttons; and cut field values past 300 characters, so a
+  rich editor holding a whole article no longer floods every snapshot.
+- After an action, the page diff (MCP) and the CLI start with what happened to the controls:
+  `revealed` (came on screen), `new`, `gone` and `hidden`. Clicking an unnamed button now says
+  what it opened, and the CLI says `no visible change` when a click did nothing.
+- Unnamed controls get `at:` (where in the window, e.g. `top-right`) and `by:` (the text beside
+  them) hints, so icon buttons can be told apart without a screenshot.
+- Snapshots mark `looks-selected` on choices shown only by styling: the one filled pill among
+  white ones, a coloured "Yes" beside a plain "No", or a `selected`/`is-active` class.
+- Page dialogs never freeze the tab: an alert is closed, a confirm or prompt is cancelled, and a
+  "Leave site?" keeps the page the first time (`navigate` says it may have unsaved changes; a
+  second navigate leaves). Before, every command hung until it timed out.
+- Actions wait for the page to stop changing (at most 600 ms), so a menu or suggestions that
+  open a moment after a key are in the next snapshot; clicks wait for the element to stop
+  moving, so a menu sliding into place is clicked where it lands.
+- A click that opens a page in a new tab says so, with the tab's id, instead of looking like it
+  did nothing.
+- `tab_close` works on Druzhe's tabs after a daemon restart (it said "not connected", or "only
+  tabs Druzhe opened" for tabs listed as the agent's).
+- An action whose target can't be parsed says nothing ran, instead of "may have run".
+- `druzhe act wait` takes `text=…` and `url=…`, like the MCP `wait`.
+- CLI targets take `text=Some text` (the innermost element showing it, such as a paragraph in an
+  editor) and XPath (`xpath=…` or `//…`), besides refs and CSS.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added

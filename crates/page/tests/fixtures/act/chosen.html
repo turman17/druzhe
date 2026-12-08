@@ -1,0 +1,21 @@
+<!doctype html>
+<title>Chosen</title>
+<!-- Choices shown only by styling: a filled pill, a filled Yes, a class name. -->
+<style>
+  .pill { display: inline-block; padding: 4px 8px; cursor: pointer; background: #fff; border: 1px solid #ddd; }
+  .pill.on { background: rgb(5, 150, 105); color: #fff; }
+  .yn button { width: 60px; background: rgb(229, 231, 235); }
+  .yn button.on { background: rgb(22, 163, 74); color: #fff; }
+  .tab { cursor: pointer; padding: 4px; }
+</style>
+<div class="pills">
+  <span class="pill" onclick="">Web3</span><span class="pill on" onclick="">AI and ML</span>
+  <span class="pill" onclick="">Business</span><span class="pill" onclick="">General Tech</span>
+</div>
+<div class="yn"><button class="on">Yes</button><button>No</button></div>
+<!-- One component, colour from an inline style, widths from the text. -->
+<div><button class="opt" style="background: rgb(19, 138, 54)">Original</button><button class="opt" style="background: #fff">Repost</button></div>
+<div class="actions">
+  <button style="background: rgb(37, 99, 235); color: #fff">Save draft</button><button>Cancel</button>
+</div>
+<div class="tabs"><span class="tab" onclick="">Overview</span><span class="tab is-active" onclick="">Drafts</span></div>

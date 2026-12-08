@@ -140,6 +140,53 @@ pub async fn wait_load(cdp: &dyn CdpTransport, top: Option<&str>, limit: Duratio
     }
 }
 
+/// Waits for a tab just opened on a URL to leave its initial `about:blank`, finish loading
+/// and go quiet on the network, so the first read sees the page. Best effort: the tab is open
+/// either way.
+pub async fn wait_opened(cdp: &dyn CdpTransport, top: Option<&str>) {
+    let deadline = Instant::now() + NAV_TIMEOUT;
+    let ready = "location.href !== 'about:blank' && document.readyState === 'complete'";
+    loop {
+        if let Ok(v) = evaluate(cdp, top, None, ready).await
+            && v == true
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        sleep(POLL).await;
+    }
+    let _ = wait_idle(cdp, top, IDLE_CAP).await;
+}
+
+/// Resolves once the document has gone `DOM_QUIET_MS` without a change (nodes, attributes or
+/// text), or after `DOM_QUIET_CAP_MS` on a page that never stops.
+const DOM_QUIET_JS: &str = r#"new Promise((done) => {
+    const quiet = 150, cap = 600, start = performance.now();
+    let last = start;
+    const seen = new MutationObserver(() => { last = performance.now(); });
+    seen.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    const check = () => {
+        const now = performance.now();
+        if (now - last >= quiet || now - start >= cap) { seen.disconnect(); done(); }
+        else setTimeout(check, 25);
+    };
+    setTimeout(check, quiet);
+})"#;
+
+/// After an action: waits for the page to stop changing (a menu that opens a moment after a
+/// key, suggestions that arrive), so the next snapshot sees them. At most 600 ms. Best effort.
+pub async fn dom_quiet(cdp: &dyn CdpTransport, top: Option<&str>) {
+    let _ = cdp
+        .send(
+            top,
+            "Runtime.evaluate",
+            json!({"expression": DOM_QUIET_JS, "awaitPromise": true, "returnByValue": true}),
+        )
+        .await;
+}
+
 /// Longest `wait idle` waits before it continues anyway.
 pub const IDLE_CAP: Duration = Duration::from_secs(3);
 /// A request open this long is a long poll and stops counting.
@@ -286,18 +333,7 @@ pub async fn settle(
     frame_id: &str,
     loader: &str,
 ) -> Result<Option<String>> {
-    let started = next_event(events, SETTLE_WINDOW, |e| {
-        e.session_id.as_deref() == top
-            && matches!(
-                e.method.as_str(),
-                "Page.frameRequestedNavigation"
-                    | "Page.frameStartedNavigating"
-                    | "Page.frameStartedLoading"
-            )
-            && e.params["frameId"].as_str() == Some(frame_id)
-    })
-    .await?;
-    let seen = match started {
+    let seen = match navigation_started(events, top, frame_id).await? {
         Seen::Timeout => return Ok(None),
         Seen::Lagged => Seen::Lagged,
         Seen::Event => {
@@ -326,6 +362,71 @@ pub async fn settle(
             SETTLE_CAP.as_secs()
         )
     }))
+}
+
+/// Whether the top frame starts navigating within `SETTLE_WINDOW` of the action, or of the
+/// last fetch/XHR it started finishing: a page that asks its server first ("create the draft")
+/// navigates only after the answer. A request open past `LONG_POLL` stops counting, and the
+/// whole wait ends by `SETTLE_CAP`.
+async fn navigation_started(
+    events: &mut broadcast::Receiver<Event>,
+    top: Option<&str>,
+    frame_id: &str,
+) -> Result<Seen> {
+    let start = Instant::now();
+    let cap = start + SETTLE_CAP;
+    let mut until = start + SETTLE_WINDOW;
+    let mut open: HashMap<String, Instant> = HashMap::new();
+    loop {
+        let now = Instant::now();
+        open.retain(|_, started| *started + LONG_POLL > now);
+        let end = match open.values().map(|s| *s + LONG_POLL).min() {
+            Some(poll) => poll.min(cap),
+            None => until.min(cap),
+        };
+        if now >= end {
+            if open.is_empty() || now >= cap {
+                return Ok(Seen::Timeout);
+            }
+            continue;
+        }
+        let e = match timeout(end - now, events.recv()).await {
+            Err(_) => continue,
+            Ok(Ok(e)) => e,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => return Ok(Seen::Lagged),
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return Err(Error::Transport("connection closed".into()));
+            }
+        };
+        if e.session_id.as_deref() != top {
+            continue;
+        }
+        let id = e.params["requestId"].as_str().unwrap_or_default();
+        match e.method.as_str() {
+            "Page.frameRequestedNavigation"
+            | "Page.frameStartedNavigating"
+            | "Page.frameStartedLoading"
+                if e.params["frameId"].as_str() == Some(frame_id) =>
+            {
+                return Ok(Seen::Event);
+            }
+            // Only requests sent while the window is open belong to the action.
+            "Network.requestWillBeSent"
+                if Instant::now() < until
+                    && matches!(e.params["type"].as_str(), Some("Fetch" | "XHR"))
+                    && !ignored(&e.params) =>
+            {
+                open.entry(id.to_string()).or_insert_with(Instant::now);
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                let ended = open.remove(id).is_some();
+                if ended && open.is_empty() {
+                    until = Instant::now() + SETTLE_WINDOW;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Polls until the top frame shows a document other than `loader`'s that is past `loading`;

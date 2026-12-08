@@ -114,6 +114,12 @@ impl Paths {
         self.runtime_dir.join("cli-snapshot.generation")
     }
 
+    /// Text of the CLI's last whole-page interactive snapshot, which an action's change
+    /// summary compares against.
+    pub fn snapshot_text(&self) -> PathBuf {
+        self.runtime_dir.join("cli-snapshot.txt")
+    }
+
     /// Druzhe's own folders, which uploads never read from.
     pub fn own_dirs(&self) -> Vec<PathBuf> {
         vec![

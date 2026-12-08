@@ -1,12 +1,13 @@
 //! Form controls: fill, type, select, check and file upload.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use bagent_cdp::CdpTransport;
+use bagent_cdp::{CdpTransport, wait_for_event};
 use bagent_core::{Error, FILES_NOT_ATTACHED, Result, upload_file};
 use serde_json::{Value, json};
 
-use super::{Frames, call, call_node, click, keys};
+use super::{ACT_GROUP, Frames, call, call_node, click, described, keys};
 use crate::resolve::ResolvedNode;
 
 /// Sets an input/textarea value through the prototype setter, so frameworks that wrap the
@@ -244,22 +245,35 @@ pub async fn check(
 /// than given is an error (`FILES_NOT_ATTACHED`), never a silent success.
 pub async fn upload(
     cdp: &dyn CdpTransport,
+    frames: &Frames,
     node: &ResolvedNode,
     paths: &[String],
     allowed: &[PathBuf],
 ) -> Result<()> {
+    // Nothing reaches the page before the files are set: every failure until then is
+    // `Refused`, so the guard reports that nothing ran, even after an approval.
+    let refuse = |e: Error| match e {
+        Error::Refused(_) => e,
+        e => Error::Refused(e.to_string()),
+    };
     if paths.is_empty() {
-        return Err(Error::Other("upload needs at least one file path".into()));
+        return Err(Error::Refused("upload needs at least one file path".into()));
     }
     let mut files = Vec::with_capacity(paths.len());
     for p in paths {
-        files.push(upload_file(p, allowed)?.to_string_lossy().into_owned());
+        files.push(
+            upload_file(p, allowed)
+                .map_err(refuse)?
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
-    let input = call_node(cdp, node, FILE_INPUT_JS).await?.ok_or_else(|| {
-        Error::Other(
-            "element is not a file input and contains none; target the <input type=file>".into(),
-        )
-    })?;
+    let input = match call_node(cdp, node, FILE_INPUT_JS).await? {
+        Some(input) => input,
+        // A styled button or a drop area: the input it opens may be hidden or not in the
+        // page at all, so catch the file picker the click opens.
+        None => chooser_input(cdp, frames, node).await?,
+    };
     if files.len() > 1 {
         let multiple = call(
             cdp,
@@ -269,7 +283,7 @@ pub async fn upload(
         )
         .await?;
         if multiple != Value::Bool(true) {
-            return Err(Error::Other(format!(
+            return Err(Error::Refused(format!(
                 "the file input takes one file, got {}",
                 files.len()
             )));
@@ -293,6 +307,56 @@ pub async fn upload(
         )));
     }
     Ok(())
+}
+
+/// How long a click may take to open the file picker.
+const CHOOSER_WAIT: Duration = Duration::from_secs(3);
+
+/// Clicks `node` with Chrome's file picker intercepted and returns the file input the picker
+/// was opened for.
+async fn chooser_input(
+    cdp: &dyn CdpTransport,
+    frames: &Frames,
+    node: &ResolvedNode,
+) -> Result<ResolvedNode> {
+    let top = frames.top.as_deref();
+    let mut events = cdp.events();
+    let intercept = |on: bool| {
+        cdp.send(
+            top,
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": on }),
+        )
+    };
+    intercept(true).await?;
+    let opened = match click(cdp, frames, node).await {
+        Ok(()) => wait_for_event(&mut events, CHOOSER_WAIT, |e| {
+            e.method == "Page.fileChooserOpened"
+        })
+        .await
+        .map_err(|_| {
+            Error::Refused(
+                "not a file input, and clicking it opened no file picker; target the \
+                 <input type=file> or the button that opens the picker"
+                    .into(),
+            )
+        }),
+        Err(e) => Err(e),
+    };
+    let _ = intercept(false).await;
+    let opened = opened?;
+    let session = opened.session_id.as_deref();
+    let obj = cdp
+        .send(
+            session,
+            "DOM.resolveNode",
+            json!({"backendNodeId": opened.params["backendNodeId"], "objectGroup": ACT_GROUP}),
+        )
+        .await?;
+    let id = obj["object"]["objectId"]
+        .as_str()
+        .ok_or_else(|| Error::Refused("the file picker's input is gone".into()))?;
+    described(cdp, session, id).await
 }
 
 #[cfg(test)]
@@ -432,10 +496,17 @@ mod tests {
         let dir = temp_dir("missing");
         let f = Fake::new(|_, _, _| Ok(json!({})));
         let missing = dir.join("file.pdf").to_string_lossy().into_owned();
-        let e = upload(&f, &node(), &[missing], std::slice::from_ref(&dir))
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = upload(
+            &f,
+            &Frames::new(Some("T")),
+            &node(),
+            &[missing],
+            std::slice::from_ref(&dir),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, Error::Refused(_)), "nothing was sent: {e}");
+        let e = e.to_string();
         assert!(e.contains("\"file.pdf\""), "{e}");
         assert!(!e.contains(&*dir.to_string_lossy()), "no full path: {e}");
         assert!(f.log.lock().unwrap().is_empty());
@@ -450,6 +521,7 @@ mod tests {
         let f = input_page_holding(1);
         upload(
             &f,
+            &Frames::new(Some("T")),
             &node(),
             &[file.to_string_lossy().into()],
             std::slice::from_ref(&dir),
@@ -470,6 +542,7 @@ mod tests {
         let f = input_page_holding(0);
         let e = upload(
             &f,
+            &Frames::new(Some("T")),
             &node(),
             &[file.to_string_lossy().into()],
             std::slice::from_ref(&dir),
@@ -489,9 +562,15 @@ mod tests {
         let file = dir.join("cv.txt");
         std::fs::write(&file, "x").unwrap();
         let f = input_page();
-        let e = upload(&f, &node(), &[file.to_string_lossy().into()], &[])
-            .await
-            .unwrap_err();
+        let e = upload(
+            &f,
+            &Frames::new(Some("T")),
+            &node(),
+            &[file.to_string_lossy().into()],
+            &[],
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("no upload directories"), "{e}");
         assert!(f.log.lock().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
@@ -512,6 +591,7 @@ mod tests {
         for p in [&secret, &link, &dotdot] {
             let e = upload(
                 &f,
+                &Frames::new(Some("T")),
                 &node(),
                 &[p.to_string_lossy().into()],
                 std::slice::from_ref(&allowed),

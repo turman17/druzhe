@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Slash</title>
+<!-- An editor's insert menu: "/" opens it a little later, and it slides into place. -->
+<style>
+  #menu { position: absolute; top: 60px; left: 20px; transition: transform .3s; transform: translateY(120px); }
+  #menu.in { transform: none; }
+  #menu button { display: block; width: 160px; height: 28px; }
+</style>
+<div id="ed" contenteditable="true" style="border: 1px solid #ccc; min-height: 30px"></div>
+<div id="menu" hidden>
+  <button onclick="document.title = 'todo'">Todo list</button>
+  <button onclick="document.title = 'table'">Table</button>
+  <button onclick="document.title = 'image'">Image</button>
+</div>
+<script>
+  document.getElementById('ed').addEventListener('keydown', (e) => {
+    if (e.key !== '/') return;
+    e.preventDefault();
+    const m = document.getElementById('menu');
+    setTimeout(() => {
+      m.hidden = false;
+      requestAnimationFrame(() => requestAnimationFrame(() => m.classList.add('in')));
+    }, 250);
+  });
+</script>

@@ -414,7 +414,9 @@ fn to_tool<T>(r: Result<T>) -> Result<T, String> {
 /// `cur` as a diff against `prev` headed `head`, or `same` when nothing changed.
 fn diff_body(prev: &Snapshot, cur: &Snapshot, head: &str, same: &str) -> String {
     let d = diff_snapshots(&prev.text, &cur.text);
-    if d.changed() {
+    if d.changed() && !d.summary.is_empty() {
+        format!("changed: {}\n{head}\n{}", d.summary, d.diff)
+    } else if d.changed() {
         format!("{head}\n{}", d.diff)
     } else {
         same.into()

@@ -772,9 +772,9 @@ impl Guarded {
                 }
                 Ok((o, gated))
             }
-            // Refused before anything reached the page: nothing ran, so the host may fix the
-            // page (close an overlay) and try again.
-            Err(e @ Error::Refused(_)) => Err(e),
+            // Refused before anything reached the page, or a target that could not even be
+            // parsed: nothing ran, so the host may fix it (close an overlay) and try again.
+            Err(e @ (Error::Refused(_) | Error::Locator(_))) => Err(e),
             // The action was sent: retrying, healing or asking again could submit twice.
             Err(e) if gated.is_some() => Err(Error::Denied(format!(
                 "{MAY_HAVE_RUN} ({}); check the page before doing anything else, do not \
@@ -835,7 +835,7 @@ impl Guarded {
             (Err(e), _) => {
                 self.log(origin, action, decision, Some(format!("failed: {e}")));
                 match e {
-                    Error::Refused(_) => Err(e),
+                    Error::Refused(_) | Error::Locator(_) => Err(e),
                     // Approved data may have gone out: never retry it.
                     e if gated.is_some() => Err(Error::Denied(format!(
                         "{MAY_HAVE_RUN} ({}); check the page before doing anything else, do \
@@ -2243,6 +2243,16 @@ mod tests {
         let e = env("confirmed", Decision::Approve);
         assert!(e.g.act_confirmed(&click(Ref(2))).await.unwrap().1);
         assert!(!e.g.act_confirmed(&click(Ref(1))).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn an_approved_action_with_a_bad_locator_did_not_run() {
+        let e = env("badloc", Decision::Approve);
+        let bad = Action::Click {
+            target: Target::Locator(Locator::css("@")),
+        };
+        let err = e.g.act_confirmed(&bad).await.unwrap_err();
+        assert!(!err.may_have_run(), "{err}");
     }
 
     #[tokio::test]

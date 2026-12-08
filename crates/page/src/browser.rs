@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
 use crate::act::{self, ContextCache, Frames, Held, Holding, Oopif};
+use crate::dialogs::{self, Dialogs};
 use crate::effects;
 use crate::overlay::{self, Overlay};
 use crate::page::Page;
@@ -57,6 +58,8 @@ pub struct CdpBrowser {
     top: Option<String>,
     oopifs: Arc<Mutex<Frames>>,
     state: tokio::sync::Mutex<State>,
+    /// Answers the page's dialogs, from the watcher, so none freezes the tab.
+    dialogs: Arc<Dialogs>,
     watcher: JoinHandle<()>,
 }
 
@@ -94,6 +97,7 @@ async fn watch(
     cdp: Arc<dyn CdpTransport>,
     mut events: broadcast::Receiver<Event>,
     frames: Weak<Mutex<Frames>>,
+    dialogs: Arc<Dialogs>,
 ) {
     loop {
         let e = match events.recv().await {
@@ -111,6 +115,11 @@ async fn watch(
             return;
         };
         match e.method.as_str() {
+            "Page.javascriptDialogOpening" => {
+                dialogs
+                    .answer(cdp.as_ref(), e.session_id.as_deref(), &e.params)
+                    .await;
+            }
             "Target.attachedToTarget" if e.params["targetInfo"]["type"] == "iframe" => {
                 let parent = e.session_id.clone();
                 let (Some(session), Some(frame_id)) = (
@@ -219,7 +228,13 @@ impl CdpBrowser {
         let top = session.map(str::to_string);
         let oopifs = Arc::new(Mutex::new(Frames::new(session)));
         // Subscribe before auto-attach so existing iframes' attach events are seen.
-        let watcher = tokio::spawn(watch(cdp.clone(), cdp.events(), Arc::downgrade(&oopifs)));
+        let dialogs = Arc::new(Dialogs::default());
+        let watcher = tokio::spawn(watch(
+            cdp.clone(),
+            cdp.events(),
+            Arc::downgrade(&oopifs),
+            dialogs.clone(),
+        ));
         let s = session;
         // Network events are on only while an action runs (see `act`): left on, a busy page
         // streams thousands of them through the extension link.
@@ -238,6 +253,7 @@ impl CdpBrowser {
             cdp,
             top,
             oopifs,
+            dialogs,
             watcher,
         })
     }
@@ -257,6 +273,11 @@ impl CdpBrowser {
     /// the list for every page at once.
     pub async fn share_upload_dirs(&self, dirs: UploadDirs) {
         self.state.lock().await.upload_dirs = dirs;
+    }
+
+    /// Waits for a page just opened in a new tab to load; see [`act::wait_opened`].
+    pub async fn wait_opened(&self) {
+        act::wait_opened(self.cdp.as_ref(), self.top.as_deref()).await;
     }
 
     /// Shows or hides the activity overlay on this page and every document it loads next.
@@ -363,7 +384,7 @@ impl CdpBrowser {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                act::upload(cdp, node()?, paths, &dirs).await
+                act::upload(cdp, frames, node()?, paths, &dirs).await
             }
             Action::Press { key } => act::press(cdp, self.top.as_deref(), key).await,
             Action::Scroll { dx, dy, .. } => {
@@ -528,6 +549,14 @@ impl CdpBrowser {
         let mut st = self.state.lock().await;
         let frames = self.frames(&mut st);
         let cdp = self.cdp.as_ref();
+        // Only navigating again right after being warned leaves a page that asked to stay.
+        let navigating = matches!(action, Action::Navigate { .. });
+        if !navigating {
+            self.dialogs.keep_page();
+        }
+        let stayed = self.dialogs.stayed.notified();
+        tokio::pin!(stayed);
+        stayed.as_mut().enable();
         let (frame_id, before) = act::top_frame(cdp, self.top.as_deref()).await?;
         let mut events = cdp.events();
         let mut requests = cdp.events();
@@ -564,6 +593,7 @@ impl CdpBrowser {
                     q.wait().await;
                 }
                 let r = act::settle(cdp, &mut events, top, &frame_id, &before).await;
+                act::dom_quiet(cdp, top).await;
                 let asked = match &mut quiet {
                     Some(q) => q.wait().await,
                     None => false,
@@ -571,6 +601,13 @@ impl CdpBrowser {
                 if !asked {
                     return r;
                 }
+            }
+        };
+        // A navigation the page kept from leaving would wait for a load that never comes.
+        let work = async {
+            tokio::select! {
+                r = work => r,
+                () = &mut stayed, if navigating => Err(Error::Refused(dialogs::STAYED.into())),
             }
         };
         let work = async {
@@ -596,7 +633,19 @@ impl CdpBrowser {
             }
             _ => {}
         }
+        let answered = self.dialogs.take_notes();
+        // Chrome reports the navigation the page kept from leaving as aborted.
+        let r = if navigating && answered.iter().any(|n| n == dialogs::STAYED) {
+            Err(Error::Refused(dialogs::STAYED.into()))
+        } else {
+            r
+        };
         let note = r?;
+        let note = match (note, answered.is_empty()) {
+            (note, true) => note,
+            (Some(n), false) => Some(format!("{n}; {}", answered.join("; "))),
+            (None, false) => Some(answered.join("; ")),
+        };
         let (_, after) = act::top_frame(cdp, self.top.as_deref()).await?;
         let navigated = after != before;
         Ok(Some(ActOutcome {

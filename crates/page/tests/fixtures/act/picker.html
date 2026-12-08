@@ -1,0 +1,14 @@
+<!doctype html>
+<title>Picker</title>
+<!-- Uploads with no visible file input: a styled button over a hidden one, and a drop area
+     whose input exists only in script. -->
+<input type="file" id="hidden" style="display:none"
+       onchange="document.getElementById('got').textContent = this.files[0].name">
+<button onclick="document.getElementById('hidden').click()">Browse File</button>
+<div id="drop" style="width:200px;height:80px;border:2px dashed #999" onclick="
+  const i = document.createElement('input');
+  i.type = 'file';
+  i.onchange = () => { document.getElementById('dropped').textContent = i.files[0].name; };
+  i.click();">Drop files here</div>
+<div id="plain">Not an upload</div>
+<p id="got"></p><p id="dropped"></p>

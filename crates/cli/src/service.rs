@@ -47,6 +47,20 @@ pub const DONE_BY_HAND: &str = "Chrome doesn't let extensions control this page,
     or switch to another tab and go on";
 
 /// Starts the guard's refusal of an origin outside the allowlist (`OriginAllowlist::check_url`).
+/// What an action that opened tabs says about them (ids only: their URLs come from the page).
+fn opened_note(ids: &[String]) -> Option<String> {
+    match ids {
+        [] => None,
+        [id] => Some(format!(
+            "it opened a new tab {id}; this tab is unchanged: `tab_switch` to {id} to use it"
+        )),
+        ids => Some(format!(
+            "it opened new tabs {}; this tab is unchanged: `tab_switch` to use one",
+            ids.join(", ")
+        )),
+    }
+}
+
 const ORIGIN_BLOCKED: &str = "origin not in allowlist: ";
 
 /// Starts the extension's refusal of a tab the user has not handed over (the router's
@@ -1107,6 +1121,11 @@ impl Service {
                     Action::Upload { paths, .. } => &paths[..],
                     _ => &[],
                 };
+                // A link or button may open its page in a new tab, leaving this one as it was.
+                let tabs_before = match step {
+                    Action::Click { .. } => Some(self.tab_ids().await),
+                    _ => None,
+                };
                 let res = self
                     .fixable(
                         &task,
@@ -1124,7 +1143,19 @@ impl Service {
                     )
                     .await;
                 match res {
-                    Ok(out) => Ok(serde_json::to_value(out)?),
+                    Ok(mut out) => {
+                        if let Some(before) = tabs_before {
+                            let opened: Vec<String> =
+                                self.tab_ids().await.difference(&before).cloned().collect();
+                            if let Some(note) = opened_note(&opened) {
+                                out.note = Some(match out.note.take() {
+                                    Some(n) => format!("{n}; {note}"),
+                                    None => note,
+                                });
+                            }
+                        }
+                        Ok(serde_json::to_value(out)?)
+                    }
                     Err(_) if stop.cancel.load(Ordering::SeqCst) => bail!(activity::STOPPED),
                     Err(e) => Err(e),
                 }
@@ -1249,6 +1280,18 @@ impl Service {
                 }
                 Err(e) => Err(anyhow!("{e}; or use the extension: {}", extension_hint())),
             },
+        }
+    }
+
+    /// Ids of the open tabs Druzhe can see; empty when not connected (best effort).
+    async fn tab_ids(&self) -> std::collections::HashSet<String> {
+        let mut conn = self.conn.lock().await;
+        let Ok((source, cdp)) = self.ensure_link(&mut conn).await else {
+            return Default::default();
+        };
+        match self.list_tabs(&source, cdp.as_ref()).await {
+            Ok(tabs) => tabs.into_iter().map(|t| t.id).collect(),
+            Err(_) => Default::default(),
         }
     }
 
@@ -1477,10 +1520,16 @@ impl Service {
         let t = self
             .attach_tab(&source, &cdp, tab.clone(), Some(Owner::Agent))
             .await?;
+        let page = t.page.clone();
         let c = conn.as_mut().context("not connected")?;
         c.tabs.insert(id.clone(), t);
         c.current = Some(id);
+        drop(conn);
         self.bump();
+        // The new tab starts on about:blank: without this, a read right after sees nothing.
+        if let Some(p) = page.filter(|_| url != "about:blank") {
+            p.wait_opened().await;
+        }
         Ok(json!({"tab": tab}))
     }
 
@@ -1553,22 +1602,39 @@ impl Service {
     /// `close_tab` for a caller that already holds the tab (`exclusive`).
     async fn close_tab_held(&self, id: &str) -> Result<Value> {
         let mut conn = self.conn.lock().await;
-        let c = conn.as_mut().ok_or_else(|| anyhow!("not connected"))?;
-        let ours = c.tabs.get(id).and_then(|t| t.owner) == Some(Owner::Agent);
-        match (&c.source, &c.cdp) {
-            (Some(Source::Direct(_)), Some(cdp)) if ours => {
-                bagent_cdp::close_target(cdp.as_ref(), id).await?
-            }
-            (Some(Source::Extension), _)
-                if ours
-                    || id
-                        .parse()
-                        .is_ok_and(|n| self.relay.agent_tabs().contains(&n)) =>
-            {
-                self.relay.close_tab(id.parse()?).await?
-            }
+        let known_user_tab = conn.as_ref().is_some_and(|c| {
+            c.cdp.is_none()
+                && c.tabs
+                    .get(id)
+                    .is_some_and(|t| t.owner != Some(Owner::Agent))
+        });
+        if known_user_tab {
+            bail!("only tabs Druzhe opened can be closed");
+        }
+        // Connects like any other command: right after a restart nothing is attached yet.
+        let (source, cdp) = self.ensure_link(&mut conn).await?;
+        let mut ours = conn
+            .as_ref()
+            .and_then(|c| c.tabs.get(id))
+            .and_then(|t| t.owner)
+            == Some(Owner::Agent);
+        // The extension keeps Druzhe's tabs in its tab group across daemon restarts.
+        if !ours && matches!(source, Source::Extension) {
+            ours = id
+                .parse()
+                .is_ok_and(|n| self.relay.agent_tabs().contains(&n))
+                || self
+                    .list_tabs(&source, cdp.as_ref())
+                    .await?
+                    .iter()
+                    .any(|t| t.id == id && t.owner.as_deref() == Some(Owner::Agent.as_str()));
+        }
+        match source {
+            Source::Direct(_) if ours => bagent_cdp::close_target(cdp.as_ref(), id).await?,
+            Source::Extension if ours => self.relay.close_tab(id.parse()?).await?,
             _ => bail!("only tabs Druzhe opened can be closed"),
         }
+        let c = conn.as_mut().context("not connected")?;
         c.tabs.remove(id);
         if c.current.as_deref() == Some(id) {
             c.current = None;
@@ -2806,6 +2872,22 @@ fn is_disconnect(e: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_new_tab_is_named_by_id_only() {
+        assert_eq!(opened_note(&[]), None);
+        let one = opened_note(&["42".into()]).unwrap();
+        assert!(
+            one.contains("new tab 42") && one.contains("`tab_switch` to 42"),
+            "{one}"
+        );
+        assert!(
+            opened_note(&["1".into(), "2".into()])
+                .unwrap()
+                .contains("new tabs 1, 2")
+        );
+    }
+
     use super::*;
     use crate::testkit::{FakeBrowser, Fixed, audit_lines, temp_dir};
     use bagent_core::{Action, Decision, Locator, Ref, Step};
@@ -3561,6 +3643,10 @@ mod tests {
                 }
                 "Target.attachToTarget" => {
                     json!({"sessionId": format!("S-{}", params["targetId"])})
+                }
+                // A new tab has loaded its page (`wait_opened`).
+                "Runtime.evaluate" if params["expression"].to_string().contains("about:blank") => {
+                    json!({"result": {"value": true}})
                 }
                 "Target.getTargets" => {
                     let mut infos = vec![json!({"targetId": "U", "type": "page",
