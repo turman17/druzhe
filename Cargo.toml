@@ -34,6 +34,13 @@ url = { version = "2.5.9", features = ["serde"] }
 wiremock = "0.6.5"
 
 # Release binaries ship to users: smaller and faster to download (debug info stays in dev builds).
+# Full debug info made each target/ ~11 GB; file:line backtraces are enough here.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = true
 lto = "thin"

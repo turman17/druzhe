@@ -499,7 +499,8 @@ mod tests {
             .map(|l| l["tool"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(tools, ["handover", "handover_done"]);
-        for _ in 0..200 {
+        // Spawning the stub takes over 2 s when the whole suite runs at low priority.
+        for _ in 0..1000 {
             if out.exists() {
                 break;
             }

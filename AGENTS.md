@@ -37,8 +37,8 @@ constraints: cheaper and faster than Claude in Chrome, and never act irreversibl
 - Secrets live only in `.env*`; add new names to `.env.example` without values.
 
 ## Gotchas
-- Each worktree builds its own `target/` (~11 GB); `wt rm` merged worktrees promptly or the disk fills and builds fail with os error 28.
-- macOS: `touch target/.metadata_never_index` in each worktree, or Spotlight indexes the build output at full CPU. Builds use 4 jobs (`.cargo/config.toml`); run at most one Rust builder at a time, and `nice -n 15` long builds.
+- Worktrees share the main checkout's `target/` through `../browser-agent.worktrees/.cargo/config.toml` (written by `wt new`), and dev builds keep only line tables. A worktree with its own `target/` means that file is missing; without it the disk fills (os error 28).
+- macOS: `touch target/.metadata_never_index` in the main checkout, or Spotlight indexes the build output at full CPU. Builds use 4 jobs (`.cargo/config.toml`); run at most one Rust builder at a time, and `nice -n 15` long builds.
 
 ## Docs
 Decisions `docs/adr/` · Solved problems `docs/solutions/` · Benchmarks `docs/bench/` · Local, gitignored: specs `docs/specs/`, plans `docs/plans/`, models `docs/agents.md`
