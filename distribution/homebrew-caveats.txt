@@ -1,0 +1,6 @@
+Finish setting up Druzhe:
+  druzhe
+opens the dashboard and connects Claude Code, Codex, Gemini CLI and Antigravity.
+
+Then add the Druzhe extension to Chrome:
+  https://chromewebstore.google.com/detail/oemdeijodppippofjpfebpjdbomgocln

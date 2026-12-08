@@ -724,10 +724,11 @@ fn connect(paths: &Paths, print: bool, yes: bool) -> Result<i32> {
         }
     }
     if !print {
-        println!(
-            "\nNext: load the Druzhe extension in Chrome, then ask your agent to use Druzhe \
-             (or run `druzhe ui` for the dashboard)."
-        );
+        match setup::store_url().ok().flatten() {
+            Some(url) => println!("\nNext: add the Druzhe extension to Chrome:\n  {url}"),
+            None => println!("\nNext: load the Druzhe extension in Chrome."),
+        }
+        println!("Then ask your agent to use Druzhe (or run `druzhe ui` for the dashboard).");
     }
     Ok(code)
 }

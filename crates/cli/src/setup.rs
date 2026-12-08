@@ -25,6 +25,11 @@ pub const STORE_ID_VAR: &str = "DRUZHE_STORE_EXTENSION_ID";
 /// The id the Chrome Web Store assigned to the published extension.
 pub const STORE_ID: &str = "oemdeijodppippofjpfebpjdbomgocln";
 
+/// The extension's Chrome Web Store page, where "Add to Chrome" installs it.
+pub fn store_url() -> Result<Option<String>> {
+    Ok(store_id()?.map(|id| format!("https://chromewebstore.google.com/detail/{id}")))
+}
+
 /// The Web Store build's id: the override if set, else the published one.
 pub fn store_id() -> Result<Option<String>> {
     let id = std::env::var(STORE_ID_VAR)
@@ -448,6 +453,15 @@ mod tests {
     #[test]
     fn the_published_store_id_is_an_extension_id() {
         assert!(is_extension_id(STORE_ID));
+    }
+
+    #[test]
+    fn the_store_url_is_the_extensions_store_page() {
+        let id = store_id().unwrap().unwrap();
+        assert_eq!(
+            store_url().unwrap().unwrap(),
+            format!("https://chromewebstore.google.com/detail/{id}")
+        );
     }
 
     #[test]
