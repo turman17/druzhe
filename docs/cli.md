@@ -11,6 +11,7 @@ druzhe setup                               # install the native messaging host f
 druzhe snapshot [-i] [-c] [-s SELECTOR] [-d DEPTH]
 druzhe act click @e3                       # one guarded action: click, fill, type, select, check, upload, press, scroll, navigate, wait
 druzhe act click "text=[IMAGE HERE]"       # TARGET: @e3, a CSS selector, text=… or //xpath; prints what changed
+druzhe act wait "text=Saved"               # ms, load, idle, text=… or url=…
 druzhe read [TARGET]                       # page text, or one ref, CSS selector, text=… or //xpath
 druzhe flow list | show NAME | export NAME [-o FILE] | import FILE | delete NAME
 druzhe flow run NAME [--var k=v] [--allow ORIGIN,...]

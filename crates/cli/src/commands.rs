@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
-use bagent_core::{Action, Locator, Ref, SnapshotOpts, Target, WaitCond};
+use bagent_core::{Action, Locator, Postcondition, Ref, SnapshotOpts, Target, WaitCond};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -289,7 +289,7 @@ pub enum ActVerb {
     Navigate {
         url: String,
     },
-    /// Milliseconds, `load` or `idle`.
+    /// Milliseconds, `load`, `idle`, `text=Some text` or `url=*/pattern*`.
     Wait {
         what: String,
     },
@@ -386,13 +386,21 @@ fn xpath_string(s: &str) -> String {
 }
 
 fn parse_wait(s: &str) -> Result<WaitCond> {
+    if let Some(text) = s.strip_prefix("text=") {
+        return Ok(WaitCond::Until(Postcondition::TextContains {
+            target: None,
+            text: text.into(),
+        }));
+    }
+    if let Some(url) = s.strip_prefix("url=") {
+        return Ok(WaitCond::Until(Postcondition::UrlMatches(url.into())));
+    }
     match s {
         "load" => Ok(WaitCond::Load),
         "idle" => Ok(WaitCond::Idle),
-        ms => ms
-            .parse()
-            .map(WaitCond::Ms)
-            .map_err(|_| anyhow!("wait takes milliseconds, `load` or `idle`, got {ms:?}")),
+        ms => ms.parse().map(WaitCond::Ms).map_err(|_| {
+            anyhow!("wait takes milliseconds, `load`, `idle`, `text=…` or `url=…`, got {ms:?}")
+        }),
     }
 }
 
@@ -988,6 +996,19 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn wait_takes_text_and_url() {
+        assert!(matches!(
+            parse_wait("text=Start Draft").unwrap(),
+            WaitCond::Until(Postcondition::TextContains { text, .. }) if text == "Start Draft"
+        ));
+        assert!(matches!(
+            parse_wait("url=*/mobile/*").unwrap(),
+            WaitCond::Until(Postcondition::UrlMatches(u)) if u == "*/mobile/*"
+        ));
+        assert!(parse_wait("soon").is_err());
+    }
 
     #[test]
     fn text_and_xpath_targets_become_xpath_locators() {

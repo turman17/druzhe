@@ -701,6 +701,64 @@ async fn choices_shown_only_by_styling_look_selected() {
 
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_late_menu_is_seen_and_clicked_where_it_settles() {
+    let e = open().await;
+    e.go("slash.html").await;
+    e.act(Action::Click { target: css("#ed") }).await.unwrap();
+    e.act(Action::Press { key: "/".into() }).await.unwrap();
+    // The action waits for the page to stop changing: the menu is there right after.
+    let s =
+        e.b.snapshot(&SnapshotOpts {
+            interactive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(s.text.contains("\"Image\""), "{}", s.text);
+    // Clicked once it stopped moving, not where it passed by.
+    e.act(Action::Click {
+        target: Locator::role("button", "Image").into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(e.eval("document.title").await, "image");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn dialogs_never_freeze_the_tab_and_nothing_is_agreed_to() {
+    let e = open().await;
+    e.go("leave.html").await;
+    let click = |name: &str| Action::Click {
+        target: Locator::role("button", name).into(),
+    };
+    let out = e.act(click("Notify")).await.unwrap();
+    assert!(
+        out.note.as_deref().unwrap_or_default().contains("alert"),
+        "{out:?}"
+    );
+    assert_eq!(e.eval("document.title").await, "alerted");
+    let out = e.act(click("Delete")).await.unwrap();
+    assert!(
+        out.note.as_deref().unwrap_or_default().contains("Cancel"),
+        "{out:?}"
+    );
+    assert_eq!(e.eval("document.title").await, "kept");
+
+    // Leaving: the first navigation stays (unsaved work), the next one leaves.
+    let away = format!("{}/drawer.html", e.base);
+    let err = e
+        .act(Action::Navigate { url: away.clone() })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("asked before leaving"), "{err}");
+    assert_eq!(e.eval("document.title").await, "kept");
+    e.act(Action::Navigate { url: away }).await.unwrap();
+    assert_eq!(e.eval("document.title").await, "Drawer");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn rich_text_editor_takes_typed_text() {
     let e = open().await;
     e.go("editor.html").await;

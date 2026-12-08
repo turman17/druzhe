@@ -160,6 +160,33 @@ pub async fn wait_opened(cdp: &dyn CdpTransport, top: Option<&str>) {
     let _ = wait_idle(cdp, top, IDLE_CAP).await;
 }
 
+/// Resolves once the document has gone `DOM_QUIET_MS` without a change (nodes, attributes or
+/// text), or after `DOM_QUIET_CAP_MS` on a page that never stops.
+const DOM_QUIET_JS: &str = r#"new Promise((done) => {
+    const quiet = 150, cap = 600, start = performance.now();
+    let last = start;
+    const seen = new MutationObserver(() => { last = performance.now(); });
+    seen.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    const check = () => {
+        const now = performance.now();
+        if (now - last >= quiet || now - start >= cap) { seen.disconnect(); done(); }
+        else setTimeout(check, 25);
+    };
+    setTimeout(check, quiet);
+})"#;
+
+/// After an action: waits for the page to stop changing (a menu that opens a moment after a
+/// key, suggestions that arrive), so the next snapshot sees them. At most 600 ms. Best effort.
+pub async fn dom_quiet(cdp: &dyn CdpTransport, top: Option<&str>) {
+    let _ = cdp
+        .send(
+            top,
+            "Runtime.evaluate",
+            json!({"expression": DOM_QUIET_JS, "awaitPromise": true, "returnByValue": true}),
+        )
+        .await;
+}
+
 /// Longest `wait idle` waits before it continues anyway.
 pub const IDLE_CAP: Duration = Duration::from_secs(3);
 /// A request open this long is a long poll and stops counting.

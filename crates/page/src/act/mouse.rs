@@ -53,6 +53,24 @@ const TWO_FRAMES_JS: &str = r#"function() {
     });
 }"#;
 
+/// Resolves once the element's box is the same on two frames in a row (it stopped sliding
+/// or growing into place), or after 500 ms.
+const STABLE_JS: &str = r#"function() {
+    const w = (this.ownerDocument || document).defaultView, el = this, start = w.performance.now();
+    const box = () => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); };
+    return new Promise((done) => {
+        let prev = box();
+        const frame = () => {
+            const now = box();
+            if (now === prev || w.performance.now() - start > 500) return done();
+            prev = now;
+            w.requestAnimationFrame(frame);
+        };
+        w.requestAnimationFrame(frame);
+        w.setTimeout(done, 500);
+    });
+}"#;
+
 /// Area of a CDP quad `[x1,y1,..,x4,y4]` (shoelace).
 fn quad_area(q: &[f64]) -> f64 {
     let mut a = 0.0;
@@ -196,6 +214,11 @@ pub async fn clickable_point(
 /// Left-clicks the element at its center like a mouse: move, press, release.
 pub async fn click(cdp: &dyn CdpTransport, frames: &Frames, node: &ResolvedNode) -> Result<()> {
     let hidden = call(cdp, node, FINISH_ANIMATIONS_JS, json!([{ "value": false }])).await?;
+    // Where it stops, not where it passes by (a menu sliding in). A hidden tab draws no frames
+    // and has its animations finished above.
+    if hidden != true {
+        call(cdp, node, STABLE_JS, json!([])).await?;
+    }
     let (x, y) = match clickable_point(cdp, frames, node).await {
         // What the page does once it renders again (rAF, `transitionend`) may move it.
         Err(e) if hidden == true && off_screen_or_covered(&e) => {
@@ -333,8 +356,8 @@ mod tests {
             (ev[1].1["x"].as_i64(), ev[1].1["y"].as_i64()),
             (Some(20), Some(15))
         );
-        // Only the background-tab check: no cover lookup.
-        assert_eq!(f.calls("Runtime.callFunctionOn").len(), 1);
+        // Only the background-tab and stable-box checks: no cover lookup.
+        assert_eq!(f.calls("Runtime.callFunctionOn").len(), 2);
         assert!(f.calls("Page.bringToFront").is_empty());
     }
 

@@ -33,6 +33,18 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   them) hints, so icon buttons can be told apart without a screenshot.
 - Snapshots mark `looks-selected` on choices shown only by styling: the one filled pill among
   white ones, a coloured "Yes" beside a plain "No", or a `selected`/`is-active` class.
+- Page dialogs never freeze the tab: an alert is closed, a confirm or prompt is cancelled, and a
+  "Leave site?" keeps the page the first time (`navigate` says it may have unsaved changes; a
+  second navigate leaves). Before, every command hung until it timed out.
+- Actions wait for the page to stop changing (at most 600 ms), so a menu or suggestions that
+  open a moment after a key are in the next snapshot; clicks wait for the element to stop
+  moving, so a menu sliding into place is clicked where it lands.
+- A click that opens a page in a new tab says so, with the tab's id, instead of looking like it
+  did nothing.
+- `tab_close` works on Druzhe's tabs after a daemon restart (it said "not connected", or "only
+  tabs Druzhe opened" for tabs listed as the agent's).
+- An action whose target can't be parsed says nothing ran, instead of "may have run".
+- `druzhe act wait` takes `text=…` and `url=…`, like the MCP `wait`.
 - CLI targets take `text=Some text` (the innermost element showing it, such as a paragraph in an
   editor) and XPath (`xpath=…` or `//…`), besides refs and CSS.
 
