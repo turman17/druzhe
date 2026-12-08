@@ -759,6 +759,41 @@ async fn dialogs_never_freeze_the_tab_and_nothing_is_agreed_to() {
 
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_button_under_a_floating_bubble_is_clicked_from_mid_window() {
+    let e = open().await;
+    e.go("bubble.html").await;
+    e.act(Action::Click {
+        target: Locator::role("button", "Submit").into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(e.eval("document.title").await, "submitted");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_covering_toast_names_its_dismiss_button() {
+    let e = open().await;
+    e.go("toast.html").await;
+    let submit = || Action::Click {
+        target: Locator::role("button", "Submit").into(),
+    };
+    let err = e.act(submit()).await.unwrap_err().to_string();
+    assert!(
+        err.contains("it has a \"Dismiss notification\" button"),
+        "{err}"
+    );
+    e.act(Action::Click {
+        target: Locator::role("button", "Dismiss notification").into(),
+    })
+    .await
+    .unwrap();
+    e.act(submit()).await.unwrap();
+    assert_eq!(e.eval("document.title").await, "submitted");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn rich_text_editor_takes_typed_text() {
     let e = open().await;
     e.go("editor.html").await;

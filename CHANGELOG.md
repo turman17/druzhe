@@ -12,6 +12,12 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   installer when it can't open the dashboard.
 
 ### Fixed
+- The agent's cursor and dock show whenever `[chrome] overlay` is on, also when Druzhe runs from
+  the CLI or the dashboard; before, only an MCP host turned them on.
+- A click on an element under a floating bubble or bar is tried again from the middle of the
+  window before it is refused; when it is still covered, the error names the cover's own close
+  button (`it has a "Dismiss notification" button`).
+- `offscreen` no longer marks content scrolled up inside a panel, which scrolling reaches.
 - Clicks in a background tab no longer fail as "outside the viewport" or "covered" on panels that
   slide or fade in (HackerNoon's story settings, for one). Chrome pauses animations in hidden
   tabs, so a click first skips them to their end; if the element is still off-screen or covered,

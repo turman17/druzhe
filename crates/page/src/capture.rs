@@ -156,7 +156,8 @@ const CURSOR_SCAN_JS: &str = r#"
 "#;
 
 /// Backend ids of the elements laid out where no scrolling reaches: wholly past the left or
-/// right edge of the page, or above its top. One layout read for the whole document; bounds are
+/// right edge of the page (above the top may only be scrolled up inside a panel). One layout
+/// read for the whole document; bounds are
 /// in page coordinates and include CSS transforms (a panel slid shut with `translateX(100%)`).
 async fn offscreen_scan(cdp: &dyn CdpTransport, session: Option<&str>) -> Result<BTreeSet<i64>> {
     let s = cdp
@@ -184,10 +185,10 @@ fn offscreen_ids(s: &Value) -> BTreeSet<i64> {
         .zip(bounds)
         .filter_map(|(i, b)| {
             let b: Vec<f64> = b.as_array()?.iter().filter_map(Value::as_f64).collect();
-            let &[x, y, w, h] = b.as_slice() else {
+            let &[x, _, w, h] = b.as_slice() else {
                 return None;
             };
-            let off = w > 0.0 && h > 0.0 && (x >= width || x + w <= 0.0 || y + h <= 0.0);
+            let off = w > 0.0 && h > 0.0 && (x >= width || x + w <= 0.0);
             off.then(|| ids.get(i.as_u64()? as usize)?.as_i64())?
         })
         .collect()
@@ -706,13 +707,13 @@ mod tests {
                 "bounds": [
                     [1000, 0, 300, 600],   // slid out to the right
                     [-200, 0, 200, 50],    // slid out to the left
-                    [10, -80, 100, 40],    // above the top
+                    [10, -80, 100, 40],    // scrolled up inside a panel: scrolling reaches it
                     [10, 5000, 100, 40],   // below the fold: scrolling reaches it
                     [1200, 0, 0, 0],       // no box
                 ],
             },
         }]});
-        assert_eq!(offscreen_ids(&snap), BTreeSet::from([2, 3, 4]));
+        assert_eq!(offscreen_ids(&snap), BTreeSet::from([2, 3]));
     }
 
     use super::*;

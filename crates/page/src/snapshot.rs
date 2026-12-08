@@ -83,8 +83,8 @@ pub struct FrameCapture {
     /// Disambiguation hints by backend node id, for controls with empty or shared labels.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hints: BTreeMap<i64, String>,
-    /// Backend ids laid out where no scrolling reaches: past the page's left or right edge or
-    /// above its top, like a side panel slid shut (top document only).
+    /// Backend ids laid out where no scrolling reaches: past the page's left or right edge,
+    /// like a side panel slid shut (top document only).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub offscreen: BTreeSet<i64>,
     /// Backend ids that look chosen by styling alone (a filled pill among white ones; top
