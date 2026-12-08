@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "bagent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bagent-cdp",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-cdp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bagent-core",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-flow"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bagent-core",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-guard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bagent-core",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-llm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-page"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bagent-cdp",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "bagent-relay"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bagent-cdp",
