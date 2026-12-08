@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Toast</title>
+<!-- A notification fixed over the page's main button; it stays until dismissed. -->
+<button style="position: fixed; bottom: 20px; right: 20px; width: 200px; height: 40px"
+        onclick="document.title = 'submitted'">Submit</button>
+<div id="toast" style="position: fixed; bottom: 0; right: 0; width: 320px; height: 100px; background: #222; color: #fff">
+  <p>Editorial received your story</p>
+  <button aria-label="Dismiss notification" onclick="this.parentElement.remove()">×</button>
+</div>

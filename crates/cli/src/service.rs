@@ -502,7 +502,8 @@ pub struct Service {
     /// Steps, recaps and the user's Stop and Take over.
     activity: Arc<Activity>,
     next_run: AtomicU64,
-    /// Overlay on the attached tab outside `druzhe run`: set while an MCP host drives.
+    /// Overlay (the agent's cursor and dock) on attached tabs outside `druzhe run`: from
+    /// `[chrome] overlay`, and an MCP host's `attach` may change it.
     host_overlay: AtomicBool,
     /// What runs this service: "daemon", "ui" (`druzhe ui`) or "mcp" (`druzhe mcp`).
     mode: Mutex<&'static str>,
@@ -553,6 +554,7 @@ impl Service {
         // Steps are shown as they are audited, so a flow's recap always follows its steps.
         let (a, c) = (activity.clone(), conn.clone());
         audit.observe(move |e| a.step(e, ext_tab(&c)));
+        let overlay = p.config.chrome.overlay;
         let svc = Self {
             paths: p.paths,
             live_config: Arc::new(std::sync::RwLock::new(p.config.clone())),
@@ -576,7 +578,8 @@ impl Service {
             runs,
             activity,
             next_run: AtomicU64::new(1),
-            host_overlay: AtomicBool::new(false),
+            // Every mode draws the agent's cursor when `[chrome] overlay` is on, not only MCP.
+            host_overlay: AtomicBool::new(overlay),
             mode: Mutex::new("daemon"),
             dashboard_url: Mutex::default(),
             generation: Arc::default(),
@@ -3979,6 +3982,22 @@ mod tests {
         assert!(s.confirm_hub().is_none());
         let s = Service::open(paths, Config::default()).await.unwrap();
         assert!(s.confirm_hub().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_overlay_setting_applies_outside_mcp_too() {
+        let (_, _, paths) = svc("overlay", Decision::Deny).await;
+        let mut c = Config::default();
+        c.chrome.overlay = true;
+        assert!(
+            Service::open(paths.clone(), c)
+                .await
+                .unwrap()
+                .host_overlay()
+        );
+        let mut c = Config::default();
+        c.chrome.overlay = false;
+        assert!(!Service::open(paths, c).await.unwrap().host_overlay());
     }
 
     #[test]

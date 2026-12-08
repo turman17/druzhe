@@ -27,7 +27,16 @@ const COVER_JS: &str = r#"function(hit) {
     const cls = typeof el.className === 'string' && el.className.trim()
         ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
     const text = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-    return '<' + el.tagName.toLowerCase() + id + cls + '>' + (text ? ' "' + text + '"' : '');
+    // A toast, banner or bubble usually carries its own way out: name it.
+    let close = '';
+    const label = (b) => (b.getAttribute('aria-label') || b.getAttribute('title') || b.innerText || '').trim();
+    for (let n = el, d = 0; n && n.querySelectorAll && !close && d < 4; n = n.parentElement, d++) {
+        const b = [...n.querySelectorAll('button, [role=button], a')].find((b) =>
+            /^(close|dismiss|×|✕|✖|x|got it|no thanks|not now|accept|ok)\b|dismiss|close/i.test(label(b)));
+        if (b) close = label(b).replace(/\s+/g, ' ').slice(0, 40);
+    }
+    return '<' + el.tagName.toLowerCase() + id + cls + '>' + (text ? ' "' + text + '"' : '')
+        + (close ? '; it has a "' + close + '" button' : '');
 }"#;
 
 /// Jumps the finite animations of the node's document to their end, if `always` or the
@@ -227,6 +236,19 @@ pub async fn click(cdp: &dyn CdpTransport, frames: &Frames, node: &ResolvedNode)
             call(cdp, node, TWO_FRAMES_JS, json!([])).await?;
             call(cdp, node, FINISH_ANIMATIONS_JS, json!([{ "value": true }])).await?;
             call(cdp, node, TWO_FRAMES_JS, json!([])).await?;
+            clickable_point(cdp, frames, node).await?
+        }
+        // Something floating over it (a chat bubble, a sticky bar): from the middle of the
+        // window it is usually clear.
+        Err(Error::Refused(_)) => {
+            call(
+                cdp,
+                node,
+                "function() { this.scrollIntoView({block: 'center', inline: 'center'}); }",
+                json!([]),
+            )
+            .await?;
+            call(cdp, node, STABLE_JS, json!([])).await?;
             clickable_point(cdp, frames, node).await?
         }
         r => r?,
