@@ -4,15 +4,15 @@
 import { Approvals, indicator, type IconName, type Remember } from "./approvals";
 import { Attentions, notificationText } from "./attention";
 import { Connection, type ConnStatus } from "./connection";
-import { GROUP_TITLE, Router, errorMessage, type Browser, type Owner, type RouterState } from "./router";
+import { Router, isDruzheGroup, errorMessage, type Browser, type Owner, type RouterState } from "./router";
 import { Runs } from "./runs";
 import { NOT_LINKED, openSettings } from "./settings";
 import type { DaemonStatus, PopupState, UpdateInfo, UsableTab } from "./view";
 
 const browser: Browser = {
   async queryTabs() {
-    const [tabs, groups] = await Promise.all([chrome.tabs.query({}), chrome.tabGroups.query({ title: GROUP_TITLE })]);
-    const ours = new Set(groups.map((g) => g.id));
+    const [tabs, groups] = await Promise.all([chrome.tabs.query({}), chrome.tabGroups.query({})]);
+    const ours = new Set(groups.filter((g) => isDruzheGroup(g.title)).map((g) => g.id));
     return tabs
       .filter((t) => t.id !== undefined)
       .map((t) => ({ id: t.id!, url: t.url ?? "", title: t.title ?? "", active: t.active, group: ours.has(t.groupId) }));
@@ -30,7 +30,7 @@ const browser: Browser = {
     const t = await chrome.tabs.update(tabId, { active: true });
     if (t?.windowId !== undefined) await chrome.windows.update(t.windowId, { focused: true });
   },
-  queryGroups: (windowId) => chrome.tabGroups.query({ windowId }),
+  queryGroups: (windowId) => chrome.tabGroups.query(windowId === undefined ? {} : { windowId }),
   groupTab: (tabId, groupId) => chrome.tabs.group({ tabIds: tabId, ...(groupId !== undefined && { groupId }) }),
   async styleGroup(groupId, title, color) {
     await chrome.tabGroups.update(groupId, { title, color });

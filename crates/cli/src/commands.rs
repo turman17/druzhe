@@ -64,12 +64,26 @@ pub fn bare_command(stdin_tty: bool, no_ui: bool) -> Cmd {
 
 #[derive(Debug, Subcommand)]
 pub enum TabCmd {
-    /// Open a URL in a new agent-owned tab and make it current.
-    Open { url: String },
-    /// Make a tab current (attaching it if allowed) and bring it to the front.
+    /// Open a URL in an agent-owned tab and make it current: an idle Druzhe tab of the same
+    /// site, else a new one.
+    Open {
+        url: String,
+        /// Always open a new tab.
+        #[arg(long)]
+        new: bool,
+        /// Name the tab, to switch to it by name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Make a tab (id or name) current, attaching it if allowed, and bring it to the front.
     Switch { tab_id: String },
-    /// Close a tab the agent opened.
+    /// Close a tab (id or name) the agent opened.
     Close { tab_id: String },
+    /// Name a tab (id or name); no name clears it.
+    Rename {
+        tab_id: String,
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -487,12 +501,20 @@ impl Cmd {
             },
             Cmd::Tabs => Command::Tabs,
             Cmd::Tab { cmd } => match cmd {
-                TabCmd::Open { url } => Command::TabOpen { url: url.clone() },
+                TabCmd::Open { url, new, name } => Command::TabOpen {
+                    url: url.clone(),
+                    new: *new,
+                    name: name.clone(),
+                },
                 TabCmd::Switch { tab_id } => Command::TabSwitch {
                     tab_id: tab_id.clone(),
                 },
                 TabCmd::Close { tab_id } => Command::TabClose {
                     tab_id: tab_id.clone(),
+                },
+                TabCmd::Rename { tab_id, name } => Command::TabRename {
+                    tab_id: tab_id.clone(),
+                    name: name.clone(),
                 },
             },
             Cmd::Snapshot {
@@ -1228,7 +1250,24 @@ mod tests {
         assert_eq!(
             cmd(&["tab", "open", "https://a.test/"]),
             Command::TabOpen {
-                url: "https://a.test/".into()
+                url: "https://a.test/".into(),
+                new: false,
+                name: None,
+            }
+        );
+        assert_eq!(
+            cmd(&["tab", "open", "https://a.test/", "--new", "--name", "mail"]),
+            Command::TabOpen {
+                url: "https://a.test/".into(),
+                new: true,
+                name: Some("mail".into()),
+            }
+        );
+        assert_eq!(
+            cmd(&["tab", "rename", "7", "mail"]),
+            Command::TabRename {
+                tab_id: "7".into(),
+                name: Some("mail".into()),
             }
         );
         assert_eq!(

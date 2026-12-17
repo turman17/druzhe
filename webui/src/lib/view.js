@@ -192,7 +192,7 @@
     agents: ['agents'],
     sites: ['allowlist'],
     folders: ['upload_dirs'],
-    tabs: ['any_tab', 'background'],
+    tabs: ['any_tab', 'background', 'close_tabs_when_done'],
     usage: ['read_agent_logs'],
     updates: ['updates'],
     models: ['providers', 'tiers'],

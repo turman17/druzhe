@@ -23,6 +23,8 @@ pub struct FakeBrowser {
     pub captcha: std::sync::atomic::AtomicBool,
     /// Set: acts are held, and each sends one POST here that the hold must approve.
     pub sends_to: Mutex<Option<String>>,
+    /// The options of the last snapshot.
+    pub last_opts: Mutex<Option<SnapshotOpts>>,
 }
 
 impl FakeBrowser {
@@ -51,9 +53,13 @@ pub fn page_snapshot(url: &str) -> Snapshot {
 
 #[async_trait]
 impl Browser for FakeBrowser {
-    async fn snapshot(&self, _: &SnapshotOpts) -> Result<Snapshot> {
+    async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.last_opts) = Some(opts.clone());
         let mut s = page_snapshot(&lock(&self.url));
+        if opts.form {
+            s.text = "- button \"Next\" [ref=e1]\n- submit \"Submit\" [ref=e2]".into();
+        }
         if self.captcha.load(Ordering::SeqCst) {
             s.text.push_str("\n- iframe \"reCAPTCHA\" [ref=e3]");
         }

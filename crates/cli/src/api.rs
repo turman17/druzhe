@@ -39,17 +39,28 @@ pub enum Command {
         tab: Option<String>,
     },
     Tabs,
-    /// Opens `url` in a new agent-owned tab and makes it current.
+    /// Opens `url` in an agent-owned tab and makes it current: an idle Druzhe tab of the same
+    /// site, else (or with `new`) a new one.
     TabOpen {
         url: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
-    /// Makes a tab current (attaching it if allowed) and brings it to the front.
+    /// Makes a tab (id or name) current, attaching it if allowed, and brings it to the front.
     TabSwitch {
         tab_id: String,
     },
-    /// Closes a tab the agent opened.
+    /// Closes a tab (id or name) the agent opened.
     TabClose {
         tab_id: String,
+    },
+    /// Names a tab Druzhe uses (id or name); no `name` clears it.
+    TabRename {
+        tab_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     Snapshot {
         #[serde(default)]

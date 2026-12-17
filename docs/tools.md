@@ -27,11 +27,12 @@ or a folder to the upload folders. To watch a run that Claude drives, run
 | Tool | What it does |
 |---|---|
 | `tabs`, `attach` | List tabs; connect and pick a tab |
-| `tab_open`, `tab_switch`, `tab_close` | Work in Druzhe's own tabs; `tab_open` with `read: true` waits for the page and returns its text |
+| `tab_open`, `tab_switch`, `tab_close`, `tab_rename` | Work in Druzhe's own tabs; `tab_open` with `read: true` waits for the page and returns its text. `tab_open` reuses an idle Druzhe tab of the same site (`new: true` opens another) and takes a `name`; `tab_switch` takes a tab id or name. The tabs a task opened close when it ends (Settings › Tabs) |
 | `navigate`, `act`, `wait` | Act on snapshot refs (`e3`), CSS selectors or role/name locators; each `act` returns the page diff. `navigate` also takes `read: true` |
 | `batch` | Several acts in one call; stops at the first failure and returns the diff since the start |
 | `wait_for_user` | Hand a CAPTCHA or other human check to you, then continue when it's solved |
 | `snapshot` | Accessibility snapshot with refs; `diff: true` returns only what changed |
+| `form` | Every form field (or within `scope`): label, kind, required, value, options, state and ref |
 | `read` | Visible text of the page or of one element (`max_chars`) |
 | `flow_list`, `flow_run` | Saved flows; replay with zero LLM calls. A broken step comes back as `needs_heal` with a fresh snapshot |
 | `flow_heal` | Replace a broken step (checked against the flow version), saved as a new version |

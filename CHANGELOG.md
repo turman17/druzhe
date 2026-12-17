@@ -9,6 +9,12 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   open behind yours in its tab group and never come to the front, not when it opens, switches or
   clicks in them, so you keep working while it does. A check only you can pass (a captcha) still
   shows you its tab.
+- Settings › Tabs › "Close tabs when done" (`[chrome] close_tabs_when_done`, on by default): the
+  tabs an agent's task opened close when the task ends (it goes quiet or disconnects); your tabs
+  never do. `tab_open` reuses an idle Druzhe tab of the same site (`new: true` opens another).
+  Tabs can be named (`tab_open name=...`, `tab_rename`, `tab_switch` by name); names show in
+  `tabs`, the dashboard and, while Druzhe has one named tab, its Chrome tab group label.
+- MCP tool `form`: every form field with label, kind, required, value, options, state and ref.
 
 ### Fixed
 - Druzhe no longer gives up the moment a target is missing: it keeps looking for up to 5 seconds

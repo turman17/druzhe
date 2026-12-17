@@ -1205,7 +1205,7 @@ async fn a_linked_extension_shows_connected_with_its_tabs() {
     // Our own dashboard tab is never offered.
     assert_eq!(
         c["tabs"],
-        json!([{"id": "7", "url": "https://en.wikipedia.org/", "title": "W", "active": true, "owner": null}])
+        json!([{"id": "7", "url": "https://en.wikipedia.org/", "title": "W", "active": true, "owner": null, "name": null}])
     );
     let _link = ext.await.unwrap();
 }

@@ -183,7 +183,7 @@ test('Settings › Tabs: "Any tab" saves at once, and each tab in use can be tak
   const connection = fx('connection');
   const props = { api, live: { connection } };
   const out = render(S, 'Settings', props);
-  for (const s of ['[aria-label=Any tab]', `[aria-label=Close ${connection.tabs[0].title}]`, `[aria-label=Detach ${connection.tabs[1].title}]`, 'Other open tabs', connection.tabs[2].title]) {
+  for (const s of ['[aria-label=Any tab]', `[aria-label=Close ${connection.tabs[0].title}]`, `[aria-label=Detach ${connection.tabs[1].title}]`, 'Other open tabs', connection.tabs[2].title, 'apply · ']) {
     assert.ok(out.includes(s), `missing ${s}`);
   }
   const t = tree(S, 'Settings', props);
@@ -193,6 +193,10 @@ test('Settings › Tabs: "Any tab" saves at once, and each tab in use can be tak
   assert.equal(bg.props.checked, true, 'on by default');
   bg.props.onChange({ target: { checked: false } });
   assert.equal(JSON.stringify(saved[1]), '{"background":false}', 'only background is sent');
+  const close = find(t, (p) => p['aria-label'] === 'Close tabs when done');
+  assert.equal(close.props.checked, true, 'on by default');
+  close.props.onChange({ target: { checked: false } });
+  assert.equal(JSON.stringify(saved[2]), '{"close_tabs_when_done":false}', 'only close_tabs_when_done is sent');
   find(t, (p) => p['aria-label'] === `Detach ${connection.tabs[1].title}`).props.onClick();
   find(t, (p) => p['aria-label'] === `Close ${connection.tabs[0].title}`).props.onClick();
   assert.deepEqual(released, ['T2', 'T1']);

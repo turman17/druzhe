@@ -169,6 +169,9 @@ pub struct ChromeConfig {
     /// the front, not when it opens, switches or clicks in them. A check only the user can pass
     /// (a captcha) still brings its tab forward.
     pub background: bool,
+    /// The tabs an agent's task opened close when the task ends (it goes quiet or the agent
+    /// disconnects). Never the user's tabs.
+    pub close_tabs_when_done: bool,
 }
 
 impl Default for ChromeConfig {
@@ -179,6 +182,7 @@ impl Default for ChromeConfig {
             overlay: true,
             any_tab: false,
             background: true,
+            close_tabs_when_done: true,
         }
     }
 }
@@ -525,6 +529,16 @@ mod tests {
                 .any_tab
         );
         assert!(c.chrome.background, "out of the user's way by default");
+        assert!(
+            c.chrome.close_tabs_when_done,
+            "a task's tabs close by default"
+        );
+        assert!(
+            !Config::parse("[chrome]\nclose_tabs_when_done = false")
+                .unwrap()
+                .chrome
+                .close_tabs_when_done
+        );
         assert!(
             !Config::parse("[chrome]\nbackground = false")
                 .unwrap()

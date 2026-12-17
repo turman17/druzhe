@@ -554,7 +554,7 @@ impl Ui {
         };
         let tabs: Vec<Value> = tabs
             .iter()
-            .map(|t| json!({"id": t["id"], "url": t["url"], "title": t["title"], "active": t["active"], "owner": t["owner"]}))
+            .map(|t| json!({"id": t["id"], "url": t["url"], "title": t["title"], "active": t["active"], "owner": t["owner"], "name": t["name"]}))
             .collect();
         let chrome = (s["transport"] == "direct").then(
             || json!({"version": s["chrome"]["version"], "endpoint": s["chrome"]["endpoint"]}),
