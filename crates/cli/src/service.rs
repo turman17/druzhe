@@ -1404,6 +1404,12 @@ impl Service {
                 self.flow_save(&name, steps, url_patterns, vars, overwrite, version)
                     .await
             }
+            Command::FlowAutoSave {
+                name,
+                steps,
+                url_patterns,
+                vars,
+            } => self.flow_auto_save(&name, steps, url_patterns, vars).await,
             Command::FlowHeal {
                 name,
                 index,
@@ -1481,6 +1487,38 @@ impl Service {
             }
         };
         Ok(json!({"name": name, "version": version}))
+    }
+
+    /// Stores a host task as a new flow, unless a flow already does the same actions (typed
+    /// values are vars by now, so a repeat with other values is the same flow). Returns the
+    /// flow's name and version, or `duplicate`: the flow it repeats.
+    async fn flow_auto_save(
+        &self,
+        name: &str,
+        steps: Vec<Step>,
+        patterns: Vec<String>,
+        vars: Vec<String>,
+    ) -> Result<Value> {
+        let actions = |s: &[Step]| s.iter().map(|s| s.action.clone()).collect::<Vec<_>>();
+        let mine = actions(&steps);
+        if let Some(f) = self
+            .store
+            .list()
+            .await?
+            .into_iter()
+            .find(|f| actions(&f.steps) == mine)
+        {
+            return Ok(json!({"duplicate": f.name}));
+        }
+        let mut unique = name.to_string();
+        for n in 2.. {
+            if self.store.by_name(&unique).await?.is_none() {
+                break;
+            }
+            unique = format!("{name} ({n})");
+        }
+        self.flow_save(&unique, steps, patterns, vars, false, None)
+            .await
     }
 
     /// Replaces step `index` of flow `name` at `version`. A heal never drops the confirmation

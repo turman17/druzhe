@@ -36,7 +36,7 @@ or a folder to the upload folders. To watch a run that Claude drives, run
 | `read` | Visible text of the page or of one element (`max_chars`) |
 | `flow_list`, `flow_run` | Saved flows; replay with zero LLM calls. A broken step comes back as `needs_heal` with a fresh snapshot |
 | `flow_heal` | Replace a broken step (checked against the flow version), saved as a new version |
-| `flow_save` | Save the acts recorded in this session as a flow. Typed values named in `vars` become `%name%` placeholders. An existing name needs `overwrite: true` and its `version` |
+| `flow_save` | Save the acts recorded in this session as a flow. Typed values named in `vars` become `%name%` placeholders. An existing name needs `overwrite: true` and its `version`. Without it, a task whose last act succeeded is saved by itself once the agent is quiet for 45 s or exits (named `site: last click`, typed values as vars), unless a flow already does the same |
 | `record_start`, `record_stop` | Record the session as a GIF; `record_stop` returns its path |
 | `web_search`, `web_read` | Web search, and reading a URL as markdown without the browser, through fetchira |
 
