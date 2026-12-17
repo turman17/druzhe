@@ -8,6 +8,7 @@
 
 mod describe;
 mod form;
+mod forms;
 mod hold;
 mod keys;
 mod locate;
@@ -26,6 +27,7 @@ use crate::resolve::ResolvedNode;
 
 pub use describe::{describe_node, focused};
 pub use form::{check, fill, select, type_into, upload};
+pub(crate) use forms::snapshot as form_snapshot;
 pub use hold::{Held, Holding};
 pub use keys::{KeyCombo, press, type_text};
 pub use locate::{ContextCache, glob_match, locate_all, locate_unique};

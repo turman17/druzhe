@@ -703,7 +703,10 @@ impl CdpBrowser {
 impl Browser for CdpBrowser {
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
         let mut st = self.state.lock().await;
-        self.frames(&mut st);
+        let frames = self.frames(&mut st);
+        if opts.form {
+            return act::form_snapshot(self.cdp.as_ref(), &frames, &mut st.page, opts).await;
+        }
         st.page.snapshot(opts).await
     }
 

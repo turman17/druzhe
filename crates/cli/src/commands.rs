@@ -170,6 +170,12 @@ pub enum Cmd {
     },
     /// Visible text of the page, or of a ref / CSS selector.
     Read { target: Option<String> },
+    /// Form fields with `@eN` refs: label, kind, required, value, options, checked state.
+    Form {
+        /// CSS selector to scope to, e.g. a `<form>`.
+        #[arg(short, long)]
+        selector: Option<String>,
+    },
     /// Saved flows.
     Flow {
         #[command(subcommand)]
@@ -500,6 +506,14 @@ impl Cmd {
                     compact: *compact,
                     scope: selector.clone(),
                     depth: *depth,
+                    form: false,
+                },
+            },
+            Cmd::Form { selector } => Command::Snapshot {
+                opts: SnapshotOpts {
+                    form: true,
+                    scope: selector.clone(),
+                    ..SnapshotOpts::default()
                 },
             },
             Cmd::Act { allow, verb } => Command::Act {
@@ -622,7 +636,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
     let mut client = Client::connect_or_spawn(&paths).await?;
     let reveals = matches!(&api_cmd, Command::Act { step, .. } if reveals(step));
     let resp = client.call(api_cmd).await?;
-    if let (Cmd::Snapshot { .. }, Some(d)) = (&cmd, resp.data.as_ref()) {
+    // A form listing gives refs too.
+    if let (Cmd::Snapshot { .. } | Cmd::Form { .. }, Some(d)) = (&cmd, resp.data.as_ref()) {
         remember_snapshot(
             &paths,
             d,
@@ -936,7 +951,7 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
     }
     let d = ok_data(resp)?;
     match cmd {
-        Cmd::Snapshot { .. } | Cmd::Read { .. } => {
+        Cmd::Snapshot { .. } | Cmd::Form { .. } | Cmd::Read { .. } => {
             if let Some(h) = d["hint"].as_str() {
                 eprintln!("warning: {h}");
             }
@@ -1175,7 +1190,22 @@ mod tests {
                     interactive: true,
                     compact: false,
                     scope: Some("form".into()),
-                    depth: Some(3)
+                    depth: Some(3),
+                    form: false,
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn form_is_a_form_snapshot() {
+        assert_eq!(
+            cmd(&["form", "-s", "#apply"]),
+            Command::Snapshot {
+                opts: SnapshotOpts {
+                    form: true,
+                    scope: Some("#apply".into()),
+                    ..SnapshotOpts::default()
                 }
             }
         );

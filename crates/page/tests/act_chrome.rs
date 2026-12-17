@@ -1084,3 +1084,91 @@ async fn describe_follows_focus_into_frames() {
         .expect("an out-of-process frame reports its own origin");
     assert_ne!(other, e.base);
 }
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn form_lists_every_field_kind() {
+    let e = open().await;
+    e.go("fields.html").await;
+    let form = |scope: Option<&str>| SnapshotOpts {
+        form: true,
+        scope: scope.map(String::from),
+        ..Default::default()
+    };
+    let s = e.b.snapshot(&form(Some("#apply"))).await.unwrap();
+    // Refs differ by run; the rest is the listing.
+    let text: String = s
+        .text
+        .lines()
+        .map(|l| match l.split_once(" [ref=e") {
+            Some((a, b)) => format!("{a} [ref]{}\n", &b[b.find(']').unwrap() + 1..]),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    assert_eq!(
+        text,
+        r#"- text "Full name" [ref] required: Ada
+- text "Email" [ref] type=email required
+- text "Password" [ref] type=password: (set, hidden)
+- text "Cover note" [ref] type=textarea: Hello
+- select "Country" [ref]: France
+  options: "Choose", "Spain", "France" (selected)
+- radio group "Size" required:
+  - radio "Small" [ref] unchecked
+  - radio "Large" [ref] checked
+- checkbox group "Toppings":
+  - checkbox "Cheese" [ref] checked
+  - checkbox "Ham" [ref] unchecked
+- checkbox "I agree" [ref] unchecked
+- combobox "City" [ref] expanded=true: Ma
+  options: "Madrid" (selected), "Malaga"
+- combobox "Browser" [ref]
+  options: "Chrome", "Firefox"
+- file "Resume" [css=#cv] accept=.pdf
+- switch "Notify me" [ref] checked
+- toggle "Bold" [ref] not pressed
+"#
+    );
+    // Its refs act: the email, and the hidden "Ham" checkbox through its label.
+    let r = |name: &str| {
+        let line = s.text.lines().find(|l| l.contains(name)).unwrap();
+        let id = line
+            .split("[ref=e")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
+        Target::Ref(bagent_core::Ref(id.parse().unwrap()))
+    };
+    e.act(Action::Fill {
+        target: r("\"Email\""),
+        value: "ada@example.com".into(),
+    })
+    .await
+    .unwrap();
+    e.act(Action::Click {
+        target: r("\"Ham\""),
+    })
+    .await
+    .unwrap();
+    let s = e.b.snapshot(&form(Some("#apply"))).await.unwrap();
+    assert!(s.text.contains("required: ada@example.com"), "{}", s.text);
+    assert!(s.text.contains(r#"checkbox "Ham" [ref="#), "{}", s.text);
+    assert!(
+        !s.text.contains(r#"Ham" [ref=e14] unchecked"#)
+            && s.text
+                .lines()
+                .any(|l| l.contains("\"Ham\"") && l.ends_with(" checked")),
+        "{}",
+        s.text
+    );
+    // The whole page has the field outside the form too; a missing scope is an error.
+    let all = e.b.snapshot(&form(None)).await.unwrap();
+    assert!(
+        all.text.starts_with("- text \"Outside the form\""),
+        "{}",
+        all.text
+    );
+    assert!(e.b.snapshot(&form(Some("#nope"))).await.is_err());
+}

@@ -667,6 +667,7 @@ impl Mcp {
             compact: false,
             scope: a.scope,
             depth: a.depth,
+            ..SnapshotOpts::default()
         };
         let (s, _, prev) = self.see(&opts).await?;
         let body = match prev.filter(|p| a.diff && p.url == s.url) {
