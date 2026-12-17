@@ -34,10 +34,16 @@ struct Inner {
     next_id: AtomicU64,
     /// Questions waiting for an answer, by id.
     open: Mutex<HashMap<u64, Open>>,
-    subscribers: Mutex<Vec<mpsc::UnboundedSender<Ticket>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
     popup: Mutex<Option<Arc<ExtRelay>>>,
     /// Where each human answer's delay is appended, for the dashboard's median.
     answers: Mutex<Option<PathBuf>>,
+}
+
+/// Where tickets go, and which questions it takes.
+struct Subscriber {
+    tx: mpsc::UnboundedSender<Ticket>,
+    wants: Box<dyn Fn(&ConfirmRequest) -> bool + Send + Sync>,
 }
 
 struct Open {
@@ -107,8 +113,20 @@ impl ConfirmHub {
 
     /// Every question from now on arrives here until the receiver is dropped.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<Ticket> {
+        self.subscribe_where(|_| true)
+    }
+
+    /// [`Self::subscribe`] to the questions `wants` takes only; the others never count it as
+    /// someone who can answer.
+    pub fn subscribe_where(
+        &self,
+        wants: impl Fn(&ConfirmRequest) -> bool + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<Ticket> {
         let (tx, rx) = mpsc::unbounded_channel();
-        lock(&self.inner.subscribers).push(tx);
+        lock(&self.inner.subscribers).push(Subscriber {
+            tx,
+            wants: Box::new(wants),
+        });
         rx
     }
 
@@ -206,6 +224,9 @@ impl Confirm for ConfirmHub {
 
         let mut listeners = false;
         lock(&hub.subscribers).retain(|s| {
+            if !(s.wants)(req) {
+                return !s.tx.is_closed();
+            }
             let t = Ticket {
                 id,
                 req: req.clone(),
@@ -213,7 +234,7 @@ impl Confirm for ConfirmHub {
                 done: done.clone(),
                 hub: Arc::downgrade(&self.inner),
             };
-            let up = s.send(t).is_ok();
+            let up = s.tx.send(t).is_ok();
             listeners |= up;
             up
         });
@@ -493,6 +514,17 @@ mod tests {
     async fn with_nobody_listening_the_dialog_still_asks() {
         let h = hub(vec![Arc::new(Always(Decision::Approve))]);
         assert_eq!(ask(&h).await.unwrap(), Decision::Approve);
+    }
+
+    #[tokio::test]
+    async fn a_listener_for_other_questions_does_not_hold_off_the_dialog() {
+        // Another agent's session listens only for its own questions: this one goes to the
+        // dialog at once instead of waiting for an answer that never comes.
+        let h = hub(vec![Arc::new(Always(Decision::Approve))]);
+        let mut other = h.subscribe_where(|r| r.task_id == "act:mcp-s9-1");
+        let asked = tokio::time::timeout(Duration::from_secs(1), ask(&h));
+        assert_eq!(asked.await.unwrap().unwrap(), Decision::Approve);
+        assert!(other.try_recv().is_err(), "not its question");
     }
 
     #[tokio::test]

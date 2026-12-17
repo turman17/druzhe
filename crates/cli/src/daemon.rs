@@ -6,8 +6,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,6 +24,7 @@ use serde_json::json;
 use crate::api::{Command, Request, Response};
 use crate::config::{Config, Paths};
 use crate::confirm::Ticket;
+use crate::lock;
 use crate::service::Service;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,8 +98,62 @@ pub async fn serve(listener: UnixListener, svc: Arc<Service>, idle: Duration) ->
     r
 }
 
+/// Who gets in: requests in flight and sessions are admitted, and a newer version's
+/// replacement granted, under one lock, so nothing is admitted once the daemon is going.
+#[derive(Default)]
+struct Gate(Mutex<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    inflight: usize,
+    /// A replacement was granted: the daemon is going, nothing new gets in.
+    closing: bool,
+}
+
+const CLOSING: &str = "this Druzhe daemon is stopping for another version; try again";
+
+impl Gate {
+    /// Admits a request; it counts as in flight until the guard drops.
+    fn enter(&self) -> Result<Admitted<'_>> {
+        let mut g = lock(&self.0);
+        if g.closing {
+            bail!(CLOSING);
+        }
+        g.inflight += 1;
+        Ok(Admitted(self))
+    }
+
+    /// Admits a session, registering it with `svc`; returns its tag.
+    fn open_session(&self, svc: &Service) -> Result<String> {
+        let g = lock(&self.0);
+        if g.closing {
+            bail!(CLOSING);
+        }
+        Ok(svc.session_opened())
+    }
+
+    /// Grants a replacement when no session and no request is in: from then on none is.
+    fn replace(&self, svc: &Service) -> bool {
+        let mut g = lock(&self.0);
+        g.closing = svc.sessions() == 0 && g.inflight == 0;
+        g.closing
+    }
+
+    fn idle(&self) -> bool {
+        lock(&self.0).inflight == 0
+    }
+}
+
+struct Admitted<'a>(&'a Gate);
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.0).inflight -= 1;
+    }
+}
+
 async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> Result<()> {
-    let inflight = Arc::new(AtomicUsize::new(0));
+    let inflight = Arc::new(Gate::default());
     let mut tick = tokio::time::interval(idle.min(Duration::from_secs(30)));
     loop {
         tokio::select! {
@@ -116,7 +170,7 @@ async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> R
             _ = tick.tick() => {
                 // A scheduled flow needs the daemon up, and so does a dashboard the
                 // extension's gear opened in a plain daemon.
-                if inflight.load(Ordering::SeqCst) == 0
+                if inflight.idle()
                     && svc.sessions() == 0
                     && svc.idle_for() >= idle
                     && !svc.has_schedules()
@@ -130,11 +184,7 @@ async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> R
     }
 }
 
-async fn handle_conn(
-    stream: UnixStream,
-    svc: Arc<Service>,
-    inflight: Arc<AtomicUsize>,
-) -> Result<()> {
+async fn handle_conn(stream: UnixStream, svc: Arc<Service>, inflight: Arc<Gate>) -> Result<()> {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Some(line) = lines.next_line().await? {
@@ -172,12 +222,10 @@ async fn handle_conn(
                 Ok(data) => Response::ok(id, data),
                 Err(e) => Response::err(id, format!("{e:#}")),
             },
-            Ok(req) => {
-                inflight.fetch_add(1, Ordering::SeqCst);
-                let resp = handle_streaming(&svc, req, &mut w).await;
-                inflight.fetch_sub(1, Ordering::SeqCst);
-                resp?
-            }
+            Ok(req) => match inflight.enter() {
+                Ok(_admitted) => handle_streaming(&svc, req, &mut w).await?,
+                Err(e) => Response::err(req.id, e.to_string()),
+            },
             Err(e) => {
                 let id = serde_json::from_str::<serde_json::Value>(&line)
                     .ok()
@@ -197,7 +245,7 @@ async fn handle_conn(
 async fn session(
     (mut lines, mut w): (tokio::io::Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf),
     svc: &Arc<Service>,
-    inflight: &AtomicUsize,
+    gate: &Gate,
     id: String,
     version: &str,
     client: Option<&str>,
@@ -205,7 +253,7 @@ async fn session(
     let ours = crate::updates::CURRENT;
     if version != ours {
         // Never pull Chrome from under another agent, or from a request in flight.
-        if svc.sessions() == 0 && inflight.load(Ordering::SeqCst) == 0 {
+        if gate.replace(svc) {
             tracing::info!("replaced by a Druzhe {version} session");
             write_line(&mut w, &Response::ok(id, json!({"replace": true}))).await?;
             svc.request_shutdown();
@@ -214,9 +262,17 @@ async fn session(
         let msg = version_conflict(ours, svc.sessions(), version);
         return write_line(&mut w, &Response::err(id, msg)).await;
     }
-    let mut tickets = svc.confirm_hub().map(|h| h.subscribe());
-    let tag = svc.session_opened();
+    let tag = match gate.open_session(svc) {
+        Ok(tag) => tag,
+        Err(e) => return write_line(&mut w, &Response::err(id, e.to_string())).await,
+    };
     let _closed = Closed(svc, &tag);
+    // Only this session's questions: another's never counts it as someone to ask.
+    let mut tickets = svc.confirm_hub().map(|h| {
+        let tag = tag.clone();
+        h.subscribe_where(move |req| session_asks(req, &tag))
+    });
+    let mut task_ends = svc.task_ends();
     tracing::info!(client, session = %tag, "session opened");
     let hello = json!({
         "session": tag,
@@ -231,9 +287,6 @@ async fn session(
     loop {
         tokio::select! {
             Some(t) = async { tickets.as_mut()?.recv().await } => {
-                if !session_asks(&t.req, &tag) {
-                    continue;
-                }
                 let ended = ended.clone();
                 let gone = t.withdrawn();
                 let n = t.id;
@@ -246,6 +299,11 @@ async fn session(
                 }});
                 write_line(&mut w, &json!({"id": id, "event": event})).await?;
                 asked.insert(t.id, t);
+            }
+            done = task_ends.recv() => {
+                if matches!(&done, Ok(t) if *t == tag) {
+                    write_line(&mut w, &json!({"id": id, "event": {"task_ended": true}})).await?;
+                }
             }
             Some(n) = withdrawn.recv() => {
                 if asked.remove(&n).is_some() {
@@ -466,6 +524,7 @@ mod tests {
     use bagent_core::Decision;
     use bagent_flow::FlowStore;
     use bagent_guard::{AuditLog, Vault};
+    use std::sync::atomic::AtomicUsize;
 
     async fn service(paths: &Paths) -> Arc<Service> {
         let s = Service::from_parts(Parts {

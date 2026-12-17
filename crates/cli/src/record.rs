@@ -37,7 +37,19 @@ pub type PageTarget = (Arc<dyn CdpTransport>, Option<String>);
 #[async_trait]
 pub trait Source: Send + Sync {
     async fn target(&self) -> Option<PageTarget>;
+
+    /// [`Self::target`] with the id of its tab, which tags its frames for recordings pinned
+    /// to a tab. `None`: the source does not know it.
+    async fn cast(&self) -> Option<(PageTarget, Option<String>)> {
+        self.target().await.map(|t| (t, None))
+    }
 }
+
+/// A frame and the tab it came from.
+type Tagged = (Frame, Option<String>);
+
+/// The newest frame, when it arrived (unix ms), and its tab.
+type Latest = Arc<Mutex<Option<(Frame, u64, Option<String>)>>>;
 
 pub fn recordings_dir(paths: &Paths) -> PathBuf {
     paths.data_dir.join("recordings")
@@ -67,8 +79,9 @@ pub struct Live {
     src: Arc<dyn Source>,
     dir: PathBuf,
     tx: broadcast::Sender<Frame>,
-    /// The newest frame and when it arrived (unix ms).
-    latest: Arc<Mutex<Option<(Frame, u64)>>>,
+    /// The same frames tagged with their tab, for recordings.
+    tagged: broadcast::Sender<Tagged>,
+    latest: Latest,
     users: Mutex<Users>,
     /// Held by a driver for its whole life, so a new one starts only after the old one stopped
     /// its screencast.
@@ -100,6 +113,7 @@ impl Live {
             src,
             dir,
             tx: broadcast::channel(FRAME_BUFFER).0,
+            tagged: broadcast::channel(FRAME_BUFFER).0,
             latest: Arc::default(),
             users: Mutex::new(Users {
                 count: 0,
@@ -123,7 +137,7 @@ impl Live {
             u.stop = Some(stop);
             tokio::spawn(drive(
                 self.src.clone(),
-                self.tx.clone(),
+                (self.tx.clone(), self.tagged.clone()),
                 self.latest.clone(),
                 self.cast.clone(),
                 stopped,
@@ -137,20 +151,30 @@ impl Live {
 
     /// The newest frame and when it arrived (unix ms); kept after the screencast stops.
     pub fn latest(&self) -> Option<(Frame, u64)> {
-        lock(&self.latest).clone()
+        lock(&self.latest).clone().map(|(f, at, _)| (f, at))
     }
 
     /// Starts recording run `run_id` to `<dir>/<run_id>.gif`. Recording stops at `stop` or
     /// after `RECORD_MAX`.
     pub fn record(self: &Arc<Self>, run_id: &str) -> Result<Recording> {
+        self.record_tab(run_id, None)
+    }
+
+    /// [`Self::record`] of tab `tab` only: frames of any other tab the screencast follows
+    /// meanwhile are left out. `None`: every frame.
+    pub fn record_tab(self: &Arc<Self>, run_id: &str, tab: Option<String>) -> Result<Recording> {
         let path = recording_path(&self.dir, run_id)?;
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("create {}", self.dir.display()))?;
+        let frames = self.tagged.subscribe();
         let viewer = self.subscribe();
         // A page that is already still sends no new frame, so start from the newest one.
-        let seed = self.latest().map(|(f, _)| f);
+        let seed = lock(&self.latest)
+            .clone()
+            .filter(|(_, _, t)| tab.is_none() || *t == tab)
+            .map(|(f, _, _)| f);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(record(viewer, seed, stopped, path.clone()));
+        let task = tokio::spawn(record(viewer, (frames, tab), seed, stopped, path.clone()));
         Ok(Recording {
             path,
             stop: Some(stop),
@@ -161,44 +185,73 @@ impl Live {
 
 async fn drive(
     src: Arc<dyn Source>,
-    tx: broadcast::Sender<Frame>,
-    latest: Arc<Mutex<Option<(Frame, u64)>>>,
+    (tx, tagged): (broadcast::Sender<Frame>, broadcast::Sender<Tagged>),
+    latest: Latest,
     cast: Arc<tokio::sync::Mutex<()>>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     let _held = cast.lock_owned().await;
-    let mut frames = tx.subscribe();
     let mut tick = tokio::time::interval(FOLLOW);
-    let mut cur: Option<(usize, Option<String>, Screencast)> = None;
+    type Key = (usize, Option<String>, Option<String>);
+    let mut cur: Option<(Key, Screencast, JoinHandle<()>)> = None;
     loop {
         tokio::select! {
             _ = &mut stopped => break,
             _ = tick.tick() => {
-                let t = src.target().await;
-                let key = t.as_ref().map(|(cdp, s)| (Arc::as_ptr(cdp) as *const () as usize, s.clone()));
-                if cur.as_ref().map(|(p, s, _)| (*p, s.clone())) == key {
+                let t = src.cast().await;
+                let key = t.as_ref().map(|((cdp, s), tab)| {
+                    (Arc::as_ptr(cdp) as *const () as usize, s.clone(), tab.clone())
+                });
+                if cur.as_ref().map(|(k, _, _)| k.clone()) == key {
                     continue;
                 }
-                if let Some((_, _, old)) = cur.take() {
+                if let Some((_, old, fwd)) = cur.take() {
                     old.stop().await;
+                    fwd.abort();
                 }
-                let (Some((cdp, session)), Some((ptr, _))) = (t, key) else {
+                let (Some(((cdp, session), tab)), Some(key)) = (t, key) else {
                     continue;
                 };
-                match Screencast::start(cdp, session.clone(), ScreencastOpts::default(), tx.clone()).await {
-                    Ok(s) => cur = Some((ptr, session, s)),
+                // Each cast has its own channel, so every frame is tagged with its own tab.
+                let own = broadcast::channel(FRAME_BUFFER).0;
+                match Screencast::start(cdp, session, ScreencastOpts::default(), own.clone()).await {
+                    Ok(s) => {
+                        let fwd = tokio::spawn(forward(
+                            own.subscribe(),
+                            tab,
+                            (tx.clone(), tagged.clone()),
+                            latest.clone(),
+                        ));
+                        cur = Some((key, s, fwd));
+                    }
                     Err(e) => tracing::debug!("screencast start failed, retrying: {e}"),
                 }
             }
-            r = frames.recv() => match r {
-                Ok(f) => *lock(&latest) = Some((f, now_ms())),
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
         }
     }
-    if let Some((_, _, s)) = cur {
+    if let Some((_, s, fwd)) = cur {
         s.stop().await;
+        fwd.abort();
+    }
+}
+
+/// Hands one cast's frames on to the viewers, and to recordings tagged with its `tab`.
+async fn forward(
+    mut frames: broadcast::Receiver<Frame>,
+    tab: Option<String>,
+    (tx, tagged): (broadcast::Sender<Frame>, broadcast::Sender<Tagged>),
+    latest: Latest,
+) {
+    loop {
+        match frames.recv().await {
+            Ok(f) => {
+                *lock(&latest) = Some((f.clone(), now_ms(), tab.clone()));
+                let _ = tx.send(f.clone());
+                let _ = tagged.send((f, tab.clone()));
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
     }
 }
 
@@ -235,7 +288,8 @@ impl Drop for Recording {
 /// Samples the newest frame `RECORD_FPS` times a second, so the GIF ends on the page's last
 /// state rather than the last sampled one.
 async fn record(
-    mut viewer: Viewer,
+    viewer: Viewer,
+    (mut frames, pin): (broadcast::Receiver<Tagged>, Option<String>),
     seed: Option<Frame>,
     mut stopped: oneshot::Receiver<()>,
     path: PathBuf,
@@ -255,17 +309,18 @@ async fn record(
                     let _ = tx.send((f, Instant::now()));
                 }
             }
-            r = viewer.frames.recv() => match r {
-                Ok(f) => newest = Some(f),
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+            r = frames.recv() => match r {
+                Ok((f, tab)) if pin.is_none() || tab == pin => newest = Some(f),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
         }
     }
     // Frames already delivered show the page's final state.
     loop {
-        match viewer.frames.try_recv() {
-            Ok(f) => newest = Some(f),
+        match frames.try_recv() {
+            Ok((f, tab)) if pin.is_none() || tab == pin => newest = Some(f),
+            Ok(_) => {}
             Err(broadcast::error::TryRecvError::Lagged(_)) => {}
             Err(_) => break,
         }
@@ -419,6 +474,8 @@ pub(crate) mod fake {
 
     pub struct Tab {
         pub target: Mutex<Option<PageTarget>>,
+        /// The tab id `cast` reports with the target.
+        pub id: Mutex<Option<String>>,
         pub asked: AtomicUsize,
     }
 
@@ -427,6 +484,11 @@ pub(crate) mod fake {
         async fn target(&self) -> Option<PageTarget> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             lock(&self.target).clone()
+        }
+
+        async fn cast(&self) -> Option<(PageTarget, Option<String>)> {
+            let id = lock(&self.id).clone();
+            self.target().await.map(|t| (t, id))
         }
     }
 
@@ -445,6 +507,7 @@ pub(crate) mod fake {
                 cdp.clone() as Arc<dyn CdpTransport>,
                 Some("S".into()),
             ))),
+            id: Mutex::default(),
             asked: AtomicUsize::new(0),
         });
         let live = Live::new(tab.clone(), dir.to_path_buf());
@@ -562,6 +625,35 @@ mod tests {
         }
         assert_eq!(n, 3);
         until(|| cdp.count("Page.stopScreencast") == 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_recording_pinned_to_a_tab_keeps_only_that_tabs_frames() {
+        let dir = tmp("pinned");
+        let (cdp, tab, live) = setup(&dir);
+        *lock(&tab.id) = Some("B".into());
+        let mine = live.record_tab("mine", Some("A".into())).unwrap();
+        until(|| cdp.count("Page.startScreencast") == 1).await;
+        cdp.frame(1, &jpeg(16, 16, 10));
+        until(|| live.latest().is_some()).await;
+        // Tab B's frame is neither recorded nor the first frame of a later recording of A.
+        let later = live.record_tab("later", Some("A".into())).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let e = later.stop().await.unwrap_err();
+        assert!(e.to_string().contains("no frames"), "{e}");
+        *lock(&tab.id) = Some("A".into());
+        until(|| cdp.count("Page.startScreencast") == 2).await;
+        cdp.frame(2, &jpeg(16, 16, 200));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let path = mine.stop().await.unwrap();
+        let mut d = gif::DecodeOptions::new()
+            .read_info(File::open(&path).unwrap())
+            .unwrap();
+        let mut n = 0;
+        while d.read_next_frame().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 1, "only tab A's frame");
     }
 
     #[tokio::test]

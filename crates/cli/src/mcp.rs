@@ -12,9 +12,9 @@
 //! saved as a flow by itself, unless a flow already does the same.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{
@@ -155,10 +155,6 @@ pub struct Mcp {
     client: Arc<OnceLock<String>>,
     /// The first tool result of the session carried the update note (if there was one).
     noted: Arc<AtomicBool>,
-    /// Tool calls running now, and when the last one ended: the host is quiet when none runs
-    /// for `[daemon] task_idle_secs`.
-    busy: Arc<AtomicUsize>,
-    last_call: Arc<Mutex<Instant>>,
     /// What the last automatic save did, for the next tool result.
     saved: Arc<Mutex<Option<String>>>,
     tool_router: ToolRouter<Self>,
@@ -466,8 +462,6 @@ impl Mcp {
             call_session: format!("{}-{}", std::process::id(), crate::now_ms()).into(),
             client: Arc::default(),
             noted: Arc::default(),
-            busy: Arc::default(),
-            last_call: Arc::new(Mutex::new(Instant::now())),
             saved: Arc::default(),
             tool_router: Self::tool_router(),
         }
@@ -487,7 +481,6 @@ impl Mcp {
     ) -> Result<String, String> {
         let ts_ms = crate::now_ms();
         let started = std::time::Instant::now();
-        self.busy.fetch_add(1, Ordering::SeqCst);
         let agent = crate::overview::agent_id(self.client.get().map(String::as_str));
         // The user's Permissions as saved now (the dashboard writes them to the config).
         let r = match Config::load(&self.paths.config_file()) {
@@ -512,8 +505,6 @@ impl Mcp {
         if let Err(e) = crate::overview::append(&self.paths.calls_log(), &line) {
             tracing::warn!("call line not written: {e:#}");
         }
-        *lock(&self.last_call) = Instant::now();
-        self.busy.fetch_sub(1, Ordering::SeqCst);
         // A task saved while the host was quiet is said once, with the next result.
         let r = match (r, lock(&self.saved).take()) {
             (Ok(text), Some(note)) => Ok(format!("{note}\n\n{text}")),
@@ -677,11 +668,13 @@ impl Mcp {
             })
             .await?;
         self.forget_page();
+        // Closed by name: the daemon says which tab id that was.
+        let id = v["closed"].as_str().unwrap_or(&tab_id);
         {
             let mut s = lock(&self.session);
             // A flow never starts by closing a tab.
             if !s.steps.is_empty()
-                && let Some(action) = s.closed(&tab_id)
+                && let Some(action) = s.closed(id)
             {
                 s.steps.push(Step {
                     action,
@@ -834,15 +827,13 @@ impl Mcp {
                     let line = out.lines().next().unwrap_or("ok");
                     msg.push_str(&format!("{}: {line}\n", i + 1));
                 }
-                // The steps before it did run: say so, with the page as it is now.
-                Err(e) if i > 0 => {
-                    msg.push_str(&format!(
-                        "{}: failed: {e:#}; it and the {} after it did not run\n",
-                        i + 1,
-                        total - i - 1
-                    ));
-                    break;
-                }
+                // An error, never a success: the steps before it did run (say which), and
+                // its own error says whether it did (`may_have_run`, a held click).
+                Err(e) if i > 0 => bail!(
+                    "{msg}{}: failed: {e:#}\nthe {} step(s) after it did not run",
+                    i + 1,
+                    total - i - 1
+                ),
                 Err(e) => return Err(e),
             }
         }
@@ -997,7 +988,7 @@ impl Mcp {
             bail!("nothing recorded yet: act or navigate first");
         }
         let (steps, first_url) = replayable(start, steps);
-        let steps = template(&steps, &a.vars);
+        let steps = template_steps(&steps, &a.vars)?;
         let patterns = a
             .url_patterns
             .unwrap_or_else(|| vec![template(&url_pattern(&first_url), &a.vars)]);
@@ -1043,9 +1034,22 @@ impl Mcp {
         }
         let (start, steps) = (done.start, done.steps);
         let (steps, first_url) = replayable(start, steps);
-        let typed = typed_vars(&steps);
+        // A token or password in a page address would be kept in the flow database.
+        if steps.iter().any(|s| {
+            matches!(&s.action, Action::Navigate { url } | Action::OpenTab { url, .. }
+                if sensitive_url(url))
+        }) {
+            tracing::info!("task not saved as a flow: a page address in it holds credentials");
+            return;
+        }
         let name = task_name(&first_url, &steps);
-        let steps = template(&steps, &typed);
+        let (steps, typed) = match persisted(&steps) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("task not saved as a flow: {e:#}");
+                return;
+            }
+        };
         let vars = vars_used(&steps, &typed);
         let n = steps.len();
         let saved: Result<Value> = self
@@ -1074,9 +1078,11 @@ impl Mcp {
         *lock(&self.saved) = Some(note);
     }
 
-    /// Ends the task when no tool call has run for `idle`, as the daemon does for its tabs.
-    async fn end_quiet_task(&self, idle: Duration) {
-        if self.busy.load(Ordering::SeqCst) == 0 && lock(&self.last_call).elapsed() >= idle {
+    /// Saves each task the daemon ends (`[daemon] task_idle_secs` quiet, when its tabs close
+    /// too), so the flow and the tabs go by the same clock.
+    async fn save_ended_tasks(&self) {
+        loop {
+            self.remote.task_ended().await;
             self.auto_save().await;
         }
     }
@@ -1493,38 +1499,201 @@ fn field_name(a: &Action) -> Option<String> {
     }
 }
 
-/// The values typed in `steps`, each a var named after its field (`search`, `email_2`).
-/// Profile placeholders and one-letter values stay as they are.
+/// Whether `v` is exactly one profile placeholder, which a flow keeps as it is.
+fn is_placeholder(v: &str) -> bool {
+    v.starts_with("{{profile.") && v.ends_with("}}") && v.matches("{{").count() == 1
+}
+
+/// The values the host typed, selected or uploaded in `steps`, each a var named after its
+/// field (`search`, `email_2`); a value used twice is one var. Profile placeholders stay.
 fn typed_vars(steps: &[Step]) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     for step in steps {
-        let (Action::Fill { value: v, .. } | Action::Type { text: v, .. }) = &step.action else {
-            continue;
+        let values: Vec<&String> = match &step.action {
+            Action::Fill { value, .. } => vec![value],
+            Action::Type { text, .. } => vec![text],
+            Action::Select { values, .. } => values.iter().collect(),
+            Action::Upload { paths, .. } => paths.iter().collect(),
+            _ => continue,
         };
-        if v.chars().count() < 2 || v.contains("{{") || vars.values().any(|x| x == v) {
-            continue;
-        }
-        let slug: String = field_name(&step.action)
-            .unwrap_or_default()
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect::<Vec<_>>()
-            .join("_")
-            .chars()
-            .take(30)
-            .collect();
-        let base = if slug.is_empty() { "text".into() } else { slug };
-        let mut name = base.clone();
-        for n in 2.. {
-            if !vars.contains_key(&name) {
-                break;
+        for v in values {
+            if v.is_empty() || is_placeholder(v) || vars.values().any(|x| x == v) {
+                continue;
             }
-            name = format!("{base}_{n}");
+            let slug: String = field_name(&step.action)
+                .unwrap_or_default()
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join("_")
+                .chars()
+                .take(30)
+                .collect();
+            let base = if slug.is_empty() { "text".into() } else { slug };
+            let mut name = base.clone();
+            for n in 2.. {
+                if !vars.contains_key(&name) {
+                    break;
+                }
+                name = format!("{base}_{n}");
+            }
+            vars.insert(name, v.clone());
         }
-        vars.insert(name, v.clone());
     }
     vars
+}
+
+/// What an automatically saved task keeps of the values it used: each value the host typed,
+/// selected or uploaded becomes a var where it is the field's value (whatever its length),
+/// and where it shows elsewhere (a postcondition, the next page's address, URL-encoded).
+/// Returns the steps and the vars.
+fn persisted(steps: &[Step]) -> Result<(Vec<Step>, BTreeMap<String, String>)> {
+    let vars = typed_vars(steps);
+    let marked = |v: &mut String| {
+        if let Some(i) = vars.values().position(|x| x == v) {
+            *v = mark(i);
+        }
+    };
+    let steps: Vec<Step> = steps
+        .iter()
+        .cloned()
+        .map(|mut st| {
+            match &mut st.action {
+                Action::Fill { value: v, .. } | Action::Type { text: v, .. } => marked(v),
+                Action::Select { values: vs, .. } | Action::Upload { paths: vs, .. } => {
+                    vs.iter_mut().for_each(marked)
+                }
+                _ => {}
+            }
+            st
+        })
+        .collect();
+    Ok((template_steps(&steps, &vars)?, vars))
+}
+
+/// Var `i`'s stand-in while values are replaced, so no later value matches inside an
+/// earlier one's `%name%`.
+fn mark(i: usize) -> String {
+    format!("\u{1}{i}\u{1}")
+}
+
+/// `v` as typed, and as a URL carries it (`a+b`, `a%20b`).
+pub(crate) fn encodings(v: &str) -> Vec<String> {
+    let enc = |space: &str| -> String {
+        v.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'*' => {
+                    char::from(b).to_string()
+                }
+                b' ' => space.to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let mut out = vec![v.to_string()];
+    for e in [enc("+"), enc("%20")] {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// `steps` with each var's value (of 2 chars or more), wherever it shows as typed or
+/// URL-encoded, replaced by `%name%`. The step's shape (the action's tag) is never touched.
+fn template_steps(steps: &[Step], vars: &BTreeMap<String, String>) -> Result<Vec<Step>> {
+    let mut forms: Vec<(String, usize)> = vars
+        .values()
+        .enumerate()
+        .filter(|(_, v)| v.chars().count() >= 2)
+        .flat_map(|(i, v)| encodings(v).into_iter().map(move |f| (f, i)))
+        .collect();
+    forms.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+    let marked = map_values(steps, &mut |s| {
+        for (f, i) in &forms {
+            if s.contains(f.as_str()) {
+                *s = s.replace(f.as_str(), &mark(*i));
+            }
+        }
+    })?;
+    map_values(&marked, &mut |s| {
+        for (i, name) in vars.keys().enumerate() {
+            let m = mark(i);
+            if s.contains(&m) {
+                *s = s.replace(&m, &format!("%{name}%"));
+            }
+        }
+    })
+}
+
+/// `steps` with `f` applied to every string a value can be in: never the action's tag or a
+/// wait's kind, which say what the step is (a value `click` must not turn a fill into
+/// something else).
+pub(crate) fn map_values(steps: &[Step], f: &mut impl FnMut(&mut String)) -> Result<Vec<Step>> {
+    fn walk(v: &mut Value, f: &mut impl FnMut(&mut String)) {
+        match v {
+            Value::String(s) => f(s),
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, f)),
+            Value::Object(o) => o.values_mut().for_each(|x| walk(x, f)),
+            _ => {}
+        }
+    }
+    steps
+        .iter()
+        .map(|st| {
+            let mut v = serde_json::to_value(st)?;
+            let a = &mut v["action"];
+            let tag = a.get_mut("action").map(Value::take);
+            let cond = a.get_mut("cond").filter(|c| c.is_string()).map(Value::take);
+            walk(&mut v, f);
+            if let Some(t) = tag {
+                v["action"]["action"] = t;
+            }
+            if let Some(c) = cond {
+                v["action"]["cond"] = c;
+            }
+            serde_json::from_value(v).context("a saved step lost its shape")
+        })
+        .collect()
+}
+
+/// Whether `url` carries credentials: a user or password, or a query or fragment field
+/// named like a token, key, password or session.
+fn sensitive_url(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !u.username().is_empty() || u.password().is_some() {
+        return true;
+    }
+    let fields = u.query().into_iter().chain(u.fragment());
+    fields.flat_map(|q| q.split('&')).any(|pair| {
+        let key = pair
+            .split('=')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let words: Vec<&str> = key
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        [
+            "token",
+            "secret",
+            "passw",
+            "session",
+            "credential",
+            "auth",
+            "apikey",
+            "jwt",
+        ]
+        .iter()
+        .any(|w| key.contains(w))
+            || words
+                .iter()
+                .any(|w| matches!(*w, "key" | "sig" | "signature" | "code" | "otp" | "pwd"))
+    })
 }
 
 /// `site: what it did`, from the flow's first URL and its last click (else its last act).
@@ -1555,7 +1724,6 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
         .try_init();
 
     let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
-    let idle = config.daemon.task_idle();
     let (remote, asks) = Remote::new(paths.clone());
     // Early, for the profile keys in the instructions. A refusal (another version in use)
     // is said again by every tool until it is resolved.
@@ -1569,16 +1737,11 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
         .await
         .context("MCP handshake")?;
     tokio::spawn(answer_confirms(asks, running.peer().clone(), timeout));
-    // A task that ends well becomes a flow: when the host goes quiet, or leaves.
+    // A task that ends well becomes a flow: when the daemon ends it (`[daemon]
+    // task_idle_secs` quiet, as its tabs close then too), or when the host leaves.
     let quiet = {
         let m = tasks.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                tick.tick().await;
-                m.end_quiet_task(idle).await;
-            }
-        })
+        tokio::spawn(async move { m.save_ended_tasks().await })
     };
     let r = running.waiting().await;
     quiet.abort();
@@ -1856,8 +2019,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_task_is_saved_only_once_quiet_for_task_idle_secs() {
-        let (m, _) = mcp("mcp-auto-idle", Decision::Deny).await;
+    async fn a_task_is_saved_when_the_daemon_ends_it() {
+        // One clock: the daemon ends the task (and closes its tabs), and this client saves it.
+        let (m, _) = mcp("mcp-auto-end", Decision::Deny).await;
         m.do_snapshot(SnapshotArgs::default()).await.unwrap();
         m.do_batch(vec![
             act("fill", "e1", Some("ada")),
@@ -1865,18 +2029,22 @@ mod tests {
         ])
         .await
         .unwrap();
-        let idle = Config::default().daemon.task_idle();
-        let quiet_for = |d: u64| {
-            *lock(&m.last_call) = Instant::now().checked_sub(Duration::from_secs(d)).unwrap();
+        let saver = {
+            let m = m.m.clone();
+            tokio::spawn(async move { m.save_ended_tasks().await })
         };
-        // A minute of thinking or waiting on the user is mid-task.
-        quiet_for(120);
-        m.end_quiet_task(idle).await;
-        assert!(m.store.list().await.unwrap().is_empty());
-        assert!(!lock(&m.session).steps.is_empty(), "the task goes on");
-        quiet_for(idle.as_secs() + 1);
-        m.end_quiet_task(idle).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(m.store.list().await.unwrap().is_empty(), "the task goes on");
+        let tag = m.remote.session().await.unwrap();
+        m.svc.end_task(&tag).await;
+        for _ in 0..200 {
+            if !m.store.list().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(m.store.list().await.unwrap().len(), 1);
+        saver.abort();
     }
 
     #[tokio::test]
@@ -1894,6 +2062,146 @@ mod tests {
         assert!(m.store.list().await.unwrap().is_empty());
         assert!(lock(&m.session).steps.is_empty(), "the task ended anyway");
         assert!(lock(&m.saved).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_task_with_credentials_in_an_address_is_not_saved() {
+        let (m, _) = mcp("mcp-auto-token", Decision::Deny).await;
+        m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        let page = lock(&m.session).last.clone().unwrap();
+        let go = Action::Navigate {
+            url: "https://shop.test/form#access_token=s3cret".into(),
+        };
+        m.record(&go, &page, &page);
+        m.do_act(act("click", "e1", None).to_action().unwrap())
+            .await
+            .unwrap();
+        m.auto_save().await;
+        assert!(m.store.list().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn credentials_in_an_address_are_told_apart_from_plain_queries() {
+        for url in [
+            "https://me:pw@shop.test/",
+            "https://shop.test/?token=1",
+            "https://shop.test/cb#access_token=1&state=x",
+            "https://shop.test/?api_key=1",
+            "https://shop.test/?X-Amz-Signature=1",
+            "https://shop.test/login?code=1",
+            "https://shop.test/?sessionid=1",
+        ] {
+            assert!(sensitive_url(url), "{url}");
+        }
+        for url in [
+            "https://shop.test/?q=rust",
+            "https://shop.test/?keyword=a&page=2",
+            "https://shop.test/#section",
+            "about:blank",
+        ] {
+            assert!(!sensitive_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn every_value_a_task_used_is_saved_as_a_var() {
+        let at = |label: &str| {
+            Target::Locator(Locator {
+                label: Some(label.into()),
+                ..Locator::default()
+            })
+        };
+        let step = |action: Action, post: Option<Postcondition>| Step {
+            action,
+            locators: vec![],
+            postcondition: post,
+            irreversible: false,
+            note: None,
+        };
+        let steps = [
+            step(
+                Action::Fill {
+                    target: at("Search"),
+                    value: "ada lovelace".into(),
+                },
+                Some(Postcondition::TextContains {
+                    target: None,
+                    text: "ada lovelace".into(),
+                }),
+            ),
+            step(
+                Action::Navigate {
+                    url: "https://shop.test/s?q=ada+lovelace&r=ada%20lovelace".into(),
+                },
+                None,
+            ),
+            step(
+                Action::Fill {
+                    target: at("Qty"),
+                    value: "7".into(),
+                },
+                None,
+            ),
+            step(
+                Action::Select {
+                    target: at("Size"),
+                    values: vec!["XL".into()],
+                },
+                None,
+            ),
+            step(
+                Action::Upload {
+                    target: at("CV"),
+                    paths: vec!["/Users/me/cv.pdf".into()],
+                },
+                None,
+            ),
+            // A value that is also an action's tag leaves the step a fill.
+            step(
+                Action::Fill {
+                    target: at("Kind"),
+                    value: "click".into(),
+                },
+                None,
+            ),
+        ];
+        let (saved, vars) = persisted(&steps).unwrap();
+        let fill = |target: Target, v: &str| Action::Fill {
+            target,
+            value: v.into(),
+        };
+        assert_eq!(saved[0].action, fill(at("Search"), "%search%"));
+        assert_eq!(
+            saved[0].postcondition,
+            Some(Postcondition::TextContains {
+                target: None,
+                text: "%search%".into()
+            })
+        );
+        assert_eq!(
+            saved[1].action,
+            Action::Navigate {
+                url: "https://shop.test/s?q=%search%&r=%search%".into()
+            }
+        );
+        assert_eq!(saved[2].action, fill(at("Qty"), "%qty%"));
+        assert_eq!(
+            saved[3].action,
+            Action::Select {
+                target: at("Size"),
+                values: vec!["%size%".into()]
+            }
+        );
+        assert_eq!(
+            saved[4].action,
+            Action::Upload {
+                target: at("CV"),
+                paths: vec!["%cv%".into()]
+            }
+        );
+        assert_eq!(saved[5].action, fill(at("Kind"), "%kind%"));
+        assert_eq!(vars["qty"], "7");
+        assert_eq!(vars.len(), 5, "{vars:?}");
     }
 
     #[test]
@@ -1915,15 +2223,20 @@ mod tests {
             fill("E-mail address", "a@b.test"),
             fill("E-mail address", "c@d.test"),
             fill("Name", "{{profile.name}}"),
+            fill("Greeting", "Hi {{profile.name}}"),
             fill("Initial", "x"),
+            fill("Cleared", ""),
             fill("?", "same"),
             fill("Again", "same"),
         ]);
+        // Every value but a lone profile placeholder (or nothing), however short or mixed.
         assert_eq!(
             vars,
             BTreeMap::from([
                 ("e_mail_address".into(), "a@b.test".into()),
                 ("e_mail_address_2".into(), "c@d.test".into()),
+                ("greeting".into(), "Hi {{profile.name}}".into()),
+                ("initial".into(), "x".into()),
                 ("text".into(), "same".into()),
             ])
         );
@@ -1964,18 +2277,22 @@ mod tests {
     async fn batch_stops_at_a_denied_step_and_says_what_ran() {
         let (m, fake) = mcp("mcp-batch-deny", Decision::Deny).await;
         m.do_snapshot(SnapshotArgs::default()).await.unwrap();
-        let out = m
-            .do_batch(vec![
+        // A failure is the tool's error, with the steps that ran, never a success; and the
+        // failed step's own error says what happened to it.
+        let out = format!(
+            "{:#}",
+            m.do_batch(vec![
                 act("fill", "e1", Some("ada")),
                 act("click", "e2", None),
                 act("click", "e1", None),
             ])
             .await
-            .unwrap();
+            .unwrap_err()
+        );
         assert!(out.starts_with("1: ok"), "{out}");
-        assert!(out.contains("2: failed:"), "{out}");
-        assert!(out.contains("denied"), "{out}");
-        assert!(out.contains("the 1 after it did not run"), "{out}");
+        assert!(out.contains("2: failed: denied_by_user:"), "{out}");
+        assert!(!out.contains("it and the"), "{out}");
+        assert!(out.contains("the 1 step(s) after it did not run"), "{out}");
         assert_eq!(fake.acts.lock().unwrap().len(), 1);
     }
 
@@ -2127,8 +2444,41 @@ mod tests {
         };
         let r = c.call(cmd).await.unwrap();
         assert_eq!(r.data, Some(json!({"replace": true})), "{r:?}");
-        let done = tokio::time::timeout(Duration::from_secs(5), server).await;
-        assert!(done.is_ok(), "the daemon did not stop to be replaced");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the daemon did not stop to be replaced")
+            .expect("the server panicked")
+            .expect("the server failed");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_admitted_once_a_replacement_is_granted() {
+        let paths = test_paths(&temp_dir("mcp-replace-gate"));
+        let confirm = Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0)));
+        let svc = Arc::new(Service::from_parts(parts(&paths, "", confirm).await));
+        let listener = daemon::bind(&paths.socket()).await.unwrap();
+        tokio::spawn(daemon::serve(listener, svc, Duration::from_secs(600)));
+        // A client already connected (and served) before the replacement.
+        let mut early = Client::connect(&paths.socket()).await.unwrap();
+        assert!(early.call(Command::Status).await.unwrap().success);
+        let mut c = Client::connect(&paths.socket()).await.unwrap();
+        let old = Command::Session {
+            version: "0.0.1".into(),
+            client: None,
+        };
+        let r = c.call(old).await.unwrap();
+        assert_eq!(r.data, Some(json!({"replace": true})), "{r:?}");
+        let r = early.call(Command::Status).await.unwrap();
+        assert!(
+            r.error.as_deref().is_some_and(|e| e.contains("stopping")),
+            "{r:?}"
+        );
+        let session = Command::Session {
+            version: crate::updates::CURRENT.into(),
+            client: None,
+        };
+        let r = early.call(session).await.unwrap();
+        assert!(!r.success, "{r:?}");
     }
 
     #[tokio::test]
@@ -2796,6 +3146,43 @@ mod tests {
             }
         );
         assert_eq!(f.url_patterns, vec!["https://mail.test/inbox*".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn closing_a_tab_by_name_is_recorded() {
+        let (m, _) = mcp("mcp-close-name", Decision::Approve).await;
+        crate::service::tests::fake_chrome(&m.svc).await;
+        let open = Command::TabOpen {
+            url: "https://a.test/".into(),
+            new: true,
+            name: Some("mail".into()),
+        };
+        let v = m
+            .svc
+            .handle(crate::api::Request {
+                id: "1".into(),
+                cmd: open,
+            })
+            .await;
+        let id = v.data.unwrap()["tab"]["id"].as_str().unwrap().to_string();
+        {
+            let mut s = lock(&m.session);
+            s.steps.push(Step {
+                action: Action::Navigate {
+                    url: "https://a.test/".into(),
+                },
+                locators: vec![],
+                postcondition: None,
+                irreversible: false,
+                note: None,
+            });
+            s.tabs.insert(id, "t2".into());
+        }
+        m.do_tab_close("mail".into()).await.unwrap();
+        assert_eq!(
+            lock(&m.session).steps.last().unwrap().action,
+            Action::CloseTab { tab: "t2".into() }
+        );
     }
 
     #[tokio::test]

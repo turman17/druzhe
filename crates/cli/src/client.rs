@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use bagent_core::{ConfirmRequest, Decision};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::api::Command;
 use crate::config::Paths;
@@ -70,6 +70,8 @@ pub struct Remote {
     live: tokio::sync::Mutex<Option<Live>>,
     profile_keys: Mutex<Vec<String>>,
     asks: mpsc::UnboundedSender<Ask>,
+    /// The daemon ended this session's task (`[daemon] task_idle_secs` without a request).
+    task_ended: Arc<Notify>,
 }
 
 impl Remote {
@@ -91,6 +93,7 @@ impl Remote {
             live: tokio::sync::Mutex::default(),
             profile_keys: Mutex::default(),
             asks,
+            task_ended: Arc::default(),
         };
         (Arc::new(r), rx)
     }
@@ -102,6 +105,11 @@ impl Remote {
     /// The profile key names the daemon reported when the session opened.
     pub fn profile_keys(&self) -> Vec<String> {
         lock(&self.profile_keys).clone()
+    }
+
+    /// Resolves once the daemon has ended this session's task (since the last call).
+    pub async fn task_ended(&self) {
+        self.task_ended.notified().await;
     }
 
     /// Opens the session unless it is open; returns its tag.
@@ -156,7 +164,11 @@ impl Remote {
             *lock(&self.profile_keys) =
                 serde_json::from_value(data["profile_keys"].clone()).unwrap_or_default();
             let closed = Arc::new(AtomicBool::new(false));
-            let pump = tokio::spawn(pump(c, self.asks.clone(), closed.clone()));
+            let pump = tokio::spawn(pump(
+                c,
+                (self.asks.clone(), self.task_ended.clone()),
+                closed.clone(),
+            ));
             return Ok(Live { tag, closed, pump });
         }
     }
@@ -191,7 +203,11 @@ impl Remote {
 
 /// Reads the session's events until the daemon closes it, handing each confirmation on and
 /// writing the answers back.
-async fn pump(c: Client, asks: mpsc::UnboundedSender<Ask>, closed: Arc<AtomicBool>) {
+async fn pump(
+    c: Client,
+    (asks, task_ended): (mpsc::UnboundedSender<Ask>, Arc<Notify>),
+    closed: Arc<AtomicBool>,
+) {
     let (mut lines, mut w) = c.into_parts();
     let (answers, mut out) = mpsc::unbounded_channel::<String>();
     let mut open: HashMap<u64, watch::Sender<()>> = HashMap::new();
@@ -203,6 +219,8 @@ async fn pump(c: Client, asks: mpsc::UnboundedSender<Ask>, closed: Arc<AtomicBoo
                 let event = &v["event"];
                 if let Some(n) = event["withdrawn"].as_u64() {
                     open.remove(&n);
+                } else if event["task_ended"] == true {
+                    task_ended.notify_one();
                 } else if let Some(c) = event.get("confirm") {
                     let (Some(ticket), Ok(req)) = (
                         c["ticket"].as_u64(),
