@@ -1,6 +1,6 @@
 # 0012: One approval hub, and the socket owner serves the dashboard
 
-Date: 2026-12-02 · Status: accepted
+Date: 2026-12-02 · Status: accepted; the socket take-over is replaced by 0015 (shared daemon)
 
 ## Context
 Approvals had one consumer at a time: MCP elicitation, else the native dialog, else the dashboard

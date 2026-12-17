@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -12,7 +12,7 @@ use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, Element, FILES_NOT_ATTACHED, Flow, Hold, Postcondition,
-    Snapshot, SnapshotOpts, Target, UPLOAD_REFUSED, upload_file,
+    Snapshot, SnapshotOpts, Step, Target, UPLOAD_REFUSED, upload_file,
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
@@ -528,6 +528,11 @@ pub struct Service {
     /// The release this process installed and has not restarted on yet (under `druzhe mcp`,
     /// until the agent reconnects): installing it again does nothing.
     installed: Mutex<Option<String>>,
+    /// The agents' `druzhe mcp` sessions connected now; the daemon stays up while any is.
+    sessions: AtomicUsize,
+    next_session: AtomicU64,
+    /// GIF recordings in progress, by the session that started them.
+    recordings: Mutex<HashMap<String, record::Recording>>,
 }
 
 impl Service {
@@ -594,6 +599,9 @@ impl Service {
             releases: Mutex::new(Arc::new(crate::updates::NoReleases)),
             update: Mutex::default(),
             installed: Mutex::default(),
+            sessions: AtomicUsize::new(0),
+            next_session: AtomicU64::new(1),
+            recordings: Mutex::default(),
         };
         svc.push_settings();
         svc.publish_update();
@@ -630,6 +638,20 @@ impl Service {
         svc.grants = Arc::new(VaultGrants::load(&svc.paths.vault_grants())?);
         svc.learned = Arc::new(EffectsMemory::load(&svc.paths.learned())?);
         Ok(svc)
+    }
+
+    /// Asks by `hub` (as `open` does), so sessions get confirmations (tests).
+    #[cfg(test)]
+    pub(crate) fn with_hub(mut self, hub: Arc<ConfirmHub>) -> Self {
+        self.hub = Some(hub);
+        self
+    }
+
+    /// Screencasts and records from `live` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_live(mut self, live: Arc<Live>) -> Self {
+        self.live = live;
+        self
     }
 
     /// Learned approvals, for listing and forgetting.
@@ -984,8 +1006,7 @@ impl Service {
         self.relay.dashboard(url);
     }
 
-    /// Reported by `status`, so `druzhe mcp` knows whether it may replace this process, and
-    /// told to the extension.
+    /// Reported by `status`, and told to the extension.
     pub fn set_mode(&self, mode: &'static str) {
         *lock(&self.mode) = mode;
         self.relay
@@ -1055,6 +1076,26 @@ impl Service {
 
     pub async fn shutdown_requested(&self) {
         self.shutdown.notified().await;
+    }
+
+    /// Registers an MCP session; returns its tag, which prefixes its request ids
+    /// (`mcp-<tag>-<n>`, see [`session_of`]).
+    pub fn session_opened(&self) -> String {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        format!("s{}", self.next_session.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Ends session `tag`, dropping what it left running.
+    pub fn session_closed(&self, tag: &str) {
+        self.sessions.fetch_sub(1, Ordering::SeqCst);
+        lock(&self.recordings).remove(tag);
+        self.touch();
+    }
+
+    /// The MCP sessions connected now.
+    pub fn sessions(&self) -> usize {
+        self.sessions.load(Ordering::SeqCst)
     }
 
     pub async fn handle(&self, req: Request) -> Response {
@@ -1204,7 +1245,160 @@ impl Service {
                 let _busy = self.exclusive("a `druzhe run` task").await?;
                 crate::run::run(self, id, args, events).await
             }
+            Command::Session { .. } => bail!("session is only served on the daemon socket"),
+            Command::SnapshotRaw { opts } => {
+                let (s, generation) = self.snapshot_gen(&opts).await?;
+                Ok(json!({"snapshot": s, "generation": generation}))
+            }
+            Command::ReadRaw { target } => {
+                let (url, text) = self.read_raw(target.as_ref()).await?;
+                Ok(json!({"url": url, "text": text}))
+            }
+            Command::CurrentTab => Ok(json!({"id": self.current_tab_id().await})),
+            Command::Overlay { on } => {
+                self.set_host_overlay(on).await;
+                Ok(json!({"overlay": on}))
+            }
+            Command::WaitForUser { reason, timeout_s } => {
+                let timeout = Duration::from_secs(timeout_s);
+                let task = task_id(id, "act");
+                let solved = self.handover(reason.as_deref(), timeout, &task).await?;
+                Ok(json!({"solved": solved}))
+            }
+            Command::Timing(mut t) => {
+                if t.task_id.is_empty() {
+                    t.task_id = task_id(id, "act");
+                }
+                self.record_timing(t);
+                Ok(json!({}))
+            }
+            Command::CheckUrl { url } => {
+                self.guard(&[])?.check_url(&url)?;
+                Ok(json!({"allowed": true}))
+            }
+            Command::FlowSave {
+                name,
+                steps,
+                url_patterns,
+                vars,
+                overwrite,
+                version,
+            } => {
+                self.flow_save(&name, steps, url_patterns, vars, overwrite, version)
+                    .await
+            }
+            Command::FlowHeal {
+                name,
+                index,
+                version,
+                step,
+            } => self.flow_heal(&name, index, version, *step).await,
+            Command::RecordStart { name } => {
+                let tag = session_of(id).unwrap_or(id).to_string();
+                let mut recs = lock(&self.recordings);
+                if let Some(r) = recs.get(&tag) {
+                    bail!("already recording to {}", r.path().display());
+                }
+                let r = self.live.record(&name)?;
+                let path = r.path().to_path_buf();
+                recs.insert(tag, r);
+                Ok(json!({"recording": true, "path": path}))
+            }
+            Command::RecordStop => {
+                let tag = session_of(id).unwrap_or(id);
+                let r = lock(&self.recordings)
+                    .remove(tag)
+                    .ok_or_else(|| anyhow!("not recording; call record_start first"))?;
+                Ok(json!({"path": r.stop().await?}))
+            }
         }
+    }
+
+    /// Stores recorded `steps` as flow `name`: a new flow, or with `overwrite` a new version
+    /// of the one at `version`.
+    async fn flow_save(
+        &self,
+        name: &str,
+        steps: Vec<Step>,
+        patterns: Vec<String>,
+        vars: Vec<String>,
+        overwrite: bool,
+        version: Option<u32>,
+    ) -> Result<Value> {
+        let version = match self.store.by_name(name).await? {
+            Some(f) if !overwrite => bail!(
+                "a flow named {:?} exists (version {}); pick another name, or pass \
+                 overwrite=true with version={} to replace it",
+                f.name,
+                f.version,
+                f.version
+            ),
+            Some(f) => {
+                let expected =
+                    version.ok_or_else(|| anyhow!("overwrite needs the version being replaced"))?;
+                self.store
+                    .replace_if(&f.id, expected, steps, &patterns, &vars)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "flow {:?} is at version {}, not {expected}",
+                            f.name, f.version
+                        )
+                    })?
+                    .version
+            }
+            None => {
+                let now = bagent_agent::unix_now();
+                let flow = Flow {
+                    id: bagent_agent::new_id(name),
+                    name: name.into(),
+                    version: 1,
+                    url_patterns: patterns,
+                    vars,
+                    steps,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.store.insert(&flow).await?;
+                1
+            }
+        };
+        Ok(json!({"name": name, "version": version}))
+    }
+
+    /// Replaces step `index` of flow `name` at `version`. A heal never drops the confirmation
+    /// an irreversible step had; `apply_heals` also re-classifies and checks the version
+    /// atomically.
+    async fn flow_heal(
+        &self,
+        name: &str,
+        index: usize,
+        version: u32,
+        mut step: Step,
+    ) -> Result<Value> {
+        let flow = self.flow(name).await?;
+        if flow.version != version {
+            bail!(
+                "flow {:?} is at version {}, not {}; run flow_run again",
+                flow.name,
+                flow.version,
+                version
+            );
+        }
+        let old = flow
+            .steps
+            .get(index)
+            .ok_or_else(|| anyhow!("flow {:?} has no step {}", flow.name, index))?;
+        step.irreversible |= old.irreversible;
+        let healed = bagent_flow::apply_heals(
+            &self.store,
+            &flow.id,
+            version,
+            vec![(index, step)],
+            &irreversible_reason,
+        )
+        .await?;
+        Ok(json!({"name": healed.name, "version": healed.version}))
     }
 
     async fn status(&self) -> Result<Value> {
@@ -1231,6 +1425,8 @@ impl Service {
             "socket": self.paths.socket(),
             "flows_db": self.paths.flows_db(),
             "idle_secs": self.idle_for().as_secs(),
+            "version": crate::updates::CURRENT,
+            "sessions": self.sessions(),
         }))
     }
 
@@ -2838,6 +3034,12 @@ async fn replay(
 
 /// Request ids of the MCP server's commands (its host model is the brain).
 pub const HOST_ID_PREFIX: &str = "mcp-";
+
+/// The session tag of an MCP request id (`mcp-<tag>-<n>`).
+pub fn session_of(id: &str) -> Option<&str> {
+    let (tag, _) = id.strip_prefix(HOST_ID_PREFIX)?.rsplit_once('-')?;
+    (!tag.is_empty()).then_some(tag)
+}
 
 /// A CDP WebSocket on this machine. Any other host would get every filled value: it can
 /// report a bound origin (`https://bank.test`) for its fake page and the guard would trust it.
