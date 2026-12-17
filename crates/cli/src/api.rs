@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use bagent_core::{Action, SnapshotOpts, Target};
+use bagent_core::{Action, SnapshotOpts, Step, Target};
+use bagent_guard::ToolTiming;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -100,12 +101,75 @@ pub enum Command {
     /// Native messaging host only: after the ok response, the connection carries `RelayMsg`
     /// JSON lines between the daemon and the extension until either side closes.
     ExtensionLink,
-    /// `druzhe ui` while another process (`druzhe mcp`) holds the socket: that process serves
-    /// the dashboard on `port` (0: any free one) and returns its `url`.
+    /// `druzhe ui` while agents' `druzhe mcp` sessions use the daemon: the daemon serves the
+    /// dashboard on `port` (0: any free one) and returns its `url`.
     UiStart {
         #[serde(default)]
         port: u16,
     },
+    /// `druzhe mcp` only: opens its session. The connection stays open for the session's life:
+    /// the daemon streams the confirmations of this session's actions as events, the client
+    /// answers them on it (`{"answer", "approve"}` lines), and closing it ends the session.
+    /// A daemon of another `version` refuses, or shuts down to be replaced when no session
+    /// and no request uses it (`{"replace": true}`).
+    Session {
+        version: String,
+        /// The host's `clientInfo.name`, e.g. `claude-code`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+    },
+    /// A snapshot as the MCP host keeps it (`{"snapshot", "generation"}`), not yet fenced.
+    SnapshotRaw {
+        #[serde(default)]
+        opts: SnapshotOpts,
+    },
+    /// The page URL and its visible text (or of `target`), not yet fenced.
+    ReadRaw {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+    },
+    /// The id of the current tab, without connecting.
+    CurrentTab,
+    /// Turns the activity overlay on attached tabs on or off.
+    Overlay {
+        on: bool,
+    },
+    /// Hands the current tab to the user for a human check; `{"solved"}`.
+    WaitForUser {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        timeout_s: u64,
+    },
+    /// How long a host tool that ran no action took.
+    Timing(ToolTiming),
+    /// Checks `url` against the allowlist and our own services.
+    CheckUrl {
+        url: String,
+    },
+    /// Saves recorded steps as flow `name`; `overwrite` replaces the flow at `version`.
+    FlowSave {
+        name: String,
+        steps: Vec<Step>,
+        url_patterns: Vec<String>,
+        #[serde(default)]
+        vars: Vec<String>,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+    },
+    /// Replaces step `index` of flow `name`, if it is still at `version`.
+    FlowHeal {
+        name: String,
+        index: usize,
+        version: u32,
+        step: Box<Step>,
+    },
+    /// Records the attached tab to `<name>.gif` until `record_stop` from the same session.
+    RecordStart {
+        name: String,
+    },
+    RecordStop,
 }
 
 /// `druzhe run`: the task and its overrides.

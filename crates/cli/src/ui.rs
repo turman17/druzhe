@@ -1,10 +1,10 @@
-//! `druzhe ui`: the dashboard (ADR 0008). Whichever process holds the socket serves it: `bagent
-//! ui` runs the daemon in this process with a loopback HTTP server next to the socket, and
-//! while `druzhe mcp` holds the socket it asks that process to serve it (`ui_start`), so the
+//! `druzhe ui`: the dashboard (ADR 0008). The daemon serves it: `druzhe ui` runs the daemon in
+//! this process with a loopback HTTP server next to the socket, and while agents' `druzhe mcp`
+//! sessions use a running daemon it asks that daemon to serve it (`ui_start`), so the
 //! dashboard, the CLI and MCP share one Chrome connection. Every request needs the right
-//! `Host`; `/api` also needs the Bearer token (kept 0600 in the runtime dir so a taking-over
-//! `druzhe mcp` can reuse it), and writes a same-origin `Origin`. The JSON API is specified
-//! in docs/api.md.
+//! `Host`; `/api` also needs the Bearer token (kept 0600 in the runtime dir so a restarted
+//! daemon can reuse it), and writes a same-origin `Origin`. The JSON API is specified in
+//! docs/api.md.
 
 mod agents;
 mod runs;
@@ -1570,11 +1570,11 @@ pub fn forget_dashboard(paths: &Paths) {
     let _ = std::fs::remove_file(token_file(paths));
 }
 
-/// `ui_start` on the socket: the dashboard URL of this process, serving it first under
-/// `druzhe mcp`. Any other process refuses, even one serving a dashboard the extension's gear
-/// opened: that URL (with its token) goes only to the extension.
+/// `ui_start` on the socket: the dashboard URL of this daemon, serving it first, while agents'
+/// `druzhe mcp` sessions use it. Without one it refuses, even when serving a dashboard the
+/// extension's gear opened: that URL (with its token) goes only to the extension.
 pub async fn start_for(svc: Arc<Service>, port: u16) -> Result<Value> {
-    if svc.mode() != "mcp" {
+    if svc.sessions() == 0 {
         anyhow::bail!(
             "the running Druzhe daemon serves no dashboard; stop it (`druzhe stop`) and run \
              `druzhe ui` again"
@@ -1605,11 +1605,11 @@ async fn serve_once(svc: Arc<Service>, port: u16) -> Result<String> {
     Ok(d.url)
 }
 
-/// `druzhe ui` while `druzhe mcp` holds the socket: that process serves the dashboard.
+/// `druzhe ui` while agents' `druzhe mcp` sessions use the daemon: it serves the dashboard.
 async fn ask_owner(socket: &std::path::Path, port: u16) -> Option<Result<String>> {
     let mut c = Client::connect(socket).await.ok()?;
     let status = c.call(Command::Status).await.ok()?.data.unwrap_or_default();
-    if status["mode"].as_str() != Some("mcp") {
+    if status["sessions"].as_u64().unwrap_or(0) == 0 {
         return None;
     }
     let r = match c.call(Command::UiStart { port }).await {
@@ -1629,7 +1629,8 @@ async fn ask_owner(socket: &std::path::Path, port: u16) -> Option<Result<String>
 }
 
 /// `druzhe ui`: the daemon in the foreground plus the dashboard, until Ctrl-C or `druzhe stop`.
-/// While `druzhe mcp` runs, it serves the dashboard instead and this returns once it is open.
+/// While agents use a running daemon, it serves the dashboard instead and this returns once it
+/// is open.
 pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<()> {
     if let Some(url) = ask_owner(&paths.socket(), port).await {
         let url = url?;
@@ -1648,7 +1649,6 @@ pub async fn run(paths: Paths, config: Config, port: u16, open: bool) -> Result<
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
     let result = async {
         let svc = Arc::new(Service::open(paths.clone(), config).await?);
-        // `druzhe mcp` takes over from this process, keeping the dashboard's port and token.
         svc.set_mode("ui");
         // After an update's restart: the same port and token, and the tab that is already open.
         let (port, token, open) = match resumed(&paths) {

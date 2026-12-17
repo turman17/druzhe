@@ -6,6 +6,7 @@ pub mod agents;
 pub mod api;
 pub mod bench;
 pub mod bridge;
+pub mod client;
 pub mod commands;
 pub mod config;
 pub mod confirm;

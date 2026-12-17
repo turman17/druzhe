@@ -1,34 +1,29 @@
 //! `druzhe mcp`: an MCP server on stdio for host mode (ADR 0001); the host model drives.
 //!
-//! Process model: only one process may hold the Chrome connection, so this one runs the
-//! `Service` in-process and also serves the daemon socket, and the CLI shares its connection.
-//! A plain daemon already on the socket is stopped and replaced; so is a dashboard (`bagent
-//! ui`), whose dashboard this process then serves on the same port with the same token;
-//! another MCP session there is an error. `druzhe ui` later asks this process to serve the
-//! dashboard (`ui_start`). In-process is what lets confirmations reach the user by MCP
+//! Process model: one daemon holds the Chrome connection for every agent, and each `druzhe
+//! mcp` is a client of it (`client::Remote`), starting it if none runs. The daemon outlives
+//! its clients, so one agent exiting leaves the others their Chrome. The confirmations of
+//! this session's actions come back over its session connection and reach the user by MCP
 //! elicitation, offered next to the dashboard, the popup and the native dialog (first answer
 //! wins); approval is never a tool the model can call.
 //!
 //! Each successful `act` is recorded as a flow step so `flow_save` can store the session.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{
-    derive_postcondition, interactive, locators_for, new_id, template, unix_now, url_pattern,
-    vars_used, with_target,
+    derive_postcondition, interactive, locators_for, template, unix_now, url_pattern, vars_used,
+    with_target,
 };
 use bagent_core::{
-    ActOutcome, Action, ConfirmRequest, Decision, Flow, Locator, Postcondition, Snapshot,
-    SnapshotOpts, Step, Target, WaitCond,
+    ActOutcome, Action, ConfirmRequest, Decision, Locator, Postcondition, Snapshot, SnapshotOpts,
+    Step, Target, WaitCond,
 };
-use bagent_flow::{FlowStore, apply_heals};
-use bagent_guard::{
-    ToolTiming, action_reason, clean, detect_captcha, irreversible_reason, preview, wrap_untrusted,
-};
+use bagent_guard::{ToolTiming, action_reason, clean, detect_captcha, preview, wrap_untrusted};
 use bagent_page::diff_snapshots;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -42,18 +37,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
-use crate::api::{Command, Request};
+use crate::api::Command;
+use crate::client::{Ask, Remote};
 use crate::commands::parse_target;
 use crate::config::{Config, Paths};
-use crate::confirm::Ticket;
-use crate::daemon::{self, Client};
 use crate::fetchira::Fetchira;
 use crate::lock;
-use crate::record::{Live, Recording};
-use crate::service::{AttachArgs as SvcAttach, CAPTCHA_HINT, HOST_ID_PREFIX, Service};
+use crate::service::CAPTCHA_HINT;
 
 /// Default cap for `read`, to keep host context small.
 const READ_MAX_CHARS: usize = 20_000;
@@ -144,13 +136,11 @@ impl Session {
 
 #[derive(Clone)]
 pub struct Mcp {
-    svc: Arc<Service>,
-    store: FlowStore,
+    /// The daemon, which holds Chrome.
+    remote: Arc<Remote>,
+    paths: Paths,
     web: Arc<Fetchira>,
     session: Arc<Mutex<Session>>,
-    seq: Arc<AtomicU64>,
-    live: Arc<Live>,
-    recording: Arc<tokio::sync::Mutex<Option<Recording>>>,
     /// This server process, in `calls.jsonl`: one id per host session.
     call_session: Arc<str>,
     /// The host's `clientInfo.name` from `initialize`, e.g. `claude-code`.
@@ -434,16 +424,12 @@ fn page_block(s: &Snapshot, body: &str) -> String {
 }
 
 impl Mcp {
-    pub fn new(svc: Arc<Service>, web: Fetchira) -> Self {
-        let live = svc.live();
+    pub fn new(remote: Arc<Remote>, paths: Paths, web: Fetchira) -> Self {
         Self {
-            store: svc.store(),
-            svc,
+            remote,
+            paths,
             web: Arc::new(web),
             session: Arc::default(),
-            seq: Arc::default(),
-            live,
-            recording: Arc::default(),
             call_session: format!("{}-{}", std::process::id(), crate::now_ms()).into(),
             client: Arc::default(),
             noted: Arc::default(),
@@ -452,15 +438,7 @@ impl Mcp {
     }
 
     async fn call<T: DeserializeOwned>(&self, cmd: Command) -> Result<T> {
-        let id = format!(
-            "{HOST_ID_PREFIX}{}",
-            self.seq.fetch_add(1, Ordering::SeqCst) + 1
-        );
-        let r = self.svc.handle(Request { id, cmd }).await;
-        if !r.success {
-            bail!(r.error.unwrap_or_else(|| "failed".into()));
-        }
-        Ok(serde_json::from_value(r.data.unwrap_or(Value::Null))?)
+        Ok(serde_json::from_value(self.remote.call(cmd).await?)?)
     }
 
     /// Runs a tool, if the user's Permissions let this agent call it, and appends its call
@@ -474,15 +452,15 @@ impl Mcp {
         let ts_ms = crate::now_ms();
         let started = std::time::Instant::now();
         let agent = crate::overview::agent_id(self.client.get().map(String::as_str));
-        let access = self.svc.live_config().access(agent);
-        let r = if crate::permissions::allows(access, tool) {
-            to_tool(work.await)
-        } else {
-            Err(crate::permissions::refused(
+        // The user's Permissions as saved now (the dashboard writes them to the config).
+        let r = match Config::load(&self.paths.config_file()) {
+            Err(e) => Err(format!("{e:#}")),
+            Ok(c) if crate::permissions::allows(c.access(agent), tool) => to_tool(work.await),
+            Ok(c) => Err(crate::permissions::refused(
                 crate::config::agent_label(agent),
-                access,
+                c.access(agent),
                 tool,
-            ))
+            )),
         };
         let (Ok(text) | Err(text)) = &r;
         let line = crate::overview::CallLine {
@@ -494,7 +472,7 @@ impl Mcp {
             out_chars: text.chars().count() as u64,
             ok: r.is_ok(),
         };
-        if let Err(e) = crate::overview::append(&self.svc.paths.calls_log(), &line) {
+        if let Err(e) = crate::overview::append(&self.paths.calls_log(), &line) {
             tracing::warn!("call line not written: {e:#}");
         }
         // The first result of the session says once that a newer Druzhe is out.
@@ -510,7 +488,7 @@ impl Mcp {
     /// "Druzhe X is available…", while the last check found a newer release. Never runs the
     /// update: only the user does, with `druzhe update`.
     fn update_note(&self) -> Option<String> {
-        let cache = crate::updates::Cache::load(&self.svc.paths.updates());
+        let cache = crate::updates::Cache::load(&self.paths.updates());
         crate::updates::agent_note(&cache, crate::updates::CURRENT)
     }
 
@@ -520,14 +498,17 @@ impl Mcp {
         let ts_ms = crate::now_ms();
         let started = std::time::Instant::now();
         let r = work.await;
-        let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.svc.record_timing(ToolTiming {
+        // The daemon names the task after this request. Best effort, as a step's timing.
+        let timing = Command::Timing(ToolTiming {
             ts_ms,
-            task_id: format!("act:{HOST_ID_PREFIX}{n}"),
+            task_id: String::new(),
             tool: tool.into(),
             duration_ms: started.elapsed().as_millis() as u64,
             error: r.as_ref().err().map(|e| format!("{e:#}")),
         });
+        if let Err(e) = self.remote.call(timing).await {
+            tracing::debug!("timing not recorded: {e:#}");
+        }
         r
     }
 
@@ -540,7 +521,13 @@ impl Mcp {
     /// Snapshots and remembers the page (and its ref generation) as the one the host saw.
     /// Returns it, its generation and the page seen before.
     async fn see(&self, opts: &SnapshotOpts) -> Result<(Snapshot, u64, Option<Snapshot>)> {
-        let (s, generation) = self.svc.snapshot_gen(opts).await?;
+        let v: Value = self
+            .call(Command::SnapshotRaw { opts: opts.clone() })
+            .await?;
+        let s: Snapshot = serde_json::from_value(v["snapshot"].clone())?;
+        let generation = v["generation"]
+            .as_u64()
+            .context("snapshot without generation")?;
         let mut session = lock(&self.session);
         session.generation = Some(generation);
         Ok((s.clone(), generation, session.last.replace(s)))
@@ -548,17 +535,15 @@ impl Mcp {
 
     async fn do_attach(&self, a: AttachArgs) -> Result<String> {
         if let Some(on) = a.overlay {
-            self.svc.set_host_overlay(on).await;
+            let _: Value = self.call(Command::Overlay { on }).await?;
         }
-        let v = self
-            .svc
-            .attach(SvcAttach {
+        let v: Value = self
+            .call(Command::Attach {
                 ws_url: None,
                 port: None,
                 user_data_dir: None,
                 extension: a.extension,
                 tab: a.tab,
-                host: true,
             })
             .await?;
         self.forget_page();
@@ -579,7 +564,13 @@ impl Mcp {
         if !lock(&self.session).steps.is_empty() {
             return;
         }
-        let home = self.svc.current_tab_id().await;
+        let home = match self.call::<Value>(Command::CurrentTab).await {
+            Ok(v) => v["id"].as_str().map(String::from),
+            Err(e) => {
+                tracing::debug!("current tab unknown: {e:#}");
+                None
+            }
+        };
         let mut s = lock(&self.session);
         if s.steps.is_empty() {
             s.home(home);
@@ -806,7 +797,11 @@ impl Mcp {
 
     async fn do_read(&self, a: ReadArgs) -> Result<String> {
         let target = a.target.as_deref().map(parse_target);
-        let (url, text) = self.svc.read_raw(target.as_ref()).await?;
+        let v: Value = self.call(Command::ReadRaw { target }).await?;
+        let (url, text) = (
+            v["url"].as_str().unwrap_or_default().to_string(),
+            v["text"].as_str().unwrap_or_default().to_string(),
+        );
         let max = a.max_chars.unwrap_or(READ_MAX_CHARS);
         let text = match text.char_indices().nth(max) {
             Some((cut, _)) => format!("{}\n[truncated]", &text[..cut]),
@@ -817,12 +812,13 @@ impl Mcp {
 
     async fn do_wait_for_user(&self, a: WaitForUserArgs) -> Result<String> {
         let timeout = Duration::from_secs(a.timeout_s.unwrap_or(300).clamp(1, 1800));
-        let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let task_id = format!("act:{HOST_ID_PREFIX}{n}");
-        let solved = self
-            .svc
-            .handover(a.reason.as_deref(), timeout, &task_id)
+        let v: Value = self
+            .call(Command::WaitForUser {
+                reason: a.reason,
+                timeout_s: timeout.as_secs(),
+            })
             .await?;
+        let solved = v["solved"] == true;
         // The page has changed under the host: its refs are void.
         self.forget_page();
         Ok(if solved {
@@ -874,43 +870,18 @@ impl Mcp {
     }
 
     async fn do_record_start(&self, a: RecordArgs) -> Result<String> {
-        let mut cur = self.recording.lock().await;
-        if let Some(r) = cur.as_ref() {
-            bail!("already recording to {}", r.path().display());
-        }
         let name = a.name.unwrap_or_else(|| format!("mcp-{}", unix_now()));
-        let r = self.live.record(&name)?;
-        let out = json!({"recording": true, "path": r.path()}).to_string();
-        *cur = Some(r);
-        Ok(out)
+        let v: Value = self.call(Command::RecordStart { name }).await?;
+        Ok(v.to_string())
     }
 
     async fn do_record_stop(&self) -> Result<String> {
-        let r = self
-            .recording
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| anyhow!("not recording; call record_start first"))?;
-        let path = r.stop().await?;
-        Ok(json!({"path": path}).to_string())
+        let v: Value = self.call(Command::RecordStop).await?;
+        Ok(v.to_string())
     }
 
     async fn do_flow_heal(&self, a: FlowHealArgs) -> Result<String> {
-        let flow = self.svc.flow(&a.name).await?;
-        if flow.version != a.version {
-            bail!(
-                "flow {:?} is at version {}, not {}; run flow_run again",
-                flow.name,
-                flow.version,
-                a.version
-            );
-        }
-        let old = flow
-            .steps
-            .get(a.index)
-            .ok_or_else(|| anyhow!("flow {:?} has no step {}", flow.name, a.index))?;
-        let mut step = match &a.step {
+        let (step, recorded) = match &a.step {
             Some(args) => {
                 let action = args.to_action()?;
                 if matches!(action.target(), Some(Target::Ref(_))) {
@@ -919,34 +890,39 @@ impl Mcp {
                          first and call flow_heal without step"
                     );
                 }
-                Step {
+                let step = Step {
                     action,
                     locators: vec![],
                     postcondition: None,
                     irreversible: false,
                     note: None,
-                }
+                };
+                (step, false)
             }
-            None => lock(&self.session)
-                .steps
-                .pop()
-                .ok_or_else(|| anyhow!("no act recorded in this session to heal with"))?,
+            None => {
+                let last = lock(&self.session).steps.last().cloned();
+                let step =
+                    last.ok_or_else(|| anyhow!("no act recorded in this session to heal with"))?;
+                (step, true)
+            }
         };
-        // A heal never drops the confirmation an irreversible step had; apply_heals also
-        // re-classifies and checks the version atomically.
-        step.irreversible |= old.irreversible;
-        let heals = vec![(a.index, step)];
-        let healed = apply_heals(
-            &self.store,
-            &flow.id,
-            a.version,
-            heals,
-            &irreversible_reason,
-        )
-        .await?;
+        let v: Value = self
+            .call(Command::FlowHeal {
+                name: a.name,
+                index: a.index,
+                version: a.version,
+                step: Box::new(step),
+            })
+            .await?;
+        // The act it healed with is now the flow's, not this session's next step.
+        if recorded {
+            lock(&self.session).steps.pop();
+        }
         Ok(format!(
             "healed step {} of {:?}; now version {}",
-            a.index, healed.name, healed.version
+            a.index,
+            v["name"].as_str().unwrap_or_default(),
+            v["version"]
         ))
     }
 
@@ -985,45 +961,17 @@ impl Mcp {
             .unwrap_or_else(|| vec![template(&url_pattern(&first_url), &a.vars)]);
         let vars = vars_used(&steps, &a.vars);
         let n = steps.len();
-        let version = match self.store.by_name(&a.name).await? {
-            Some(f) if !a.overwrite => bail!(
-                "a flow named {:?} exists (version {}); pick another name, or pass \
-                 overwrite=true with version={} to replace it",
-                f.name,
-                f.version,
-                f.version
-            ),
-            Some(f) => {
-                let expected = a
-                    .version
-                    .ok_or_else(|| anyhow!("overwrite needs the version being replaced"))?;
-                self.store
-                    .replace_if(&f.id, expected, steps, &patterns, &vars)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "flow {:?} is at version {}, not {expected}",
-                            f.name, f.version
-                        )
-                    })?
-                    .version
-            }
-            None => {
-                let now = unix_now();
-                let flow = Flow {
-                    id: new_id(&a.name),
-                    name: a.name.clone(),
-                    version: 1,
-                    url_patterns: patterns.clone(),
-                    vars: vars.clone(),
-                    steps,
-                    created_at: now,
-                    updated_at: now,
-                };
-                self.store.insert(&flow).await?;
-                1
-            }
-        };
+        let v: Value = self
+            .call(Command::FlowSave {
+                name: a.name.clone(),
+                steps,
+                url_patterns: patterns,
+                vars: vars.clone(),
+                overwrite: a.overwrite,
+                version: a.version,
+            })
+            .await?;
+        let version = &v["version"];
         *lock(&self.session) = Session::default();
         Ok(format!(
             "saved flow {:?} version {version}: {n} steps, vars {vars:?}",
@@ -1180,7 +1128,7 @@ impl Mcp {
     async fn web_read(&self, Parameters(a): Parameters<WebReadArgs>) -> Result<String, String> {
         // The same origin rules as the browser: allowlist, and never our own services.
         let r = async {
-            self.svc.guard(&[])?.check_url(&a.url)?;
+            let _: Value = self.call(Command::CheckUrl { url: a.url.clone() }).await?;
             self.do_web("read", json!({"url": a.url}), &a.url).await
         };
         self.logged("web_read", r).await
@@ -1195,6 +1143,7 @@ impl ServerHandler for Mcp {
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<rmcp::model::InitializeResult, rmcp::ErrorData> {
         let _ = self.client.set(request.client_info.name.clone());
+        self.remote.set_client(&request.client_info.name);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -1206,8 +1155,8 @@ impl ServerHandler for Mcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(match self.update_note() {
-                Some(note) => format!("{} {note}", instructions(&self.svc.profile_keys())),
-                None => instructions(&self.svc.profile_keys()),
+                Some(note) => format!("{} {note}", instructions(&self.remote.profile_keys())),
+                None => instructions(&self.remote.profile_keys()),
             })
     }
 }
@@ -1263,10 +1212,10 @@ struct Approval {
 }
 rmcp::elicit_safe!(Approval);
 
-/// Asks each confirmation by MCP elicitation, next to the hub's other channels. A question
-/// that ends elsewhere (or by Stop) cancels its elicitation.
+/// Asks each confirmation of this session by MCP elicitation, next to the daemon's other
+/// channels. A question that ends elsewhere (or by Stop) cancels its elicitation.
 async fn answer_confirms(
-    mut rx: mpsc::UnboundedReceiver<Ticket>,
+    mut rx: mpsc::UnboundedReceiver<Ask>,
     peer: Peer<RoleServer>,
     timeout: Duration,
 ) {
@@ -1300,7 +1249,7 @@ fn elicit_text(req: &ConfirmRequest) -> String {
 /// The user's answer by elicitation; None when the client can't elicit (the hub's other
 /// channels still ask). A question that ends first (answered elsewhere, timed out, or the
 /// user pressed Stop) is cancelled, so the host closes its prompt.
-async fn decide(peer: &Peer<RoleServer>, t: &Ticket, timeout: Duration) -> Option<Decision> {
+async fn decide(peer: &Peer<RoleServer>, t: &Ask, timeout: Duration) -> Option<Decision> {
     // No elicitation (capability, protocol 2026-07-28, transport): the other channels ask.
     let unavailable = |e: &dyn std::fmt::Display| {
         tracing::info!("elicitation unavailable ({e}); the other channels ask");
@@ -1357,52 +1306,6 @@ async fn decide(peer: &Peer<RoleServer>, t: &Ticket, timeout: Duration) -> Optio
     }
 }
 
-/// The daemon socket, and the dashboard (port, token) of a `druzhe ui` taken over.
-#[derive(Debug)]
-struct Claimed {
-    listener: UnixListener,
-    dashboard: Option<(u16, Option<String>)>,
-}
-
-/// Takes the daemon socket: stops a plain `druzhe daemon` or a dashboard (`druzhe ui`)
-/// holding it and waits for it to exit (it holds the socket until then). A dashboard's port
-/// and token are read first, to serve it again from here. Refuses another MCP session (each
-/// would hold its own Chrome connection).
-async fn claim_socket(paths: &Paths) -> Result<Claimed> {
-    let socket = paths.socket();
-    let mut dashboard = None;
-    if let Ok(mut c) = Client::connect(&socket).await {
-        let status = c.call(Command::Status).await?.data.unwrap_or_default();
-        let pid = status["pid"].as_u64();
-        let shown = pid.map_or("?".into(), |p| p.to_string());
-        // A daemon from before `mode` was reported: its pid file names it.
-        let daemon_pid = std::fs::read_to_string(paths.pid_file())
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        match status["mode"].as_str() {
-            Some("daemon") => {}
-            None if pid.is_some() && pid == daemon_pid => {}
-            Some("ui") => dashboard = crate::ui::announced(paths),
-            _ => bail!(
-                "another Druzhe MCP session (pid {shown}) holds the Chrome connection; \
-                 only one session at a time"
-            ),
-        }
-        c.call(Command::Shutdown).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while pid.is_some_and(daemon::alive) || paths.pid_file().exists() {
-            if tokio::time::Instant::now() > deadline {
-                bail!("the running Druzhe daemon did not stop; run `druzhe stop`");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    Ok(Claimed {
-        listener: daemon::bind(&socket).await?,
-        dashboard,
-    })
-}
-
 /// `druzhe mcp`: serves MCP on stdio until the client disconnects.
 pub async fn run(paths: Paths, config: Config) -> Result<()> {
     // stdout is the protocol; logs go to stderr, which hosts keep.
@@ -1414,81 +1317,109 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
         .with_writer(std::io::stderr)
         .try_init();
 
-    let claimed = claim_socket(&paths).await?;
     let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
-    let overlay = config.chrome.overlay;
-    let svc = Arc::new(Service::open(paths.clone(), config).await?);
-    svc.set_mode("mcp");
-    svc.set_host_overlay(overlay).await;
-    let confirms = svc.confirm_hub().map(|h| h.subscribe());
-    // The user's open dashboard tab reconnects to the same port with the same token.
-    let dashboard = match claimed.dashboard {
-        Some((port, token)) => match crate::ui::serve_dashboard(svc.clone(), port, token).await {
-            Ok(d) => Some(d.server),
-            Err(e) => {
-                tracing::warn!("dashboard not served again: {e:#}");
-                None
-            }
-        },
-        None => None,
-    };
-    let sock = tokio::spawn(daemon::serve(claimed.listener, svc.clone(), Duration::MAX));
-    let result = async {
-        let running = Mcp::new(svc.clone(), Fetchira::from_env())
-            .serve(rmcp::transport::stdio())
-            .await
-            .context("MCP handshake")?;
-        if let Some(rx) = confirms {
-            tokio::spawn(answer_confirms(rx, running.peer().clone(), timeout));
-        }
-        running.waiting().await?;
-        anyhow::Ok(())
+    let (remote, asks) = Remote::new(paths.clone());
+    // Early, for the profile keys in the instructions. A refusal (another version in use)
+    // is said again by every tool until it is resolved.
+    if let Err(e) = remote.session().await {
+        tracing::warn!("{e:#}");
     }
-    .await;
-    sock.abort();
-    if let Some(d) = dashboard {
-        d.abort();
-    }
-    let _ = std::fs::remove_file(paths.socket());
-    if svc.dashboard_url().is_some() {
-        crate::ui::forget_dashboard(&paths);
-    }
-    result
+    let running = Mcp::new(remote, paths, Fetchira::from_env())
+        .serve(rmcp::transport::stdio())
+        .await
+        .context("MCP handshake")?;
+    tokio::spawn(answer_confirms(asks, running.peer().clone(), timeout));
+    running.waiting().await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::Parts;
+    use crate::confirm::ConfirmHub;
+    use crate::daemon::{self, Client};
+    use crate::service::{Parts, Service};
     use crate::testkit::{FakeBrowser, Fixed, audit_lines, temp_dir};
-    use bagent_core::Ref;
+    use bagent_core::{Flow, Ref};
+    use bagent_flow::FlowStore;
     use bagent_guard::{AuditLog, Vault};
     use std::sync::atomic::AtomicUsize;
 
-    async fn mcp(name: &str, decision: Decision) -> (Mcp, Arc<FakeBrowser>) {
-        mcp_in(&temp_dir(name), decision).await
+    /// An MCP server whose daemon (`svc`) serves on a test socket in this process.
+    struct Host {
+        m: Mcp,
+        svc: Arc<Service>,
+        store: FlowStore,
+        /// The confirmations of this session's actions, as elicitation gets them.
+        asks: mpsc::UnboundedReceiver<Ask>,
+        remote: Arc<Remote>,
     }
 
-    async fn mcp_in(dir: &std::path::Path, decision: Decision) -> (Mcp, Arc<FakeBrowser>) {
-        let paths = Paths {
+    impl std::ops::Deref for Host {
+        type Target = Mcp;
+        fn deref(&self) -> &Mcp {
+            &self.m
+        }
+    }
+
+    fn test_paths(dir: &std::path::Path) -> Paths {
+        Paths {
             config_dir: dir.join("c"),
             data_dir: dir.join("d"),
             runtime_dir: dir.join("r"),
-        };
-        let svc = Service::from_parts(Parts {
+        }
+    }
+
+    async fn parts(paths: &Paths, vault: &str, confirm: Arc<dyn bagent_core::Confirm>) -> Parts {
+        Parts {
             paths: paths.clone(),
             config: Config::default(),
             store: FlowStore::in_memory().await.unwrap(),
             audit: AuditLog::open(&paths.audit_log()).unwrap(),
-            vault: Vault::from_toml("").unwrap(),
-            confirm: Arc::new(Fixed(decision, AtomicUsize::new(0))),
-        });
+            vault: Vault::from_toml(vault).unwrap(),
+            confirm,
+        }
+    }
+
+    /// Serves `svc` on its socket, as `druzhe daemon` does, and connects a host to it.
+    async fn serve(svc: Service) -> Host {
+        let svc = Arc::new(svc);
+        let listener = daemon::bind(&svc.paths.socket()).await.unwrap();
+        tokio::spawn(daemon::serve(
+            listener,
+            svc.clone(),
+            Duration::from_secs(600),
+        ));
+        client(&svc)
+    }
+
+    /// Another agent's `druzhe mcp` on the same daemon.
+    fn client(svc: &Arc<Service>) -> Host {
+        let (remote, asks) = Remote::new(svc.paths.clone());
+        Host {
+            m: Mcp::new(
+                remote.clone(),
+                svc.paths.clone(),
+                Fetchira::new("bagent-no-such-fetchira"),
+            ),
+            svc: svc.clone(),
+            store: svc.store(),
+            asks,
+            remote,
+        }
+    }
+
+    async fn mcp(name: &str, decision: Decision) -> (Host, Arc<FakeBrowser>) {
+        mcp_in(&temp_dir(name), decision).await
+    }
+
+    async fn mcp_in(dir: &std::path::Path, decision: Decision) -> (Host, Arc<FakeBrowser>) {
+        let paths = test_paths(dir);
+        let confirm = Arc::new(Fixed(decision, AtomicUsize::new(0)));
+        let svc = Service::from_parts(parts(&paths, "", confirm).await);
         let fake = Arc::new(FakeBrowser::new("https://shop.test/form"));
         svc.set_browser(fake.clone()).await;
-        (
-            Mcp::new(Arc::new(svc), Fetchira::new("bagent-no-such-fetchira")),
-            fake,
-        )
+        (serve(svc).await, fake)
     }
 
     fn act(action: &str, target: &str, value: Option<&str>) -> ActArgs {
@@ -1753,81 +1684,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_refuses_to_replace_another_mcp_session() {
-        // Each would hold its own Chrome connection.
-        let (m, _) = mcp("mcp-claim", Decision::Deny).await;
-        let paths = m.svc.paths.clone();
-        m.svc.set_mode("mcp");
-        let listener = daemon::bind(&paths.socket()).await.unwrap();
-        tokio::spawn(daemon::serve(
-            listener,
-            m.svc.clone(),
-            Duration::from_secs(60),
-        ));
-        let e = claim_socket(&paths).await.unwrap_err();
-        assert!(e.to_string().contains("MCP session"), "{e}");
-        // Still serving: nothing was shut down.
-        assert!(Client::connect(&paths.socket()).await.is_ok());
+    async fn two_sessions_share_one_daemon_and_outlive_each_other() {
+        let (a, fake) = mcp("mcp-two", Decision::Deny).await;
+        let b = client(&a.svc);
+        a.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        a.do_act(act("click", "e1", None).to_action().unwrap())
+            .await
+            .unwrap();
+        b.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        b.do_act(act("fill", "e1", Some("x")).to_action().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fake.acts.lock().unwrap().len(), 2);
+        assert_eq!(a.svc.sessions(), 2);
+
+        // One agent exits: the other keeps the daemon and the tab.
+        a.remote.close().await;
+        drop(a);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while b.svc.sessions() != 1 {
+            assert!(tokio::time::Instant::now() < deadline, "session not closed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        b.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        b.do_act(act("click", "e1", None).to_action().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fake.acts.lock().unwrap().len(), 3);
+        assert!(
+            b.svc.current_tab_id().await.is_some(),
+            "the Chrome link went"
+        );
+        let mut c = Client::connect(&b.svc.paths.socket()).await.unwrap();
+        let st = c.call(Command::Status).await.unwrap().data.unwrap();
+        assert_eq!(
+            (st["connected"].clone(), st["sessions"].clone()),
+            (json!(true), json!(1))
+        );
     }
 
     #[tokio::test]
-    async fn mcp_takes_over_from_the_dashboard_keeping_its_port_and_token() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let dir = temp_dir("mcp-takeover");
-        let paths = Paths {
-            config_dir: dir.join("c"),
-            data_dir: dir.join("d"),
-            runtime_dir: dir.join("r"),
-        };
-        // A stand-in `druzhe ui` process: a child to stop, its pid file, port and token.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
+    async fn a_client_of_another_version_is_told_which_runs_and_changes_nothing() {
+        let (a, _) = mcp("mcp-version", Decision::Deny).await;
+        a.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        let (old, _asks) = Remote::with_version(a.svc.paths.clone(), "0.0.1");
+        let e = format!("{:#}", old.session().await.unwrap_err());
+        assert!(e.contains(crate::updates::CURRENT), "{e}");
+        assert!(e.contains("0.0.1") && e.contains("druzhe stop"), "{e}");
+        let e = format!("{:#}", old.call(Command::Tabs).await.unwrap_err());
+        assert!(e.contains("0.0.1"), "every call says so: {e}");
+        // The daemon and the other session go on.
+        assert_eq!(a.svc.sessions(), 1);
+        a.do_snapshot(SnapshotArgs::default()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unused_daemon_of_another_version_steps_aside() {
+        let dir = temp_dir("mcp-replace");
+        let paths = test_paths(&dir);
+        let confirm = Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0)));
+        let svc = Arc::new(Service::from_parts(parts(&paths, "", confirm).await));
         let listener = daemon::bind(&paths.socket()).await.unwrap();
-        std::fs::write(paths.pid_file(), format!("{pid}\n")).unwrap();
-        std::fs::write(paths.ui_port_file(), "48133\n").unwrap();
-        std::fs::write(crate::ui::token_file(&paths), "s3cret").unwrap();
-        let p = paths.clone();
-        let (stopped, on_stop) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (r, mut w) = stream.into_split();
-                let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    let req: Value = serde_json::from_str(&l).unwrap();
-                    let data = match req["action"].as_str() {
-                        Some("status") => json!({"mode": "ui", "pid": pid}),
-                        _ => json!({"stopping": true}),
-                    };
-                    let resp = json!({"id": req["id"], "success": true, "data": data});
-                    w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
-                    if req["action"] == "shutdown" {
-                        // As `druzhe ui` exits: its files go, then the process.
-                        drop(lines);
-                        crate::ui::forget_dashboard(&p);
-                        let _ = std::fs::remove_file(p.pid_file());
-                        let _ = std::fs::remove_file(p.socket());
-                        let _ = stopped.send(());
-                        return;
-                    }
-                }
+        let server = tokio::spawn(daemon::serve(listener, svc, Duration::from_secs(600)));
+        let mut c = Client::connect(&paths.socket()).await.unwrap();
+        let cmd = Command::Session {
+            version: "0.0.1".into(),
+            client: None,
+        };
+        let r = c.call(cmd).await.unwrap();
+        assert_eq!(r.data, Some(json!({"replace": true})), "{r:?}");
+        let done = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(done.is_ok(), "the daemon did not stop to be replaced");
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_reaches_only_the_session_that_acted() {
+        let dir = temp_dir("mcp-asks");
+        let paths = test_paths(&dir);
+        let hub = ConfirmHub::new(Duration::from_secs(10), vec![]);
+        let svc = Service::from_parts(parts(&paths, "", hub.clone()).await).with_hub(hub);
+        let fake = Arc::new(FakeBrowser::new("https://shop.test/form"));
+        svc.set_browser(fake.clone()).await;
+        let mut a = serve(svc).await;
+        let mut b = client(&a.svc);
+        b.remote.session().await.unwrap();
+        a.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        let acting = tokio::spawn({
+            let m = a.m.clone();
+            async move {
+                m.do_act(act("click", "e2", None).to_action().unwrap())
+                    .await
             }
         });
-        let claiming = tokio::spawn({
-            let paths = paths.clone();
-            async move { claim_socket(&paths).await }
-        });
-        on_stop.await.unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
-        let claimed = claiming.await.unwrap().unwrap();
-        assert_eq!(claimed.dashboard, Some((48133, Some("s3cret".into()))));
-        // The socket is ours now.
-        assert!(Client::connect(&paths.socket()).await.is_ok());
-        drop(claimed);
+        let ask = tokio::time::timeout(Duration::from_secs(5), a.asks.recv())
+            .await
+            .expect("the acting session was not asked")
+            .unwrap();
+        assert!(ask.req.summary.contains("Submit"), "{:?}", ask.req);
+        assert!(b.asks.try_recv().is_err(), "another session was asked");
+        ask.respond(Decision::Approve);
+        let out = acting.await.unwrap().unwrap();
+        assert!(out.starts_with("ok"), "{out}");
+        assert_eq!(fake.acts.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1836,7 +1794,7 @@ mod tests {
         assert!(m.do_flow_save(FlowSaveArgs::default()).await.is_err());
     }
 
-    async fn saved(m: &Mcp) -> Flow {
+    async fn saved(m: &Host) -> Flow {
         m.do_snapshot(SnapshotArgs::default()).await.unwrap();
         m.do_act(act("click", "e1", None).to_action().unwrap())
             .await
@@ -2013,9 +1971,11 @@ mod tests {
     #[tokio::test]
     async fn record_start_and_stop_write_a_gif() {
         use crate::record::fake::{self, jpeg, until};
-        let (m, _) = mcp("mcp-rec", Decision::Deny).await;
+        let paths = test_paths(&temp_dir("mcp-rec"));
         let (cdp, _, live) = fake::live(&temp_dir("mcp-rec-gifs"));
-        let m = Mcp { live, ..m };
+        let confirm = Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0)));
+        let svc = Service::from_parts(parts(&paths, "", confirm).await).with_live(live.clone());
+        let m = serve(svc).await;
         let e = m.record_stop().await.unwrap_err();
         assert!(e.contains("not recording"), "{e}");
         let named = || {
@@ -2029,7 +1989,7 @@ mod tests {
         assert!(e.contains("already recording"), "{e}");
         until(|| cdp.count("Page.startScreencast") == 1).await;
         cdp.frame(1, &jpeg(16, 16, 10));
-        until(|| m.live.latest().is_some()).await;
+        until(|| live.latest().is_some()).await;
         let v: Value = serde_json::from_str(&m.record_stop().await.unwrap()).unwrap();
         let path = std::path::PathBuf::from(v["path"].as_str().unwrap());
         assert!(std::fs::read(&path).unwrap().starts_with(b"GIF89a"));
@@ -2080,7 +2040,8 @@ mod tests {
         assert!(!m.get_info().instructions.unwrap().contains("is available"));
         assert_eq!(ok_call(&m).await.unwrap(), "tabs");
 
-        let (m, _) = mcp_in(&dir, Decision::Approve).await;
+        // A new session.
+        let m = client(&m.svc);
         cache("999.0.0").save(&m.svc.paths.updates()).unwrap();
         let note = format!(
             "Druzhe 999.0.0 is available (you run {}). Tell the user; run `druzhe update` only \
@@ -2131,9 +2092,10 @@ mod tests {
         assert!(!dir.join("c").join("config.toml").exists());
     }
 
-    fn set_access(m: &Mcp, id: &str, access: crate::config::Access) {
+    fn set_access(m: &Host, id: &str, access: crate::config::Access) {
         let mut c = m.svc.live_config();
         c.agents.entry(id.into()).or_default().access = access;
+        crate::ui::settings::save(&m.paths.config_file(), &c).unwrap();
         m.svc.reload_config(c);
     }
 
@@ -2239,20 +2201,13 @@ mod tests {
             data_dir: dir.join("d"),
             runtime_dir: dir.join("r"),
         };
-        let svc = Service::from_parts(Parts {
-            paths: paths.clone(),
-            config: Config::default(),
-            store: FlowStore::in_memory().await.unwrap(),
-            audit: AuditLog::open(&paths.audit_log()).unwrap(),
-            vault: Vault::from_toml(
-                "full_name = \"Dana Whitfield\"\n\
-                 email = { value = \"dana@x.test\", origins = [\"https://x.test\"] }\n\
-                 [addr]\ncity = \"Portland\"\n",
-            )
-            .unwrap(),
-            confirm: Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0))),
-        });
-        let m = Mcp::new(Arc::new(svc), Fetchira::new("bagent-no-such-fetchira"));
+        let vault = "full_name = \"Dana Whitfield\"\n\
+                     email = { value = \"dana@x.test\", origins = [\"https://x.test\"] }\n\
+                     [addr]\ncity = \"Portland\"\n";
+        let confirm = Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0)));
+        let svc = Service::from_parts(parts(&paths, vault, confirm).await);
+        let m = serve(svc).await;
+        m.remote.session().await.unwrap();
         let text = m.get_info().instructions.unwrap();
         assert!(text.starts_with(INSTRUCTIONS));
         assert!(text.contains("{{profile.<key>}}"), "{text}");

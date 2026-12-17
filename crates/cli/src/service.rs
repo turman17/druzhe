@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -12,7 +12,7 @@ use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, Element, FILES_NOT_ATTACHED, Flow, Hold, Postcondition,
-    Snapshot, SnapshotOpts, Target, UPLOAD_REFUSED, upload_file,
+    Snapshot, SnapshotOpts, Step, Target, UPLOAD_REFUSED, upload_file,
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
@@ -139,21 +139,101 @@ struct Conn {
     /// `Browser.getVersion` product, e.g. `Chrome/131.0.6778.86` (direct only).
     chrome_version: Option<String>,
     tabs: HashMap<String, TabConn>,
+    /// The shared current tab: the CLI's, the dashboard's, and a session's until it opens or
+    /// switches to its own.
     current: Option<String>,
+    /// Each MCP session's own current tab, by session tag (`None`: it closed).
+    own: HashMap<String, Option<String>>,
+    /// The tab made current last, by anyone: the one the screencast shows.
+    shown: Option<String>,
 }
 
 impl Conn {
+    fn new(source: Option<Source>, cdp: Option<Arc<dyn CdpTransport>>) -> Self {
+        Self {
+            source,
+            cdp,
+            chrome_version: None,
+            tabs: HashMap::new(),
+            current: None,
+            own: HashMap::new(),
+            shown: None,
+        }
+    }
+
+    /// The current tab of `session` (see [`session`]), else the shared one.
+    fn current_in(&self, session: Option<&str>) -> Option<&String> {
+        match session.and_then(|s| self.own.get(s)) {
+            Some(own) => own.as_ref(),
+            None => self.current.as_ref(),
+        }
+    }
+
+    /// The current tab id of the request being served.
+    fn current_id(&self) -> Option<&String> {
+        self.current_in(session().as_deref())
+    }
+
     fn cur(&self) -> Option<&TabConn> {
-        self.current.as_ref().and_then(|id| self.tabs.get(id))
+        self.current_id().and_then(|id| self.tabs.get(id))
+    }
+
+    /// Makes `id` current for the request's session only, else the shared current tab.
+    fn make_current(&mut self, id: &str) {
+        match session() {
+            Some(s) => {
+                self.own.insert(s, Some(id.to_string()));
+            }
+            None => self.current = Some(id.to_string()),
+        }
+        self.shown = Some(id.to_string());
+    }
+
+    /// Unsets every current tab that is no longer attached.
+    fn drop_gone(&mut self) {
+        let Conn {
+            tabs,
+            current,
+            own,
+            shown,
+            ..
+        } = self;
+        for c in [current, shown].into_iter().chain(own.values_mut()) {
+            if c.as_ref().is_some_and(|id| !tabs.contains_key(id)) {
+                *c = None;
+            }
+        }
     }
 }
 
-/// The attached tab, counting ref generations: every snapshot renumbers refs and a navigation
-/// voids them, so an act on a ref from an older generation can be refused.
+/// Ref generations by tab: every snapshot renumbers a tab's refs and a navigation voids them.
+/// Numbers are unique across tabs, so a ref from one tab never passes as another's, and one
+/// session's snapshot leaves refs of another session's tab valid.
+#[derive(Default)]
+struct Generations {
+    next: AtomicU64,
+    tabs: Mutex<HashMap<String, u64>>,
+}
+
+impl Generations {
+    /// Voids the refs of `tab`; returns its new generation.
+    fn renew(&self, tab: &str) -> u64 {
+        let g = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.tabs).insert(tab.to_string(), g);
+        g
+    }
+
+    fn of(&self, tab: &str) -> Option<u64> {
+        lock(&self.tabs).get(tab).copied()
+    }
+}
+
+/// The attached tab, counting its ref generations (see `Generations`), so an act on a ref
+/// from an older generation can be refused.
 /// Also refuses actions while the user drives the tab or has pressed Stop.
 struct Counted {
     inner: Arc<dyn Browser>,
-    generation: Arc<AtomicU64>,
+    generation: Arc<Generations>,
     /// The tab's id in `Conn::tabs`.
     tab: String,
     activity: Arc<Activity>,
@@ -172,7 +252,7 @@ impl Counted {
 impl Browser for Counted {
     async fn snapshot(&self, opts: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
         let s = self.inner.snapshot(opts).await?;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.renew(&self.tab);
         Ok(s)
     }
 
@@ -180,7 +260,7 @@ impl Browser for Counted {
         self.check()?;
         let out = self.inner.act(action).await?;
         if out.navigated {
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.generation.renew(&self.tab);
         }
         Ok(out)
     }
@@ -193,7 +273,7 @@ impl Browser for Counted {
         self.check()?;
         let out = self.inner.act_holding(action, hold).await?;
         if out.as_ref().is_some_and(|o| o.navigated) {
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.generation.renew(&self.tab);
         }
         Ok(out)
     }
@@ -337,6 +417,8 @@ type TabReq = (TabOp, tokio::sync::oneshot::Sender<Result<String>>);
 /// the tab, so tab changes go back to `flow_run` (see `Service::tab_op`).
 struct ServiceTabs {
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
+    /// The run's MCP session: the replay runs on another thread, outside its `SESSION`.
+    session: Option<String>,
     ops: mpsc::UnboundedSender<TabReq>,
 }
 
@@ -353,7 +435,10 @@ impl ServiceTabs {
 #[async_trait::async_trait]
 impl TabHost for ServiceTabs {
     async fn current(&self) -> Option<Arc<dyn Browser>> {
-        Some(self.conn.lock().await.as_ref()?.cur()?.browser.clone())
+        let conn = self.conn.lock().await;
+        let c = conn.as_ref()?;
+        let id = c.current_in(self.session.as_deref())?;
+        Some(c.tabs.get(id)?.browser.clone())
     }
     async fn open(&self, url: &str) -> Result<String> {
         self.ask(TabOp::Open(url.into())).await
@@ -404,7 +489,8 @@ impl record::Source for ConnSource {
     async fn target(&self) -> Option<record::PageTarget> {
         let (target, browser) = {
             let conn = self.conn.lock().await;
-            let t = conn.as_ref()?.cur()?;
+            let c = conn.as_ref()?;
+            let t = c.tabs.get(c.shown.as_ref()?)?;
             ((t.cdp.clone()?, t.session.clone()), t.browser.clone())
         };
         let url = browser.url().await.ok()?;
@@ -511,8 +597,8 @@ pub struct Service {
     mode: Mutex<&'static str>,
     /// The dashboard URL (with its token) under `druzhe ui`, for the extension's welcome.
     dashboard_url: Mutex<Option<String>>,
-    /// Ref generation of the attached tab (see `Counted`).
-    generation: Arc<AtomicU64>,
+    /// Ref generations of the attached tabs.
+    generation: Arc<Generations>,
     /// One action or run at a time on the tab, across MCP, CLI, dashboard and `druzhe run`.
     action: Arc<tokio::sync::Mutex<()>>,
     /// What holds `action`, for the busy error.
@@ -528,6 +614,11 @@ pub struct Service {
     /// The release this process installed and has not restarted on yet (under `druzhe mcp`,
     /// until the agent reconnects): installing it again does nothing.
     installed: Mutex<Option<String>>,
+    /// The agents' `druzhe mcp` sessions connected now; the daemon stays up while any is.
+    sessions: AtomicUsize,
+    next_session: AtomicU64,
+    /// GIF recordings in progress, by the session that started them.
+    recordings: Mutex<HashMap<String, record::Recording>>,
 }
 
 impl Service {
@@ -594,6 +685,9 @@ impl Service {
             releases: Mutex::new(Arc::new(crate::updates::NoReleases)),
             update: Mutex::default(),
             installed: Mutex::default(),
+            sessions: AtomicUsize::new(0),
+            next_session: AtomicU64::new(1),
+            recordings: Mutex::default(),
         };
         svc.push_settings();
         svc.publish_update();
@@ -632,6 +726,20 @@ impl Service {
         Ok(svc)
     }
 
+    /// Asks by `hub` (as `open` does), so sessions get confirmations (tests).
+    #[cfg(test)]
+    pub(crate) fn with_hub(mut self, hub: Arc<ConfirmHub>) -> Self {
+        self.hub = Some(hub);
+        self
+    }
+
+    /// Screencasts and records from `live` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_live(mut self, live: Arc<Live>) -> Self {
+        self.live = live;
+        self
+    }
+
     /// Learned approvals, for listing and forgetting.
     pub fn learned(&self) -> &EffectsMemory {
         &self.learned
@@ -653,11 +761,10 @@ impl Service {
             page: None,
         };
         *self.conn.lock().await = Some(Conn {
-            source: None,
-            cdp: None,
-            chrome_version: None,
             tabs: HashMap::from([(EMBEDDED.to_string(), tab)]),
             current: Some(EMBEDDED.to_string()),
+            shown: Some(EMBEDDED.to_string()),
+            ..Conn::new(None, None)
         });
     }
 
@@ -984,8 +1091,7 @@ impl Service {
         self.relay.dashboard(url);
     }
 
-    /// Reported by `status`, so `druzhe mcp` knows whether it may replace this process, and
-    /// told to the extension.
+    /// Reported by `status`, and told to the extension.
     pub fn set_mode(&self, mode: &'static str) {
         *lock(&self.mode) = mode;
         self.relay
@@ -1013,13 +1119,8 @@ impl Service {
         self.relay.clone()
     }
 
-    /// Voids every ref handed out so far: the page they came from is no longer current.
-    fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
     fn counted(&self, inner: Arc<dyn Browser>, tab: &str) -> Arc<dyn Browser> {
-        self.bump();
+        self.generation.renew(tab);
         Arc::new(Counted {
             inner,
             generation: self.generation.clone(),
@@ -1057,6 +1158,34 @@ impl Service {
         self.shutdown.notified().await;
     }
 
+    /// Registers an MCP session; returns its tag, which prefixes its request ids
+    /// (`mcp-<tag>-<n>`, see [`session_of`]).
+    pub fn session_opened(&self) -> String {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        format!("s{}", self.next_session.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Ends session `tag`, dropping what it left running.
+    pub fn session_closed(&self, tag: &str) {
+        self.sessions.fetch_sub(1, Ordering::SeqCst);
+        lock(&self.recordings).remove(tag);
+        let (conn, tag) = (self.conn.clone(), tag.to_string());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Some(c) = conn.lock().await.as_mut() {
+                    c.own.remove(&tag);
+                }
+            });
+        }
+        self.touch();
+    }
+
+    /// The MCP sessions connected now.
+    pub fn sessions(&self) -> usize {
+        self.sessions.load(Ordering::SeqCst)
+    }
+
     pub async fn handle(&self, req: Request) -> Response {
         self.handle_with(req, None).await
     }
@@ -1064,7 +1193,14 @@ impl Service {
     /// `handle`, with a sink for the progress events a command emits (`run` steps).
     pub async fn handle_with(&self, req: Request, events: Option<Events>) -> Response {
         self.touch();
-        let res = self.dispatch(&req.id, req.cmd, events).await;
+        let res = match session_of(&req.id) {
+            Some(tag) => {
+                SESSION
+                    .scope(tag.to_string(), self.dispatch(&req.id, req.cmd, events))
+                    .await
+            }
+            None => self.dispatch(&req.id, req.cmd, events).await,
+        };
         self.touch();
         match self.reset_on_disconnect(res).await {
             Ok(data) => Response::ok(req.id, data),
@@ -1111,14 +1247,14 @@ impl Service {
                 generation,
             } => {
                 let _busy = self.exclusive("another client's action").await?;
-                if let (Some(Target::Ref(r)), Some(seen)) = (step.target(), generation) {
-                    let now = self.generation.load(Ordering::SeqCst);
-                    if seen != now {
-                        bail!(
-                            "stale ref {r}: the page was snapshotted again or navigated since \
-                             (snapshot {seen}, now {now}); take a new snapshot"
-                        );
-                    }
+                if let (Some(Target::Ref(r)), Some(seen), Some(now)) =
+                    (step.target(), generation, self.current_generation().await)
+                    && seen != now
+                {
+                    bail!(
+                        "stale ref {r}: the page was snapshotted again or navigated since, or \
+                         the current tab changed (snapshot {seen}, now {now}); take a new snapshot"
+                    );
                 }
                 // Stop cancels the act like a run, which withdraws its open question.
                 let stop = self.stoppable_act();
@@ -1204,7 +1340,160 @@ impl Service {
                 let _busy = self.exclusive("a `druzhe run` task").await?;
                 crate::run::run(self, id, args, events).await
             }
+            Command::Session { .. } => bail!("session is only served on the daemon socket"),
+            Command::SnapshotRaw { opts } => {
+                let (s, generation) = self.snapshot_gen(&opts).await?;
+                Ok(json!({"snapshot": s, "generation": generation}))
+            }
+            Command::ReadRaw { target } => {
+                let (url, text) = self.read_raw(target.as_ref()).await?;
+                Ok(json!({"url": url, "text": text}))
+            }
+            Command::CurrentTab => Ok(json!({"id": self.current_tab_id().await})),
+            Command::Overlay { on } => {
+                self.set_host_overlay(on).await;
+                Ok(json!({"overlay": on}))
+            }
+            Command::WaitForUser { reason, timeout_s } => {
+                let timeout = Duration::from_secs(timeout_s);
+                let task = task_id(id, "act");
+                let solved = self.handover(reason.as_deref(), timeout, &task).await?;
+                Ok(json!({"solved": solved}))
+            }
+            Command::Timing(mut t) => {
+                if t.task_id.is_empty() {
+                    t.task_id = task_id(id, "act");
+                }
+                self.record_timing(t);
+                Ok(json!({}))
+            }
+            Command::CheckUrl { url } => {
+                self.guard(&[])?.check_url(&url)?;
+                Ok(json!({"allowed": true}))
+            }
+            Command::FlowSave {
+                name,
+                steps,
+                url_patterns,
+                vars,
+                overwrite,
+                version,
+            } => {
+                self.flow_save(&name, steps, url_patterns, vars, overwrite, version)
+                    .await
+            }
+            Command::FlowHeal {
+                name,
+                index,
+                version,
+                step,
+            } => self.flow_heal(&name, index, version, *step).await,
+            Command::RecordStart { name } => {
+                let tag = session_of(id).unwrap_or(id).to_string();
+                let mut recs = lock(&self.recordings);
+                if let Some(r) = recs.get(&tag) {
+                    bail!("already recording to {}", r.path().display());
+                }
+                let r = self.live.record(&name)?;
+                let path = r.path().to_path_buf();
+                recs.insert(tag, r);
+                Ok(json!({"recording": true, "path": path}))
+            }
+            Command::RecordStop => {
+                let tag = session_of(id).unwrap_or(id);
+                let r = lock(&self.recordings)
+                    .remove(tag)
+                    .ok_or_else(|| anyhow!("not recording; call record_start first"))?;
+                Ok(json!({"path": r.stop().await?}))
+            }
         }
+    }
+
+    /// Stores recorded `steps` as flow `name`: a new flow, or with `overwrite` a new version
+    /// of the one at `version`.
+    async fn flow_save(
+        &self,
+        name: &str,
+        steps: Vec<Step>,
+        patterns: Vec<String>,
+        vars: Vec<String>,
+        overwrite: bool,
+        version: Option<u32>,
+    ) -> Result<Value> {
+        let version = match self.store.by_name(name).await? {
+            Some(f) if !overwrite => bail!(
+                "a flow named {:?} exists (version {}); pick another name, or pass \
+                 overwrite=true with version={} to replace it",
+                f.name,
+                f.version,
+                f.version
+            ),
+            Some(f) => {
+                let expected =
+                    version.ok_or_else(|| anyhow!("overwrite needs the version being replaced"))?;
+                self.store
+                    .replace_if(&f.id, expected, steps, &patterns, &vars)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "flow {:?} is at version {}, not {expected}",
+                            f.name, f.version
+                        )
+                    })?
+                    .version
+            }
+            None => {
+                let now = bagent_agent::unix_now();
+                let flow = Flow {
+                    id: bagent_agent::new_id(name),
+                    name: name.into(),
+                    version: 1,
+                    url_patterns: patterns,
+                    vars,
+                    steps,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.store.insert(&flow).await?;
+                1
+            }
+        };
+        Ok(json!({"name": name, "version": version}))
+    }
+
+    /// Replaces step `index` of flow `name` at `version`. A heal never drops the confirmation
+    /// an irreversible step had; `apply_heals` also re-classifies and checks the version
+    /// atomically.
+    async fn flow_heal(
+        &self,
+        name: &str,
+        index: usize,
+        version: u32,
+        mut step: Step,
+    ) -> Result<Value> {
+        let flow = self.flow(name).await?;
+        if flow.version != version {
+            bail!(
+                "flow {:?} is at version {}, not {}; run flow_run again",
+                flow.name,
+                flow.version,
+                version
+            );
+        }
+        let old = flow
+            .steps
+            .get(index)
+            .ok_or_else(|| anyhow!("flow {:?} has no step {}", flow.name, index))?;
+        step.irreversible |= old.irreversible;
+        let healed = bagent_flow::apply_heals(
+            &self.store,
+            &flow.id,
+            version,
+            vec![(index, step)],
+            &irreversible_reason,
+        )
+        .await?;
+        Ok(json!({"name": healed.name, "version": healed.version}))
     }
 
     async fn status(&self) -> Result<Value> {
@@ -1231,6 +1520,8 @@ impl Service {
             "socket": self.paths.socket(),
             "flows_db": self.paths.flows_db(),
             "idle_secs": self.idle_for().as_secs(),
+            "version": crate::updates::CURRENT,
+            "sessions": self.sessions(),
         }))
     }
 
@@ -1359,8 +1650,9 @@ impl Service {
             let t = self.attach_tab(&source, &cdp, tab.clone(), owner).await?;
             c.tabs.insert(tab.id.clone(), t);
         }
+        // The attached tab is everyone's until they open or switch to their own.
         c.current = Some(tab.id.clone());
-        self.bump();
+        c.make_current(&tab.id);
         let transport = match source {
             Source::Direct(_) => "direct",
             Source::Extension => "extension",
@@ -1394,11 +1686,8 @@ impl Service {
             Source::Extension => None,
         };
         *conn = Some(Conn {
-            source: Some(source.clone()),
-            cdp: Some(cdp.clone()),
             chrome_version,
-            tabs: HashMap::new(),
-            current: None,
+            ..Conn::new(Some(source.clone()), Some(cdp.clone()))
         });
         Ok(cdp)
     }
@@ -1538,9 +1827,8 @@ impl Service {
         let page = t.page.clone();
         let c = conn.as_mut().context("not connected")?;
         c.tabs.insert(id.clone(), t);
-        c.current = Some(id);
+        c.make_current(&id);
         drop(conn);
-        self.bump();
         // The new tab starts on about:blank: without this, a read right after sees nothing.
         if let Some(p) = page.filter(|_| url != "about:blank") {
             p.wait_opened().await;
@@ -1595,8 +1883,7 @@ impl Service {
                 .insert(id.to_string(), t);
         }
         let c = conn.as_mut().context("not connected")?;
-        c.current = Some(id.to_string());
-        self.bump();
+        c.make_current(id);
         // Working in the background Druzhe never pulls a tab to the front; CDP drives it unseen.
         if !self.live_config().chrome.background {
             front(c, &self.relay, id).await;
@@ -1654,16 +1941,18 @@ impl Service {
         }
         let c = conn.as_mut().context("not connected")?;
         c.tabs.remove(id);
-        if c.current.as_deref() == Some(id) {
-            c.current = None;
-        }
-        self.bump();
-        Ok(json!({"closed": id, "current": c.current}))
+        c.drop_gone();
+        Ok(json!({"closed": id, "current": c.current_id()}))
     }
 
     /// The browser id of the current tab, if any.
     pub async fn current_tab_id(&self) -> Option<String> {
-        self.conn.lock().await.as_ref()?.current.clone()
+        self.conn.lock().await.as_ref()?.current_id().cloned()
+    }
+
+    /// The ref generation of the current tab, if any.
+    async fn current_generation(&self) -> Option<u64> {
+        self.generation.of(&self.current_tab_id().await?)
     }
 
     /// Runs a replay's tab change; the replay's `flow_run` holds the tab.
@@ -1698,13 +1987,7 @@ impl Service {
         let attached = self.relay.attached_tabs();
         c.tabs
             .retain(|id, _| id.parse().is_ok_and(|n: i64| attached.contains(&n)));
-        if c.current
-            .as_ref()
-            .is_some_and(|id| !c.tabs.contains_key(id))
-        {
-            c.current = None;
-            self.bump();
-        }
+        c.drop_gone();
     }
 
     async fn tabs(&self) -> Result<Value> {
@@ -1731,9 +2014,9 @@ impl Service {
                 // The extension decides, and an attached tab is one it allowed.
                 Source::Extension => t.allowed || ours.is_some(),
             };
-            t.current = c.current.as_ref() == Some(&t.id);
+            t.current = c.current_id() == Some(&t.id);
         }
-        Ok(json!({"tabs": tabs, "current": c.current}))
+        Ok(json!({"tabs": tabs, "current": c.current_id()}))
     }
 
     /// The current tab, connecting with the config defaults first if needed.
@@ -1966,7 +2249,7 @@ impl Service {
         }
         .await;
         let s = self.reset_on_disconnect(res).await?;
-        Ok((s, self.generation.load(Ordering::SeqCst)))
+        Ok((s, self.current_generation().await.unwrap_or_default()))
     }
 
     /// The page URL and its visible text (or of `target`), not yet fenced.
@@ -2248,9 +2531,7 @@ impl Service {
             if let Some(c) = conn.as_mut() {
                 self.prune(c);
             }
-            !conn
-                .as_ref()
-                .is_some_and(|c| c.current.as_ref() == Some(&tab))
+            !conn.as_ref().is_some_and(|c| c.current_id() == Some(&tab))
         };
         if lost {
             Box::pin(self.switch_tab_within(&tab, timeout)).await?;
@@ -2634,6 +2915,7 @@ impl Service {
             let (ops, mut asks) = mpsc::unbounded_channel();
             let tabs = ServiceTabs {
                 conn: self.conn.clone(),
+                session: session(),
                 ops,
             };
             let tabs = TabsBrowser::new(tabs, self.current_tab_id().await);
@@ -2720,7 +3002,7 @@ fn ext_tab(conn: &tokio::sync::Mutex<Option<Conn>>) -> Option<i64> {
     let conn = conn.try_lock().ok()?;
     let c = conn.as_ref()?;
     (c.source == Some(Source::Extension))
-        .then(|| c.current.as_ref()?.parse().ok())
+        .then(|| c.current_id()?.parse().ok())
         .flatten()
 }
 
@@ -2781,7 +3063,7 @@ async fn front(c: &Conn, relay: &ExtRelay, id: &str) {
 async fn front_current(conn: &tokio::sync::Mutex<Option<Conn>>, relay: &ExtRelay) -> Option<i64> {
     let conn = conn.lock().await;
     let c = conn.as_ref()?;
-    let id = c.current.clone()?;
+    let id = c.current_id()?.clone();
     front(c, relay, &id).await;
     (c.source == Some(Source::Extension))
         .then(|| id.parse().ok())
@@ -2846,6 +3128,23 @@ async fn replay(
 
 /// Request ids of the MCP server's commands (its host model is the brain).
 pub const HOST_ID_PREFIX: &str = "mcp-";
+
+/// The session tag of an MCP request id (`mcp-<tag>-<n>`).
+pub fn session_of(id: &str) -> Option<&str> {
+    let (tag, _) = id.strip_prefix(HOST_ID_PREFIX)?.rsplit_once('-')?;
+    (!tag.is_empty()).then_some(tag)
+}
+
+tokio::task_local! {
+    /// The MCP session the request being served came from (`session_of` its id): its tabs
+    /// calls work on its own current tab. Unset for the CLI, the dashboard and schedules.
+    static SESSION: String;
+}
+
+/// The MCP session of the request being served, if any (see [`SESSION`]).
+fn session() -> Option<String> {
+    SESSION.try_with(Clone::clone).ok()
+}
 
 /// A CDP WebSocket on this machine. Any other host would get every filled value: it can
 /// report a bound origin (`https://bank.test`) for its fake page and the guard would trust it.
@@ -3001,11 +3300,10 @@ mod tests {
             page: None,
         };
         let conn = Arc::new(tokio::sync::Mutex::new(Some(Conn {
-            source: None,
-            cdp: None,
-            chrome_version: None,
             tabs: HashMap::from([("1".to_string(), tab)]),
             current: Some("1".into()),
+            shown: Some("1".into()),
+            ..Conn::new(None, None)
         })));
         let fence = Arc::new(Fence::default());
         *lock(&fence.ui_port) = Some(48125);
@@ -3734,13 +4032,10 @@ mod tests {
     async fn direct(name: &str) -> (Service, Arc<FakeChrome>) {
         let (s, _, _) = svc(name, Decision::Approve).await;
         let chrome = Arc::new(FakeChrome::default());
-        *s.conn.lock().await = Some(Conn {
-            source: Some(Source::Direct("ws://127.0.0.1:1/devtools/browser/x".into())),
-            cdp: Some(chrome.clone()),
-            chrome_version: None,
-            tabs: HashMap::new(),
-            current: None,
-        });
+        *s.conn.lock().await = Some(Conn::new(
+            Some(Source::Direct("ws://127.0.0.1:1/devtools/browser/x".into())),
+            Some(chrome.clone()),
+        ));
         (s, chrome)
     }
 
@@ -3959,6 +4254,103 @@ mod tests {
         ok(&s, click).await;
         assert_eq!(b.acts.lock().unwrap().len(), 1);
         assert!(a.acts.lock().unwrap().is_empty());
+    }
+
+    /// `cmd` as a request of MCP session `tag`.
+    fn as_session(tag: &str, mut cmd: Value) -> Value {
+        cmd["id"] = json!(format!("{HOST_ID_PREFIX}{tag}-1"));
+        cmd
+    }
+
+    #[tokio::test]
+    async fn each_session_acts_in_its_own_current_tab() {
+        let (s, shared, _) = svc("session-tabs", Decision::Approve).await;
+        let (a, b) = (
+            Arc::new(FakeBrowser::new("https://a.test/")),
+            Arc::new(FakeBrowser::new("https://b.test/")),
+        );
+        s.add_test_tab("A", a.clone(), true).await;
+        s.add_test_tab("B", b.clone(), true).await;
+        ok(
+            &s,
+            as_session("s1", json!({"action": "tab_switch", "tab_id": "A"})),
+        )
+        .await;
+        ok(
+            &s,
+            as_session("s2", json!({"action": "tab_switch", "tab_id": "B"})),
+        )
+        .await;
+
+        // Each snapshots its own tab; the other's snapshot leaves its refs valid.
+        let snap = json!({"action": "snapshot", "opts": {"interactive": true}});
+        let g1 = ok(&s, as_session("s1", snap.clone())).await["generation"].clone();
+        let g2 = ok(&s, as_session("s2", snap.clone())).await["generation"].clone();
+        let click = |g: &Value| {
+            json!({"action": "act", "generation": g,
+                   "step": {"action": "click", "target": {"ref": "e1"}}})
+        };
+        ok(&s, as_session("s1", click(&g1))).await;
+        ok(&s, as_session("s2", click(&g2))).await;
+        ok(&s, as_session("s1", click(&g1))).await;
+        assert_eq!(a.acts.lock().unwrap().len(), 2);
+        assert_eq!(b.acts.lock().unwrap().len(), 1);
+        // A ref from the other session's tab never passes as one of this tab's.
+        let e = call(&s, as_session("s1", click(&g2))).await.error.unwrap();
+        assert!(e.contains("stale ref"), "{e}");
+
+        // The CLI and a session that switched nowhere keep the shared tab.
+        ok(&s, click(&Value::Null)).await;
+        ok(&s, as_session("s3", click(&Value::Null))).await;
+        assert_eq!(shared.acts.lock().unwrap().len(), 2);
+        assert_eq!(a.acts.lock().unwrap().len(), 2);
+        let cur = |tag: &str| {
+            let s = &s;
+            let tag = tag.to_string();
+            async move { ok(s, as_session(&tag, json!({"action": "current_tab"}))).await["id"].clone() }
+        };
+        assert_eq!(cur("s1").await, "A");
+        assert_eq!(cur("s2").await, "B");
+        assert_eq!(cur("s3").await, EMBEDDED);
+    }
+
+    #[tokio::test]
+    async fn a_tab_one_session_opened_is_not_anothers_current() {
+        let (s, _) = direct("session-open").await;
+        let open = json!({"action": "tab_open", "url": "https://a.test/"});
+        assert_eq!(
+            ok(&s, as_session("s1", open.clone())).await["tab"]["id"],
+            "T1"
+        );
+        assert_eq!(ok(&s, as_session("s2", open)).await["tab"]["id"], "T2");
+        let tabs = |tag: &str| as_session(tag, json!({"action": "tabs"}));
+        assert_eq!(ok(&s, tabs("s1")).await["current"], "T1");
+        assert_eq!(ok(&s, tabs("s2")).await["current"], "T2");
+        // Nobody else got either tab as current.
+        assert!(ok(&s, json!({"action": "tabs"})).await["current"].is_null());
+        assert!(ok(&s, tabs("s3")).await["current"].is_null());
+
+        // Closing s1's tab leaves s1 with none, and s2 untouched.
+        let c = ok(
+            &s,
+            as_session("s1", json!({"action": "tab_close", "tab_id": "T1"})),
+        )
+        .await;
+        assert!(c["current"].is_null(), "{c}");
+        assert_eq!(ok(&s, tabs("s2")).await["current"], "T2");
+        // A session may still switch to another's tab on purpose.
+        ok(
+            &s,
+            as_session("s1", json!({"action": "tab_switch", "tab_id": "T2"})),
+        )
+        .await;
+        assert_eq!(ok(&s, tabs("s1")).await["current"], "T2");
+
+        // A session that ends forgets its current tab.
+        s.session_closed("s2");
+        tokio::task::yield_now().await;
+        let own = s.conn.lock().await.as_ref().unwrap().own.clone();
+        assert!(!own.contains_key("s2"), "{own:?}");
     }
 
     #[test]
@@ -4576,13 +4968,7 @@ mod tests {
 
     /// Makes `s` an extension connection with no tab yet.
     async fn on_extension(s: &Service) {
-        *s.conn.lock().await = Some(Conn {
-            source: Some(Source::Extension),
-            cdp: Some(s.relay.clone()),
-            chrome_version: None,
-            tabs: HashMap::new(),
-            current: None,
-        });
+        *s.conn.lock().await = Some(Conn::new(Some(Source::Extension), Some(s.relay.clone())));
     }
 
     /// Answers the daemon like the extension: `tabs` for list_tabs, `attach` as given, and
@@ -4931,11 +5317,9 @@ mod tests {
             page: Some(b),
         };
         *s.conn.lock().await = Some(Conn {
-            source: Some(Source::Extension),
-            cdp: Some(s.relay.clone()),
-            chrome_version: None,
             tabs: HashMap::from([("5".to_string(), tab)]),
             current: Some("5".into()),
+            ..Conn::new(Some(Source::Extension), Some(s.relay.clone()))
         });
         let s = Arc::new(s);
         let s2 = s.clone();
