@@ -29,7 +29,9 @@
 ## Flows
 - `flow_list` shows saved flows. `flow_run` replays one with `vars` and no model calls.
 - A broken step returns `needs_heal` with `step_index` and `version`; `flow_heal` replaces that step.
-- `flow_save` keeps this session's successful acts: `name`, optional `url_patterns`, and `vars` (a value
+- A task whose last act succeeded is saved as a flow by itself when it ends (the agent exits, or makes
+  no Druzhe call for 10 minutes), unless a flow already does the same.
+- `flow_save` keeps this session's successful acts under a name you choose: `name`, optional `url_patterns`, and `vars` (a value
   typed this session becomes `%name%`). Replacing a flow needs `overwrite` and its `version`.
 - `record_start` / `record_stop` record the attached tab to a GIF (max 90 s).
 

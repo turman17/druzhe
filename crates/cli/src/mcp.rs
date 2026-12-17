@@ -52,9 +52,6 @@ use crate::service::CAPTCHA_HINT;
 /// Default cap for `read`, to keep host context small.
 const READ_MAX_CHARS: usize = 20_000;
 
-/// A task ends when the host has been quiet this long, as the daemon's recap does.
-const TASK_QUIET: Duration = crate::activity::HOST_QUIET;
-
 const INSTRUCTIONS: &str = "Drives the user's own Chrome. Call snapshot, then act on its refs \
 (e.g. e3); put steps you can predict (form fields, then a click) into one batch call, and \
 don't add blind waits: acts already wait for the page to settle. To read a page, open it \
@@ -69,7 +66,7 @@ Successful acts are recorded, and a task that ends well is saved as a flow by it
 flow_save to save one under a name you choose. \
 Tabs: open your own tab with tab_open for each new site; use the user's tabs only when tabs \
 lists them as allowed; tab_open reuses your idle tab of the same site (new: true opens \
-another), and a name lets you switch by it. Your tabs close when your task ends. For open-ended requests (find, check, list), gather what you find, \
+another), and a name lets you switch by it. Your tabs close when your task ends (you exit, or make no call for 10 minutes). For open-ended requests (find, check, list), gather what you find, \
 report it, and ask the user which items to act on before starting any. To find where to go, \
 use web_search or a search-engine tab. On a CAPTCHA or any human check, call wait_for_user; \
 never try to solve it.";
@@ -159,7 +156,7 @@ pub struct Mcp {
     /// The first tool result of the session carried the update note (if there was one).
     noted: Arc<AtomicBool>,
     /// Tool calls running now, and when the last one ended: the host is quiet when none runs
-    /// for `TASK_QUIET`.
+    /// for `[daemon] task_idle_secs`.
     busy: Arc<AtomicUsize>,
     last_call: Arc<Mutex<Instant>>,
     /// What the last automatic save did, for the next tool result.
@@ -1077,9 +1074,11 @@ impl Mcp {
         *lock(&self.saved) = Some(note);
     }
 
-    /// No tool call has run for `quiet`.
-    fn quiet_for(&self, quiet: Duration) -> bool {
-        self.busy.load(Ordering::SeqCst) == 0 && lock(&self.last_call).elapsed() >= quiet
+    /// Ends the task when no tool call has run for `idle`, as the daemon does for its tabs.
+    async fn end_quiet_task(&self, idle: Duration) {
+        if self.busy.load(Ordering::SeqCst) == 0 && lock(&self.last_call).elapsed() >= idle {
+            self.auto_save().await;
+        }
     }
 
     async fn do_web(&self, tool: &str, args: Value, source: &str) -> Result<String> {
@@ -1556,6 +1555,7 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
         .try_init();
 
     let timeout = Duration::from_secs(config.guard.confirm_timeout_secs);
+    let idle = config.daemon.task_idle();
     let (remote, asks) = Remote::new(paths.clone());
     // Early, for the profile keys in the instructions. A refusal (another version in use)
     // is said again by every tool until it is resolved.
@@ -1576,9 +1576,7 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
             let mut tick = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tick.tick().await;
-                if m.quiet_for(TASK_QUIET) {
-                    m.auto_save().await;
-                }
+                m.end_quiet_task(idle).await;
             }
         })
     };
@@ -1855,6 +1853,30 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("repeats flow \"shop.test: Next\""), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_task_is_saved_only_once_quiet_for_task_idle_secs() {
+        let (m, _) = mcp("mcp-auto-idle", Decision::Deny).await;
+        m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        m.do_batch(vec![
+            act("fill", "e1", Some("ada")),
+            act("click", "e1", None),
+        ])
+        .await
+        .unwrap();
+        let idle = Config::default().daemon.task_idle();
+        let quiet_for = |d: u64| {
+            *lock(&m.last_call) = Instant::now().checked_sub(Duration::from_secs(d)).unwrap();
+        };
+        // A minute of thinking or waiting on the user is mid-task.
+        quiet_for(120);
+        m.end_quiet_task(idle).await;
+        assert!(m.store.list().await.unwrap().is_empty());
+        assert!(!lock(&m.session).steps.is_empty(), "the task goes on");
+        quiet_for(idle.as_secs() + 1);
+        m.end_quiet_task(idle).await;
+        assert_eq!(m.store.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

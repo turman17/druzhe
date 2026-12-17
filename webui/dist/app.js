@@ -4671,7 +4671,7 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
       disabled: busy,
       saved: saved,
       onChange: onCloseWhenDone,
-      desc: "When an agent's task ends (it goes quiet or disconnects), Druzhe closes the tabs that task opened. Your own tabs are never closed. Off: they stay, and the next task on the same site reuses them."
+      desc: "When an agent's task ends (10 minutes without a call, or it disconnects), Druzhe closes the tabs that task opened. Your own tabs are never closed. Off: they stay, and the next task on the same site reuses them."
     }), /*#__PURE__*/React.createElement("div", {
       className: "ba-set-sub"
     }, "In use"), used.length === 0 ? /*#__PURE__*/React.createElement(Row, {

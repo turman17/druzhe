@@ -2045,7 +2045,7 @@ impl Service {
     }
 
     /// The sessions whose task ended since the last call: disconnected, or no request for
-    /// `quiet` (the host is done, or waits on the user in chat).
+    /// `quiet` (`[daemon] task_idle_secs`: the host is done, or left).
     fn ended_tasks(&self, quiet: Duration) -> Vec<String> {
         let mut ended = std::mem::take(&mut *lock(&self.ended));
         lock(&self.seen).retain(|tag, (at, busy)| {
@@ -3038,7 +3038,8 @@ impl Service {
             loop {
                 tick.tick().await;
                 let Some(svc) = svc.upgrade() else { return };
-                for tag in svc.ended_tasks(activity::HOST_QUIET) {
+                let idle = svc.live_config().daemon.task_idle();
+                for tag in svc.ended_tasks(idle) {
                     svc.end_task(&tag).await;
                 }
             }
@@ -4831,6 +4832,22 @@ mod tests {
         ok(&s, as_session(&tag, json!({"action": "tabs"}))).await;
         s.session_closed(&tag);
         assert_eq!(s.ended_tasks(Duration::from_secs(60)), [tag]);
+    }
+
+    #[tokio::test]
+    async fn a_task_quiet_for_minutes_goes_on_until_task_idle_secs() {
+        // An agent thinking or waiting on the user in chat for a minute is mid-task.
+        let (s, _) = direct("tab-idle").await;
+        ok(&s, as_session("s1", json!({"action": "tabs"}))).await;
+        let idle = s.live_config().daemon.task_idle();
+        let quiet_for = |d: u64| {
+            let at = Instant::now().checked_sub(Duration::from_secs(d)).unwrap();
+            lock(&s.seen).get_mut("s1").unwrap().0 = at;
+        };
+        quiet_for(120);
+        assert!(s.ended_tasks(idle).is_empty());
+        quiet_for(idle.as_secs() + 1);
+        assert_eq!(s.ended_tasks(idle), ["s1"]);
     }
 
     #[test]

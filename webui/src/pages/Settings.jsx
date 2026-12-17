@@ -303,7 +303,7 @@
         <SwitchRow id="background" label="Work in the background" checked={background === true} disabled={busy} saved={saved} onChange={onBackground}
           desc="Druzhe's tabs open behind yours, in its Druzhe tab group, and never come to the front, so you keep working while it does. A check only you can pass, like a captcha, still shows you its tab. Off: its tabs come to the front." />
         <SwitchRow id="closetabs" label="Close tabs when done" checked={closeWhenDone === true} disabled={busy} saved={saved} onChange={onCloseWhenDone}
-          desc="When an agent's task ends (it goes quiet or disconnects), Druzhe closes the tabs that task opened. Your own tabs are never closed. Off: they stay, and the next task on the same site reuses them." />
+          desc="When an agent's task ends (10 minutes without a call, or it disconnects), Druzhe closes the tabs that task opened. Your own tabs are never closed. Off: they stay, and the next task on the same site reuses them." />
         <div className="ba-set-sub">In use</div>
         {used.length === 0
           ? <Row desc={c && c.status === 'connected' ? 'No tabs in use. Druzhe opens its own, or hand it one from the extension\'s side panel.' : 'Not connected to Chrome.'} />
