@@ -255,6 +255,15 @@ impl CdpBrowser {
         for m in ["Page.enable", "DOM.enable", "Runtime.enable"] {
             cdp.send(s, m, json!({})).await?;
         }
+        // A tab behind the user's is never focused: type-aheads and menus that close on blur
+        // would close before a click lands. The page acts as if focused; best effort.
+        let _ = cdp
+            .send(
+                s,
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            )
+            .await;
         cdp.send(s, AUTO_ATTACH, auto_attach_params()).await?;
         Ok(Self {
             state: tokio::sync::Mutex::new(State {

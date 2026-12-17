@@ -498,7 +498,15 @@ async fn click_hit_test_on_pseudo_elements() {
 async fn clicks_in_a_background_tab_wait_for_no_animation() {
     let e = open().await;
     e.go("drawer.html").await;
-    // Another tab in front: Chrome renders no frames here, so transitions never advance.
+    // Without the focus emulation Druzhe turns on (as when Chrome really hides the page, e.g. a
+    // minimized window), another tab in front means no frames: transitions never advance.
+    e.t.send(
+        Some(&e.session),
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": false }),
+    )
+    .await
+    .unwrap();
     e.t.send(None, "Target.createTarget", json!({"url": "about:blank"}))
         .await
         .unwrap();
@@ -833,6 +841,34 @@ async fn actions_wait_for_elements_that_are_late_or_briefly_gone() {
     e.eval("document.getElementById('fade').style.display = 'none'; setTimeout(() => { document.getElementById('fade').style.display = ''; }, 800)").await;
     e.act(click(css("#fade"))).await.unwrap();
     assert_eq!(e.eval("document.title").await, "faded");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_typeahead_in_a_background_tab_takes_a_picked_suggestion() {
+    let e = open().await;
+    e.go("typeahead.html").await;
+    // Another tab in front: without focus emulation this page is hidden and never focused, so
+    // its suggestions close (on blur) and the accessibility query waits on a frame forever.
+    e.t.send(None, "Target.createTarget", json!({"url": "about:blank"}))
+        .await
+        .unwrap();
+    assert_eq!(e.eval("document.hasFocus()").await, true);
+    e.act(Action::Type {
+        target: css("#loc"),
+        text: "Lis".into(),
+    })
+    .await
+    .unwrap();
+    e.act(Action::Click {
+        target: Locator::role("option", "Lisbon, Portugal").into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        e.eval("document.getElementById('loc').value").await,
+        "Lisbon, Portugal"
+    );
 }
 
 #[tokio::test]

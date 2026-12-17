@@ -15,6 +15,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   for an element that hasn't appeared yet or that a re-render briefly removed (finding a ref's
   element again by its role and name), and a click waits up to 2 seconds for a hidden element to
   show. A ref from a page that navigated away, or several matches, still fails at once.
+- In the background, Druzhe's tab acts as if it had focus (Chrome's focus emulation), so type-ahead
+  suggestion lists and menus that close on blur stay open for the click, and the page keeps
+  rendering; before, picking a suggestion did nothing and could hang for 30 s.
 
 ## [0.1.2] - 2026-12-08
 
