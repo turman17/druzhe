@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-17
+
 ### Added
 - Flows save themselves: an MCP task whose last act succeeded is saved as a flow when it ends
   (named `site: last click`), unless a flow already replays the same way. Every value it typed,
