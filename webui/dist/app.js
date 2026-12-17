@@ -220,7 +220,7 @@
 
   const TONE = {
     running: 'accent', waiting_confirm: 'warn', done: 'ok', ok: 'ok', healed: 'warn', failed: 'danger',
-    stopped: 'off', denied: 'danger', blocked: 'danger', approved: 'ok', error: 'danger',
+    stopped: 'off', denied: 'danger', unanswered: 'warn', blocked: 'danger', approved: 'ok', error: 'danger',
     connected: 'ok', connecting: 'warn', waiting: 'warn', not_set_up: 'warn', disconnected: 'danger',
   };
   function tone(status) {
@@ -3687,7 +3687,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     tone
   } = window.BA.view;
   const KINDS = ['', 'action', 'navigate', 'confirm', 'blocked', 'flow', 'error'];
-  const OUTCOMES = ['', 'ok', 'failed', 'approved', 'denied', 'blocked'];
+  const OUTCOMES = ['', 'ok', 'failed', 'approved', 'denied', 'unanswered', 'blocked'];
   function useDebounced(v, ms) {
     const [d, setD] = React.useState(v);
     React.useEffect(() => {

@@ -1060,6 +1060,10 @@ async fn flow_run(State(ui): State<Arc<Ui>>, Path(id): Path<String>, body: Bytes
             Ok(v) => match v["outcome"].as_str() {
                 Some("done") => (RunStatus::Done, None),
                 Some("denied") => (RunStatus::Stopped, Some("denied by the user".to_string())),
+                Some("unanswered") => (
+                    RunStatus::Stopped,
+                    Some("nobody answered the approval (timed out)".to_string()),
+                ),
                 _ => (
                     RunStatus::Failed,
                     Some(

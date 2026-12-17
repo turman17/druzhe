@@ -70,7 +70,7 @@ RunSummary    { id, task, status: RunStatus, mode: "standalone"|"host"|"replay",
 RunStatus     "running"|"waiting_confirm"|"done"|"failed"|"stopped"
 Run           RunSummary + { origin, steps: RunStep[], snapshot: SnapshotText|null, has_screenshot }
 RunStep       { n, at, tier: "replay"|"cheap"|"top"|"vision", model: string|null, action: core::Action,
-                summary, status: "ok"|"failed"|"healed"|"running"|"waiting_confirm"|"denied",
+                summary, status: "ok"|"failed"|"healed"|"running"|"waiting_confirm"|"denied"|"unanswered",
                 input_tokens, output_tokens, cache_read_tokens, cost_usd, duration_ms, error? }
 Totals        { llm_calls, input_tokens, output_tokens, cost_usd }
 SnapshotText  { url, title, text }                       // core::Snapshot minus refs
@@ -83,7 +83,7 @@ Schedule      "hourly" | "daily HH:MM"                   // 24h local time, as f
 Recap         core::RelayMsg::RunRecap fields + { ended_at }  // { task_id, title, steps, wall_ms, tokens?, cost_usd?, flow?, gif?, ended_at }
 FlowVersion   { version, updated_at, change }            // change: "recorded" | "healed step 3" | ...
 AuditEntry    { id, at, run_id, kind: "action"|"navigate"|"confirm"|"blocked"|"flow"|"error",
-                origin, summary, tier: Tier|null, outcome: "ok"|"failed"|"approved"|"denied"|"blocked" }
+                origin, summary, tier: Tier|null, outcome: "ok"|"failed"|"approved"|"denied"|"unanswered"|"blocked" }
 Usage         { days, by_task: UsageRow[], by_day: UsageRow[] }
 UsageRow      { key, label, runs, llm_calls, input_tokens, output_tokens, cost_usd, replay_steps, llm_steps }
                 // by_task: key = run_id, label = task; by_day: key = label = "YYYY-MM-DD"

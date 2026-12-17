@@ -2671,6 +2671,14 @@ impl Service {
                     json!({"flow": flow.name, "daemon_run_id": run_id, "outcome": "cancelled"}),
                 );
             }
+            // Nobody answered an approval: not a deny. The guard audited it.
+            Err(e)
+                if matches!(e.downcast_ref(), Some(bagent_flow::ReplayError::Browser(b))
+                    if b.code() == Some(bagent_core::Code::ApprovalTimeout)) =>
+            {
+                return Ok(json!({"flow": flow.name, "daemon_run_id": run_id,
+                    "outcome": "unanswered", "reason": e.to_string()}));
+            }
             r => r?,
         };
         let run = &report.run;
@@ -3413,6 +3421,45 @@ mod tests {
         assert_eq!(fake.acts.lock().unwrap().len(), 1);
         let lines = audit_lines(&paths.audit_log());
         assert_eq!(lines.last().unwrap()["decision"], "denied");
+    }
+
+    /// Answers nothing within its timeout.
+    struct TimedOut;
+
+    #[async_trait::async_trait]
+    impl bagent_core::Confirm for TimedOut {
+        async fn confirm(&self, _: &bagent_core::ConfirmRequest) -> bagent_core::Result<Decision> {
+            Err(bagent_core::Error::Denied(
+                "approval_timeout: nobody answered in 120s".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_run_unanswered_submit_is_not_denied() {
+        let (s, fake, paths) = svc_asking("rununanswered", Arc::new(TimedOut)).await;
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let r = call(
+            &s,
+            json!({"action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+        )
+        .await;
+        let d = r.data.unwrap();
+        assert_eq!(d["outcome"], "unanswered", "{d}");
+        assert!(
+            d["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("approval_timeout: "),
+            "{d}"
+        );
+        assert_eq!(fake.acts.lock().unwrap().len(), 1);
+        let last = audit_lines(&paths.audit_log()).pop().unwrap();
+        assert_eq!(last["decision"], "unanswered", "{last}");
     }
 
     #[tokio::test]

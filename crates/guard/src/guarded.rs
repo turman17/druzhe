@@ -436,7 +436,7 @@ impl Guarded {
                 self.log(
                     &req.origin,
                     &req.action,
-                    AuditDecision::Denied,
+                    AuditDecision::Unanswered,
                     Some(e.to_string()),
                 );
                 return Err(e);
@@ -2313,6 +2313,7 @@ mod tests {
         assert!(!err.may_have_run() && !g.user_denied(), "{err}");
         assert!(lock(&shop.acts).is_empty());
         let last = lines(&audit).pop().unwrap();
+        assert_eq!(last["decision"], "unanswered", "{last}");
         assert!(
             last["reason"]
                 .as_str()

@@ -43,6 +43,8 @@ struct Task {
     steps: u32,
     /// Hosts it acted on, in order, each once.
     sites: Vec<String>,
+    /// An approval in it timed out: nobody said no.
+    unanswered: bool,
 }
 
 pub struct Activity {
@@ -97,6 +99,7 @@ impl Activity {
         }
         let status = match e.decision {
             AuditDecision::Denied | AuditDecision::Blocked => "denied",
+            AuditDecision::Unanswered => "unanswered",
             _ if e.reason.as_deref().is_some_and(|r| r.starts_with("failed")) => "failed",
             _ => "ok",
         };
@@ -120,9 +123,11 @@ impl Activity {
                 last: Instant::now(),
                 steps: 0,
                 sites: Vec::new(),
+                unanswered: false,
             });
             t.last = Instant::now();
             t.steps += 1;
+            t.unanswered |= e.decision == AuditDecision::Unanswered;
             if let Some(h) = host(&e.origin)
                 && !t.sites.contains(&h)
             {
@@ -164,11 +169,14 @@ impl Activity {
     fn recap(&self, t: Task, flow: Option<&str>) {
         self.stopped.store(false, Ordering::SeqCst);
         let plural = if t.steps == 1 { "" } else { "s" };
-        let title = match flow {
+        let mut title = match flow {
             Some(f) => format!("Ran flow {f:?}: {} step{plural}", t.steps),
             None if t.sites.is_empty() => format!("{} step{plural}", t.steps),
             None => format!("{} step{plural} on {}", t.steps, t.sites.join(", ")),
         };
+        if t.unanswered {
+            title.push_str(" · stopped: nobody answered an approval (timed out)");
+        }
         let msg = RelayMsg::RunRecap {
             task_id: t.id,
             title,
@@ -398,6 +406,31 @@ mod tests {
         assert_eq!(
             (r["flow"].as_str(), r["cost_usd"].as_f64()),
             (Some("apply"), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn an_unanswered_approval_is_told_as_such() {
+        let (a, _) = activity(Duration::ZERO);
+        let mut rx = a.subscribe();
+        let reason = "approval_timeout: nobody answered; nothing ran";
+        a.step(
+            &entry(
+                "act:mcp-1",
+                click("Publish"),
+                AuditDecision::Unanswered,
+                Some(reason),
+            ),
+            None,
+        );
+        let (_, s) = next(&mut rx);
+        assert_eq!(s["status"], "unanswered");
+        a.tick();
+        let (name, r) = next(&mut rx);
+        assert_eq!(name, "run_recap");
+        assert_eq!(
+            r["title"],
+            "1 step on news.test · stopped: nobody answered an approval (timed out)"
         );
     }
 

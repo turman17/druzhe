@@ -173,6 +173,7 @@ fn step_status(d: &AuditDecision) -> &'static str {
     match d {
         AuditDecision::Allowed | AuditDecision::Approved => "ok",
         AuditDecision::Denied => "denied",
+        AuditDecision::Unanswered => "unanswered",
         AuditDecision::Blocked => "failed",
     }
 }
@@ -180,7 +181,9 @@ fn step_status(d: &AuditDecision) -> &'static str {
 fn audit_kind(e: &AuditEntry) -> &'static str {
     match (&e.decision, &e.action) {
         (AuditDecision::Blocked, _) => "blocked",
-        (AuditDecision::Approved | AuditDecision::Denied, _) => "confirm",
+        (AuditDecision::Approved | AuditDecision::Denied | AuditDecision::Unanswered, _) => {
+            "confirm"
+        }
         (_, Action::Navigate { .. }) => "navigate",
         _ => "action",
     }
@@ -191,6 +194,7 @@ fn outcome(d: &AuditDecision) -> &'static str {
         AuditDecision::Allowed => "ok",
         AuditDecision::Approved => "approved",
         AuditDecision::Denied => "denied",
+        AuditDecision::Unanswered => "unanswered",
         AuditDecision::Blocked => "blocked",
     }
 }
@@ -434,7 +438,7 @@ impl Runs {
             return RunStatus::Running;
         }
         match self.last_action(r).map(|e| &e.decision) {
-            Some(AuditDecision::Denied) => RunStatus::Stopped,
+            Some(AuditDecision::Denied | AuditDecision::Unanswered) => RunStatus::Stopped,
             Some(AuditDecision::Blocked) => RunStatus::Failed,
             _ => RunStatus::Done,
         }
@@ -481,8 +485,11 @@ impl Runs {
                 json!(e.action),
                 summary(e),
                 step_status(&e.decision),
-                matches!(e.decision, AuditDecision::Denied | AuditDecision::Blocked)
-                    .then(|| e.reason.clone().unwrap_or_else(|| "denied".into())),
+                matches!(
+                    e.decision,
+                    AuditDecision::Denied | AuditDecision::Unanswered | AuditDecision::Blocked
+                )
+                .then(|| e.reason.clone().unwrap_or_else(|| "denied".into())),
             ),
             Line::Tool(t) => (
                 json!({"action": t.tool}),
@@ -881,5 +888,32 @@ mod tests {
             ..Default::default()
         });
         assert_eq!((lim.len(), total), (1, 2));
+    }
+
+    #[test]
+    fn an_unanswered_approval_is_not_a_deny() {
+        let mut r = Runs::default();
+        let reason = "approval_timeout: nobody answered within 120s; nothing ran";
+        let mut e = entry("act:9-1", 1_000, AuditDecision::Unanswered);
+        e.reason = Some(reason.into());
+        let i = r.push(e);
+        let id = r.run_id(i).to_string();
+        assert_eq!(
+            r.run_status(&id, 1_000 + RUN_GAP_MS, &none()),
+            Some(RunStatus::Stopped)
+        );
+        let d = r.detail(&id, 1_000 + RUN_GAP_MS, &none()).unwrap();
+        assert_eq!(d["steps"][0]["status"], "unanswered");
+        assert_eq!(d["steps"][0]["error"], reason);
+        let (a, _) = r.audit(&AuditQuery {
+            outcome: Some("unanswered".into()),
+            ..Default::default()
+        });
+        assert_eq!((a.len(), a[0]["kind"].as_str()), (1, Some("confirm")));
+        let (denied, _) = r.audit(&AuditQuery {
+            outcome: Some("denied".into()),
+            ..Default::default()
+        });
+        assert!(denied.is_empty());
     }
 }
