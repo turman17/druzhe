@@ -6,7 +6,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ### Added
 - Flows save themselves: an MCP task whose last act succeeded is saved as a flow when it ends
-  (named `site: last click`, typed values as vars), unless a flow already does the same.
+  (named `site: last click`), unless a flow already replays the same way. Every value it typed,
+  selected or uploaded is a var, profile values are stored as placeholders, and a task whose page
+  address holds credentials (a token, a password) is not saved.
 - Settings › Tabs › "Work in the background" (`[chrome] background`, on by default): Druzhe's tabs
   open behind yours in its tab group and never come to the front, not when it opens, switches or
   clicks in them, so you keep working while it does. A check only you can pass (a captcha) still
@@ -19,6 +21,15 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - MCP tool `form`: every form field with label, kind, required, value, options, state and ref.
 
 ### Fixed
+- Agents sharing one Druzhe stay out of each other's way: an agent's `attach` changes only its own
+  current tab, it cannot close another agent's tab, its GIF recording shows only its own tab, a
+  disconnected agent's queued requests never run, and its approvals no longer wait on another
+  agent's session. A task's tabs and its saved flow end on the same clock, and a tab you took
+  over never closes with the task.
+- `batch` reports a failed step as an error (with the steps that ran before it), not a success.
+- A flow replay stops when the user says no to, or does not answer, an approval the live action
+  asked for, instead of trying to heal the step. The dashboard shows an approved action that then
+  failed in the browser as failed.
 - Druzhe no longer gives up the moment a target is missing: it keeps looking for up to 5 seconds
   for an element that hasn't appeared yet or that a re-render briefly removed (finding a ref's
   element again by its role and name), and a click waits up to 2 seconds for a hidden element to
