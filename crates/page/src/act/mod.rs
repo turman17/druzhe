@@ -8,6 +8,7 @@
 
 mod describe;
 mod form;
+mod forms;
 mod hold;
 mod keys;
 mod locate;
@@ -26,6 +27,7 @@ use crate::resolve::ResolvedNode;
 
 pub use describe::{describe_node, focused};
 pub use form::{check, fill, select, type_into, upload};
+pub(crate) use forms::snapshot as form_snapshot;
 pub use hold::{Held, Holding};
 pub use keys::{KeyCombo, press, type_text};
 pub use locate::{ContextCache, glob_match, locate_all, locate_unique};
@@ -51,6 +53,9 @@ pub struct Oopif {
 pub struct Frames {
     pub top: Option<String>,
     pub oopifs: HashMap<String, Oopif>,
+    /// Never bring the tab to the front (Druzhe works in the background, out of the user's
+    /// way): a click in a hidden tab only skips animations.
+    pub quiet: bool,
 }
 
 impl Frames {
@@ -58,6 +63,7 @@ impl Frames {
         Self {
             top: top.map(str::to_string),
             oopifs: HashMap::new(),
+            quiet: false,
         }
     }
 

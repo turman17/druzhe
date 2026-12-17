@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bagent_core::{Error, Result};
 
-use crate::discover;
+use serde_json::json;
+
+use crate::{CdpTransport, WsTransport, discover};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -69,6 +71,20 @@ impl Chrome {
         &self.user_data_dir
     }
 
+    /// With `BAGENT_TEST_BACKGROUND=1`, opens a blank tab in front so every tab already open
+    /// is a background one, as when the user works in another tab. Chrome hides those pages
+    /// and gives them no focus and no frames unless Druzhe's focus emulation keeps them going.
+    /// Call it once the page under test is attached.
+    pub async fn cover_if_asked(&self) -> Result<()> {
+        if !background_tests() {
+            return Ok(());
+        }
+        let t = WsTransport::connect(&self.ws_url).await?;
+        t.send(None, "Target.createTarget", json!({ "url": "about:blank" }))
+            .await?;
+        Ok(())
+    }
+
     async fn wait_for_port(&mut self) -> Result<String> {
         let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
         loop {
@@ -95,6 +111,11 @@ impl Drop for Chrome {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.user_data_dir);
     }
+}
+
+/// Whether `BAGENT_TEST_BACKGROUND=1` asks the Chrome tests to run every page in the background.
+pub fn background_tests() -> bool {
+    std::env::var("BAGENT_TEST_BACKGROUND").is_ok_and(|v| v == "1")
 }
 
 fn unique_temp_dir() -> Result<PathBuf> {

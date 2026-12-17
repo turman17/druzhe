@@ -121,10 +121,13 @@ async fn the_user_solves_the_captcha_and_the_handover_returns_solved() {
         },
     )
     .await;
+    chrome.cover_if_asked().await.unwrap();
     let tab = ok(
         &svc,
         Command::TabOpen {
             url: format!("{base}/captcha/"),
+            new: false,
+            name: None,
         },
     )
     .await["tab"]["id"]

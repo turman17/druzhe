@@ -3,7 +3,8 @@
 //! the extension popup gets a `confirm_ask`, and the fallbacks run (native dialog, then the
 //! terminal). The first answer wins and the rest are withdrawn: tickets report it, the popup
 //! gets `confirm_cancel`, and the dialog's future is dropped (which kills it). No answer
-//! within the timeout is a deny. Only the user reaches these channels, never a tool or page.
+//! within the timeout is `approval_timeout`, never a deny. Only the user reaches these
+//! channels, never a tool or page.
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -14,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bagent_core::relay::{RelayMsg, Remember};
-use bagent_core::{Confirm, ConfirmRequest, Decision, Result};
-use bagent_guard::{clean, clean_sending};
+use bagent_core::{Code, Confirm, ConfirmRequest, Decision, Error, Result};
+use bagent_guard::{clean, clean_sending, unanswered};
 use bagent_relay::ExtRelay;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -33,10 +34,16 @@ struct Inner {
     next_id: AtomicU64,
     /// Questions waiting for an answer, by id.
     open: Mutex<HashMap<u64, Open>>,
-    subscribers: Mutex<Vec<mpsc::UnboundedSender<Ticket>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
     popup: Mutex<Option<Arc<ExtRelay>>>,
     /// Where each human answer's delay is appended, for the dashboard's median.
     answers: Mutex<Option<PathBuf>>,
+}
+
+/// Where tickets go, and which questions it takes.
+struct Subscriber {
+    tx: mpsc::UnboundedSender<Ticket>,
+    wants: Box<dyn Fn(&ConfirmRequest) -> bool + Send + Sync>,
 }
 
 struct Open {
@@ -106,8 +113,20 @@ impl ConfirmHub {
 
     /// Every question from now on arrives here until the receiver is dropped.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<Ticket> {
+        self.subscribe_where(|_| true)
+    }
+
+    /// [`Self::subscribe`] to the questions `wants` takes only; the others never count it as
+    /// someone who can answer.
+    pub fn subscribe_where(
+        &self,
+        wants: impl Fn(&ConfirmRequest) -> bool + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<Ticket> {
         let (tx, rx) = mpsc::unbounded_channel();
-        lock(&self.inner.subscribers).push(tx);
+        lock(&self.inner.subscribers).push(Subscriber {
+            tx,
+            wants: Box::new(wants),
+        });
         rx
     }
 
@@ -205,6 +224,9 @@ impl Confirm for ConfirmHub {
 
         let mut listeners = false;
         lock(&hub.subscribers).retain(|s| {
+            if !(s.wants)(req) {
+                return !s.tx.is_closed();
+            }
             let t = Ticket {
                 id,
                 req: req.clone(),
@@ -212,7 +234,7 @@ impl Confirm for ConfirmHub {
                 done: done.clone(),
                 hub: Arc::downgrade(&self.inner),
             };
-            let up = s.send(t).is_ok();
+            let up = s.tx.send(t).is_ok();
             listeners |= up;
             up
         });
@@ -227,9 +249,9 @@ impl Confirm for ConfirmHub {
                 return std::future::pending().await;
             }
             match ask_fallbacks(&hub.fallbacks, req).await {
-                Some(d) => Some(d),
-                // Nobody else to ask either: deny now, never act without a human.
-                None if !listeners => None,
+                Some(d) => Ok(d),
+                // Nobody else to ask either: refuse now, never act without a human.
+                None if !listeners => Err(()),
                 None => std::future::pending().await,
             }
         };
@@ -240,18 +262,25 @@ impl Confirm for ConfirmHub {
                     if let Some(r) = remember {
                         bagent_guard::remember_answer(r);
                     }
-                    Some(d)
+                    Ok(d)
                 }
                 d = fallbacks => d,
             }
         })
-        .await
-        .ok()
-        .flatten();
-        if let Some(d) = decision {
-            hub.log_answer(asked.elapsed(), d);
+        .await;
+        match decision {
+            Ok(Ok(d)) => {
+                hub.log_answer(asked.elapsed(), d);
+                Ok(d)
+            }
+            // Not a "no" from the user: the host must not report it as one.
+            Ok(Err(())) => Err(Error::Denied(format!(
+                "{}: nobody answered the confirmation (no dashboard or popup open, and no \
+                 dialog or terminal answer)",
+                Code::ApprovalTimeout
+            ))),
+            Err(_) => Err(unanswered(hub.timeout)),
         }
-        Ok(decision.unwrap_or(Decision::Deny))
     }
 }
 
@@ -295,6 +324,8 @@ pub(crate) async fn ask_fallbacks(
     for f in fallbacks {
         match f.confirm(req).await {
             Ok(d) => return Some(d),
+            // Asked, but nobody answered: asking the next one would ask again.
+            Err(e) if e.code() == Some(Code::ApprovalTimeout) => return None,
             Err(e) => tracing::warn!("confirm fallback failed: {e}"),
         }
     }
@@ -390,6 +421,15 @@ mod tests {
         }
     }
 
+    /// A dialog that timed out unanswered.
+    struct Unanswered;
+    #[async_trait]
+    impl Confirm for Unanswered {
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Decision> {
+            Err(bagent_guard::unanswered(Duration::from_secs(1)))
+        }
+    }
+
     struct Always(Decision);
     #[async_trait]
     impl Confirm for Always {
@@ -422,6 +462,11 @@ mod tests {
     fn ask(h: &Arc<ConfirmHub>) -> tokio::task::JoinHandle<Decision> {
         let h = h.clone();
         tokio::spawn(async move { h.confirm(&req()).await.unwrap() })
+    }
+
+    fn ask_err(h: &Arc<ConfirmHub>) -> tokio::task::JoinHandle<Error> {
+        let h = h.clone();
+        tokio::spawn(async move { h.confirm(&req()).await.unwrap_err() })
     }
 
     #[tokio::test]
@@ -472,6 +517,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listener_for_other_questions_does_not_hold_off_the_dialog() {
+        // Another agent's session listens only for its own questions: this one goes to the
+        // dialog at once instead of waiting for an answer that never comes.
+        let h = hub(vec![Arc::new(Always(Decision::Approve))]);
+        let mut other = h.subscribe_where(|r| r.task_id == "act:mcp-s9-1");
+        let asked = tokio::time::timeout(Duration::from_secs(1), ask(&h));
+        assert_eq!(asked.await.unwrap().unwrap(), Decision::Approve);
+        assert!(other.try_recv().is_err(), "not its question");
+    }
+
+    #[tokio::test]
     async fn a_dialog_answer_withdraws_the_tickets() {
         let h = hub(vec![Arc::new(Failing), Arc::new(Always(Decision::Deny))]);
         h.set_native_dialog(true);
@@ -492,9 +548,10 @@ mod tests {
         let asked = ask(&h);
         dash.recv().await.unwrap().respond(Decision::Deny);
         assert_eq!(asked.await.unwrap(), Decision::Deny);
-        let asked = ask(&h);
+        let asked = ask_err(&h);
         let _unanswered = dash.recv().await.unwrap();
-        assert_eq!(asked.await.unwrap(), Decision::Deny);
+        let e = asked.await.unwrap();
+        assert_eq!(e.code(), Some(Code::ApprovalTimeout), "{e}");
         let lines: Vec<crate::overview::AnswerLine> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
@@ -505,22 +562,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_timeout_denies() {
+    async fn the_timeout_is_unanswered_not_denied() {
         let h = ConfirmHub::new(Duration::from_millis(50), vec![Arc::new(Failing)]);
         let mut dash = h.subscribe();
-        let asked = ask(&h);
+        let asked = ask_err(&h);
         let t = dash.recv().await.unwrap();
-        assert_eq!(asked.await.unwrap(), Decision::Deny);
+        let e = asked.await.unwrap();
+        assert!(e.to_string().starts_with("approval_timeout: "), "{e}");
         assert!(t.is_withdrawn());
     }
 
     #[tokio::test]
-    async fn nobody_to_ask_denies_at_once() {
+    async fn nobody_to_ask_refuses_at_once() {
         let h = hub(vec![Arc::new(Failing)]);
-        assert_eq!(ask(&h).await.unwrap(), Decision::Deny);
+        let e = ask_err(&h).await.unwrap();
+        assert_eq!(e.code(), Some(Code::ApprovalTimeout), "{e}");
         // A subscriber that went away does not count.
         drop(h.subscribe());
-        assert_eq!(ask(&h).await.unwrap(), Decision::Deny);
+        let e = ask_err(&h).await.unwrap();
+        assert_eq!(e.code(), Some(Code::ApprovalTimeout), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_dialog_asks_no_one_else() {
+        let h = hub(vec![
+            Arc::new(Unanswered),
+            Arc::new(Always(Decision::Approve)),
+        ]);
+        let e = ask_err(&h).await.unwrap();
+        assert_eq!(e.code(), Some(Code::ApprovalTimeout), "{e}");
     }
 
     #[tokio::test]

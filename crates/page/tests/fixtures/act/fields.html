@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Every field</title>
+<style>
+  body { font: 14px sans-serif; margin: 20px; }
+  .pill input { display: none; }
+  .pill { border: 1px solid #888; padding: 4px; cursor: pointer; }
+  [role=listbox] { border: 1px solid #888; }
+</style>
+</head>
+<body>
+  <h1>Every field</h1>
+  <input aria-label="Outside the form">
+  <form id="apply">
+    <p><label for="name">Full name *</label> <input id="name" value="Ada"></p>
+    <p><label>Email <input id="email" type="email" required></label></p>
+    <p><label>Password <input type="password" name="pw" value="secret"></label></p>
+    <p><textarea aria-label="Cover note">Hello</textarea></p>
+    <p><label>Country <select id="country"><option value="">Choose</option>
+      <option value="es">Spain</option><option value="fr" selected>France</option></select></label></p>
+    <fieldset><legend>Size</legend>
+      <label><input type="radio" name="size" value="s" required> Small</label>
+      <label><input type="radio" name="size" value="l" checked> Large</label>
+    </fieldset>
+    <fieldset><legend>Toppings</legend>
+      <label><input type="checkbox" name="top" checked> Cheese</label>
+      <label class="pill"><input type="checkbox" name="top"> Ham</label>
+    </fieldset>
+    <p><label><input type="checkbox" id="terms"> I agree</label></p>
+    <p><label for="city">City</label>
+      <input id="city" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="cities" value="Ma">
+      <ul id="cities" role="listbox">
+        <li role="option" aria-selected="true">Madrid</li><li role="option">Malaga</li>
+      </ul></p>
+    <p><label>Browser <input list="browsers" name="browser"></label>
+      <datalist id="browsers"><option value="Chrome"><option value="Firefox"></datalist></p>
+    <p><label>Resume <input id="cv" type="file" accept=".pdf" style="display:none"></label></p>
+    <p><span id="notify-label">Notify me</span>
+      <span role="switch" aria-checked="true" aria-labelledby="notify-label" tabindex="0">on</span></p>
+    <p><button type="button" aria-pressed="false">Bold</button>
+      <button type="submit">Send</button></p>
+  </form>
+</body>
+</html>

@@ -106,6 +106,7 @@ async fn recording_the_ats_form_while_filling_makes_a_gif() {
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
     let b = CdpBrowser::attach(t.clone(), Some(&session)).await.unwrap();
+    _chrome.cover_if_asked().await.unwrap();
     b.set_overlay(true).await.unwrap();
 
     let dir = std::env::temp_dir().join(format!("bagent-rec-chrome-{}", std::process::id()));
@@ -222,6 +223,7 @@ async fn host_overlay_follows_the_service_setting() {
     })
     .await
     .unwrap();
+    chrome.cover_if_asked().await.unwrap();
     svc.browser()
         .await
         .unwrap()

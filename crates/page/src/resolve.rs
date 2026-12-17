@@ -27,7 +27,7 @@ pub struct ResolvedNode {
 
 fn stale(r: Ref) -> Error {
     Error::NotFound(format!(
-        "ref {r} is stale: the page navigated or the frame was removed since the snapshot; \
+        "stale_ref: ref {r} is stale: the page navigated or the frame was removed since the snapshot; \
          take a new snapshot and use a fresh ref"
     ))
 }
@@ -39,9 +39,9 @@ pub async fn resolve_ref(
     refs: &RefMap,
     r: Ref,
 ) -> Result<ResolvedNode> {
-    let entry = refs
-        .get(r)
-        .ok_or_else(|| Error::NotFound(format!("unknown ref {r}; take a new snapshot")))?;
+    let entry = refs.get(r).ok_or_else(|| {
+        Error::NotFound(format!("stale_ref: unknown ref {r}; take a new snapshot"))
+    })?;
     let frame = entry.frame_id.as_deref();
     let session = match &entry.document {
         Some((s, _)) => s.clone(),
@@ -121,7 +121,7 @@ async fn find_by_role_name(
 ) -> Result<i64> {
     if entry.nth.is_some() {
         return Err(Error::NotFound(format!(
-            "ref {r} ({} {:?}) is stale and the snapshot had several matches; take a new snapshot",
+            "ambiguous: ref {r} ({} {:?}) is stale and the snapshot had several matches; take a new snapshot",
             entry.role, entry.name
         )));
     }
@@ -148,10 +148,10 @@ fn select_unique(nodes: &[AxNode], role: &str, name: &str, r: Ref) -> Result<i64
             .backend_dom_node_id
             .ok_or_else(|| Error::NotFound(format!("ref {r}: match has no DOM node"))),
         (Some(_), Some(_)) => Err(Error::NotFound(format!(
-            "ref {r} is stale and several {role} {name:?} elements now match; take a new snapshot"
+            "ambiguous: ref {r} is stale and several {role} {name:?} elements now match; take a new snapshot"
         ))),
         (None, _) => Err(Error::NotFound(format!(
-            "ref {r} is stale: no {role} {name:?} element on the page any more"
+            "stale_ref: ref {r} is stale: no {role} {name:?} element on the page any more"
         ))),
     }
 }
@@ -256,14 +256,19 @@ mod tests {
     async fn unknown_ref_is_an_error() {
         let (m, _) = map_with("button", "Go", 7, None);
         let e = go(FakePage::new("L1", vec![7], vec![], ax(&[])), &m, Ref(99)).await;
-        assert!(e.unwrap_err().to_string().contains("unknown ref @e99"));
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with("stale_ref: unknown ref @e99"), "{e}");
     }
 
     #[tokio::test]
     async fn navigated_document_makes_ref_stale() {
         let (m, r) = map_with("button", "Go", 7, None);
         let e = go(FakePage::new("L2", vec![7], vec![], ax(&[])), &m, r).await;
-        assert!(e.unwrap_err().to_string().contains("is stale"));
+        let e = e.unwrap_err().to_string();
+        assert!(
+            e.starts_with("stale_ref: ") && e.contains("is stale"),
+            "{e}"
+        );
     }
 
     #[tokio::test]
@@ -281,7 +286,8 @@ mod tests {
         let (m, r) = map_with("button", "Go", 7, None);
         let tree = ax(&[("button", "Go", 9), ("button", "Go", 10)]);
         let e = go(FakePage::new("L1", vec![9, 10], vec![], tree), &m, r).await;
-        assert!(e.unwrap_err().to_string().contains("several"));
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with("ambiguous: ") && e.contains("several"), "{e}");
     }
 
     #[tokio::test]
@@ -289,6 +295,10 @@ mod tests {
         let (m, r) = map_with("button", "Go", 7, Some(1));
         let tree = ax(&[("button", "Go", 9)]);
         let e = go(FakePage::new("L1", vec![9], vec![], tree), &m, r).await;
-        assert!(e.unwrap_err().to_string().contains("several matches"));
+        let e = e.unwrap_err().to_string();
+        assert!(
+            e.starts_with("ambiguous: ") && e.contains("several matches"),
+            "{e}"
+        );
     }
 }

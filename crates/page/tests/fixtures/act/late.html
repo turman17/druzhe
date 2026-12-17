@@ -1,0 +1,26 @@
+<!doctype html>
+<title>Late</title>
+<!-- Elements that are not there yet, are briefly gone in a re-render, or fade in. -->
+<button id="start" onclick="later()">Start</button>
+<div id="slot"></div>
+<div id="list"><button onclick="document.title = 'saved'">Save</button></div>
+<button id="rerender" onclick="rerender()">Re-render</button>
+<button id="fade" style="display: none" onclick="document.title = 'faded'">Continue</button>
+<script>
+  function later() {
+    setTimeout(() => {
+      const b = document.createElement('button');
+      b.textContent = 'Apply';
+      b.onclick = () => { document.title = 'applied'; };
+      document.getElementById('slot').append(b);
+    }, 1200);
+  }
+  // Like a form after an autocomplete pick: the list empties, then comes back with new nodes.
+  function rerender() {
+    const list = document.getElementById('list');
+    const html = list.innerHTML;
+    list.innerHTML = '';
+    setTimeout(() => { list.innerHTML = html; }, 700);
+    setTimeout(() => { document.getElementById('fade').style.display = ''; }, 600);
+  }
+</script>

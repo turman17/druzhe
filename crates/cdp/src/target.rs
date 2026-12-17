@@ -8,9 +8,20 @@ use crate::CdpTransport;
 
 /// Opens `url` in a new tab and returns its target id.
 pub async fn create_target(cdp: &dyn CdpTransport, url: &str) -> Result<String> {
-    let v = cdp
-        .send(None, "Target.createTarget", json!({"url": url}))
-        .await?;
+    create_target_with(cdp, url, false).await
+}
+
+/// `create_target`; with `background`, the tab opens without being brought to the front.
+pub async fn create_target_with(
+    cdp: &dyn CdpTransport,
+    url: &str,
+    background: bool,
+) -> Result<String> {
+    let mut params = json!({ "url": url });
+    if background {
+        params["background"] = true.into();
+    }
+    let v = cdp.send(None, "Target.createTarget", params).await?;
     v["targetId"]
         .as_str()
         .map(String::from)

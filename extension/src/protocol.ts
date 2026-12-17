@@ -88,6 +88,8 @@ export type RelayMsg =
   | { type: "close_tab"; tab_id: number }
   | { type: "activate_tab"; tab_id: number }
   | { type: "policy"; any_tab: boolean }
+  /** Daemon -> extension: label the Druzhe group `Druzhe · <label>`, or plain `Druzhe`. */
+  | { type: "group_label"; label?: string }
   | { type: "list_tabs" }
   | { type: "tabs"; tabs: TabInfo[] }
   | { type: "cdp"; tab_id?: number; session_id?: string; id: number; method: string; params: unknown }
@@ -216,6 +218,10 @@ export function parseObj(value: unknown): RelayMsg {
       return { type: "close_tab", tab_id: int(o, "tab_id") };
     case "activate_tab":
       return { type: "activate_tab", tab_id: int(o, "tab_id") };
+    case "group_label": {
+      const label = optStr(o, "label");
+      return { type: "group_label", ...(label !== undefined && { label }) };
+    }
     case "policy":
       return { type: "policy", any_tab: typeof o.any_tab === "boolean" ? o.any_tab : fail("any_tab must be a boolean") };
     case "welcome": {

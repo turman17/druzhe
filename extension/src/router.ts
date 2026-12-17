@@ -27,14 +27,17 @@ export interface Browser {
   createTab(url: string, active: boolean): Promise<{ id: number; windowId: number }>;
   closeTab(tabId: number): Promise<void>;
   activateTab(tabId: number): Promise<void>;
-  /** The tab groups in a window. */
-  queryGroups(windowId: number): Promise<{ id: number; title?: string }[]>;
+  /** The tab groups in a window, or in every window. */
+  queryGroups(windowId?: number): Promise<{ id: number; title?: string }[]>;
   /** Adds the tab to `groupId`, or to a new group when it is undefined; returns the group id. */
   groupTab(tabId: number, groupId?: number): Promise<number>;
   styleGroup(groupId: number, title: string, color: "orange"): Promise<void>;
 }
 
 export const GROUP_TITLE = "Druzhe";
+/** Druzhe's group: `Druzhe`, or `Druzhe · <label>` while the daemon labels it. */
+export const isDruzheGroup = (title?: string): boolean =>
+  title === GROUP_TITLE || (title?.startsWith(`${GROUP_TITLE} · `) ?? false);
 export const NOT_ALLOWED = "tab not allowed: ask the user to attach it in the Druzhe popup, or turn on Any tab";
 export const NOT_OWN = "only tabs Druzhe opened can be closed";
 
@@ -47,6 +50,8 @@ export interface RouterState {
 
 export class Router {
   state: RouterState = { attached: [], owners: new Map(), anyTab: false };
+  /** The title of Druzhe's groups (see `group_label`). */
+  private groupTitle = GROUP_TITLE;
 
   constructor(
     private browser: Browser,
@@ -161,6 +166,16 @@ export class Router {
         }
         return;
       }
+      case "group_label":
+        this.groupTitle = msg.label ? `${GROUP_TITLE} · ${msg.label}` : GROUP_TITLE;
+        try {
+          for (const g of await this.browser.queryGroups()) {
+            if (isDruzheGroup(g.title)) await this.browser.styleGroup(g.id, this.groupTitle, "orange");
+          }
+        } catch (e) {
+          console.warn("group label:", errorMessage(e));
+        }
+        return;
       default:
         // The rest flow extension -> daemon only.
         return;
@@ -226,9 +241,9 @@ export class Router {
   private async openTab(url: string, active: boolean): Promise<number> {
     const tab = await this.browser.createTab(url, active);
     this.setOwner(tab.id, "agent");
-    const group = (await this.browser.queryGroups(tab.windowId)).find((g) => g.title === GROUP_TITLE);
+    const group = (await this.browser.queryGroups(tab.windowId)).find((g) => isDruzheGroup(g.title));
     const groupId = await this.browser.groupTab(tab.id, group?.id);
-    if (group === undefined) await this.browser.styleGroup(groupId, GROUP_TITLE, "orange");
+    if (group === undefined) await this.browser.styleGroup(groupId, this.groupTitle, "orange");
     await this.debug(tab.id);
     return tab.id;
   }

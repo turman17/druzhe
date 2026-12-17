@@ -194,7 +194,7 @@
     agents: ['agents'],
     sites: ['allowlist'],
     folders: ['upload_dirs'],
-    tabs: ['any_tab'],
+    tabs: ['any_tab', 'background', 'close_tabs_when_done'],
     usage: ['read_agent_logs'],
     updates: ['updates'],
     models: ['providers', 'tiers'],
@@ -220,7 +220,7 @@
 
   const TONE = {
     running: 'accent', waiting_confirm: 'warn', done: 'ok', ok: 'ok', healed: 'warn', failed: 'danger',
-    stopped: 'off', denied: 'danger', blocked: 'danger', approved: 'ok', error: 'danger',
+    stopped: 'off', denied: 'danger', unanswered: 'warn', blocked: 'danger', approved: 'ok', error: 'danger',
     connected: 'ok', connecting: 'warn', waiting: 'warn', not_set_up: 'warn', disconnected: 'danger',
   };
   function tone(status) {
@@ -3687,7 +3687,7 @@ function _toPrimitive(t, r) { if ("object" != typeof t || !t) return t; var e = 
     tone
   } = window.BA.view;
   const KINDS = ['', 'action', 'navigate', 'confirm', 'blocked', 'flow', 'error'];
-  const OUTCOMES = ['', 'ok', 'failed', 'approved', 'denied', 'blocked'];
+  const OUTCOMES = ['', 'ok', 'failed', 'approved', 'denied', 'unanswered', 'blocked'];
   function useDebounced(v, ms) {
     const [d, setD] = React.useState(v);
     React.useEffect(() => {
@@ -4601,13 +4601,17 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
     }, "Save value")));
   }
 
-  // Settings › Tabs: "Any tab" (the extension's side panel switch is the same setting) and the tabs
-  // Druzhe may use, each with a way to take it back.
+  // Settings › Tabs: "Any tab" (the extension's side panel switch is the same setting), "Work in the background"
+  // (Druzhe stays out of the way), "Close tabs when done" and the tabs Druzhe may use, each with a way to take it back.
   function TabsCard({
     api,
     toast,
     anyTab,
     onAnyTab,
+    background,
+    onBackground,
+    closeWhenDone,
+    onCloseWhenDone,
     busy,
     saved,
     connection
@@ -4637,7 +4641,7 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
       }
     }, /*#__PURE__*/React.createElement("div", {
       className: "ba-ellipsis"
-    }, t.title || 'untitled'), /*#__PURE__*/React.createElement("div", {
+    }, t.name && /*#__PURE__*/React.createElement("strong", null, t.name, " \xB7 "), t.title || 'untitled'), /*#__PURE__*/React.createElement("div", {
       className: "mono ba-ellipsis ba-set-desc"
     }, t.url)), action);
     return /*#__PURE__*/React.createElement(Section, {
@@ -4652,6 +4656,22 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
       saved: saved,
       onChange: onAnyTab,
       desc: "Druzhe can read and act in every tab you have open. Off: only the tabs it opened and the ones you hand it. The extension's side panel has the same switch."
+    }), /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "background",
+      label: "Work in the background",
+      checked: background === true,
+      disabled: busy,
+      saved: saved,
+      onChange: onBackground,
+      desc: "Druzhe's tabs open behind yours, in its Druzhe tab group, and never come to the front, so you keep working while it does. A check only you can pass, like a captcha, still shows you its tab. Off: its tabs come to the front."
+    }), /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "closetabs",
+      label: "Close tabs when done",
+      checked: closeWhenDone === true,
+      disabled: busy,
+      saved: saved,
+      onChange: onCloseWhenDone,
+      desc: "When an agent's task ends (10 minutes without a call, or it disconnects), Druzhe closes the tabs that task opened. Your own tabs are never closed. Off: they stay, and the next task on the same site reuses them."
     }), /*#__PURE__*/React.createElement("div", {
       className: "ba-set-sub"
     }, "In use"), used.length === 0 ? /*#__PURE__*/React.createElement(Row, {
@@ -5133,10 +5153,18 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
       toast: toast,
       connection: live && live.connection,
       anyTab: draft.any_tab,
-      busy: busy === 'any_tab',
-      saved: saved === 'any_tab',
+      background: draft.background,
+      closeWhenDone: draft.close_tabs_when_done,
+      busy: ['any_tab', 'background', 'close_tabs_when_done'].includes(busy),
+      saved: ['any_tab', 'background', 'close_tabs_when_done'].includes(saved),
       onAnyTab: on => auto.save('any_tab', {
         any_tab: on
+      }),
+      onBackground: on => auto.save('background', {
+        background: on
+      }),
+      onCloseWhenDone: on => auto.save('close_tabs_when_done', {
+        close_tabs_when_done: on
       })
     }), /*#__PURE__*/React.createElement(UpdatesCard, {
       api: api,

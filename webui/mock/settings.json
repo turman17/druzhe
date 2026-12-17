@@ -38,6 +38,8 @@
   "read_agent_logs": true,
   "native_dialog": false,
   "any_tab": false,
+  "background": true,
+  "close_tabs_when_done": true,
   "updates": { "check": true, "auto_install": false },
   "upload_dirs": ["~/Documents/cv"],
   "approvals_mode": "ask",

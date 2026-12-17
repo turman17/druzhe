@@ -43,8 +43,8 @@ class FakeBrowser implements Browser {
   async activateTab(tabId: number) {
     this.calls.push(`activate ${tabId}`);
   }
-  async queryGroups(windowId: number) {
-    this.calls.push(`groups ${windowId}`);
+  async queryGroups(windowId?: number) {
+    this.calls.push(`groups ${windowId ?? "all"}`);
     return this.groups;
   }
   async groupTab(tabId: number, groupId?: number) {
@@ -244,6 +244,20 @@ describe("open_tab, close_tab", () => {
     browser.groups = [{ id: 4, title: "Druzhe" }];
     await router.handle({ type: "open_tab", url: "https://n.test/", active: false });
     expect(browser.calls).toEqual(["create 20 https://n.test/ false", "groups 1", "group 20 4", "attach 20"]);
+  });
+
+  it("labels Druzhe's groups, and keeps using a labelled group", async () => {
+    browser.groups = [{ id: 4, title: "Druzhe" }, { id: 3, title: "Work" }];
+    await router.handle({ type: "group_label", label: "mail" });
+    expect(browser.calls).toEqual(["groups all", "style 4 Druzhe · mail orange"]);
+    browser.groups = [{ id: 4, title: "Druzhe · mail" }];
+    browser.calls = [];
+    await router.handle({ type: "open_tab", url: "https://n.test/", active: false });
+    expect(browser.calls).toEqual(["create 20 https://n.test/ false", "groups 1", "group 20 4", "attach 20"]);
+    browser.calls = [];
+    await router.handle({ type: "group_label" });
+    expect(browser.calls).toEqual(["groups all", "style 4 Druzhe orange"]);
+    expect(sent).toEqual([{ type: "opened", tab_id: 20 }]);
   });
 
   it("answers a failed open with an error", async () => {

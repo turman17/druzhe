@@ -33,6 +33,12 @@ pub struct Patch {
     /// The agent may use any tab (`chrome.any_tab`).
     #[serde(default)]
     pub any_tab: Option<bool>,
+    /// Druzhe's tabs stay in the background, never in front (`chrome.background`).
+    #[serde(default)]
+    pub background: Option<bool>,
+    /// A task's tabs close when it ends (`chrome.close_tabs_when_done`).
+    #[serde(default)]
+    pub close_tabs_when_done: Option<bool>,
 }
 
 /// One agent's row; the view's `label` is ignored on the way in.
@@ -56,6 +62,8 @@ pub fn view(c: &Config, profile_keys: &[String]) -> Value {
         "sites": c.guard.allowlist,
         "upload_dirs": c.guard.upload_dirs,
         "any_tab": c.chrome.any_tab,
+        "background": c.chrome.background,
+        "close_tabs_when_done": c.chrome.close_tabs_when_done,
         "profile_keys": profile_keys,
     })
 }
@@ -105,6 +113,12 @@ pub fn apply(c: &mut Config, p: Patch, own: &[PathBuf]) -> Result<()> {
     if let Some(on) = p.any_tab {
         c.chrome.any_tab = on;
     }
+    if let Some(on) = p.background {
+        c.chrome.background = on;
+    }
+    if let Some(on) = p.close_tabs_when_done {
+        c.chrome.close_tabs_when_done = on;
+    }
     Ok(())
 }
 
@@ -129,9 +143,11 @@ pub const READ_TOOLS: &[&str] = &[
     "tab_open",
     "tab_switch",
     "tab_close",
+    "tab_rename",
     "attach",
     "navigate",
     "snapshot",
+    "form",
     "read",
     "wait",
     "wait_for_user",

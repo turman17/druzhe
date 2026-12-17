@@ -1205,7 +1205,7 @@ async fn a_linked_extension_shows_connected_with_its_tabs() {
     // Our own dashboard tab is never offered.
     assert_eq!(
         c["tabs"],
-        json!([{"id": "7", "url": "https://en.wikipedia.org/", "title": "W", "active": true, "owner": null}])
+        json!([{"id": "7", "url": "https://en.wikipedia.org/", "title": "W", "active": true, "owner": null, "name": null}])
     );
     let _link = ext.await.unwrap();
 }
@@ -1367,7 +1367,7 @@ async fn status_with(url: &str) -> reqwest::StatusCode {
 }
 
 #[tokio::test]
-async fn ui_start_serves_the_dashboard_from_the_mcp_process() {
+async fn ui_start_serves_the_dashboard_while_agents_use_the_daemon() {
     let paths = plain_paths("ui-start");
     let svc = plain_svc(&paths).await;
     let listener = daemon::bind(&paths.socket()).await.unwrap();
@@ -1378,16 +1378,17 @@ async fn ui_start_serves_the_dashboard_from_the_mcp_process() {
     ));
     let mut c = Client::connect(&paths.socket()).await.unwrap();
 
-    // A plain daemon exits when idle: it does not serve one.
+    // A daemon no agent uses exits when idle: it does not serve one.
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
     assert!(r.error.unwrap().contains("druzhe stop"));
 
-    svc.set_mode("mcp");
+    // An agent's `druzhe mcp` session.
+    svc.session_opened();
     let r = c.call(Command::UiStart { port: 0 }).await.unwrap();
     let url = r.data.unwrap()["url"].as_str().unwrap().to_string();
     assert_eq!(status_with(&url).await, reqwest::StatusCode::OK);
     assert_eq!(svc.dashboard_url().as_deref(), Some(url.as_str()));
-    // The token is kept for a takeover, readable only by the user.
+    // The token is kept for a restart, readable only by the user.
     let token = url.split_once("#token=").unwrap().1;
     let f = token_file(&paths);
     assert_eq!(std::fs::read_to_string(&f).unwrap(), token);

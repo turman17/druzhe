@@ -38,6 +38,8 @@
   {"type": "close_tab", "tab_id": 8},
   {"type": "activate_tab", "tab_id": 8},
   {"type": "policy", "any_tab": false},
+  {"type": "group_label", "label": "mail"},
+  {"type": "group_label"},
   {"type": "list_tabs"},
   {"type": "tabs", "tabs": [{"id": 7, "url": "https://x.test/", "title": "X", "active": true, "owner": "agent", "allowed": true, "group": true}]},
   {"type": "cdp", "id": 1, "method": "Runtime.evaluate", "params": {"expression": "1+1"}},

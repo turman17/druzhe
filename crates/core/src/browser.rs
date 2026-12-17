@@ -19,6 +19,10 @@ pub struct SnapshotOpts {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<u32>,
+    /// Form fields only (`form`): each field's label, kind, state, options and ref, radios and
+    /// checkboxes grouped. Takes `scope`; ignores the other options.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub form: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Typeahead</title>
+<!-- A location box like a job form's: suggestions show while the input has focus and close on
+     blur; picking one sets the value. -->
+<label>Location <input id="loc" autocomplete="off"
+  oninput="show()" onfocus="show()" onblur="setTimeout(hide, 0)"></label>
+<ul id="list" role="listbox" hidden></ul>
+<script>
+  const places = ['Lisbon, Portugal', 'London, United Kingdom', 'Los Angeles, CA'];
+  function show() {
+    const q = document.getElementById('loc').value.toLowerCase();
+    const list = document.getElementById('list');
+    list.innerHTML = '';
+    if (!q || !document.hasFocus()) { list.hidden = true; return; }
+    for (const p of places.filter((p) => p.toLowerCase().startsWith(q))) {
+      const li = document.createElement('li');
+      li.setAttribute('role', 'option');
+      li.textContent = p;
+      li.onmousedown = (e) => { e.preventDefault(); document.getElementById('loc').value = p; hide(); };
+      list.append(li);
+    }
+    list.hidden = list.children.length === 0;
+  }
+  function hide() { document.getElementById('list').hidden = true; }
+</script>

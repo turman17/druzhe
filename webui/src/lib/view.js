@@ -192,7 +192,7 @@
     agents: ['agents'],
     sites: ['allowlist'],
     folders: ['upload_dirs'],
-    tabs: ['any_tab'],
+    tabs: ['any_tab', 'background', 'close_tabs_when_done'],
     usage: ['read_agent_logs'],
     updates: ['updates'],
     models: ['providers', 'tiers'],
@@ -218,7 +218,7 @@
 
   const TONE = {
     running: 'accent', waiting_confirm: 'warn', done: 'ok', ok: 'ok', healed: 'warn', failed: 'danger',
-    stopped: 'off', denied: 'danger', blocked: 'danger', approved: 'ok', error: 'danger',
+    stopped: 'off', denied: 'danger', unanswered: 'warn', blocked: 'danger', approved: 'ok', error: 'danger',
     connected: 'ok', connecting: 'warn', waiting: 'warn', not_set_up: 'warn', disconnected: 'danger',
   };
   function tone(status) {

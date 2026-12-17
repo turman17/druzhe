@@ -82,6 +82,7 @@ async fn open() -> Env {
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
     let b = CdpBrowser::attach(t.clone(), Some(&session)).await.unwrap();
+    chrome.cover_if_asked().await.unwrap();
     Env {
         _chrome: chrome,
         t,
@@ -498,7 +499,15 @@ async fn click_hit_test_on_pseudo_elements() {
 async fn clicks_in_a_background_tab_wait_for_no_animation() {
     let e = open().await;
     e.go("drawer.html").await;
-    // Another tab in front: Chrome renders no frames here, so transitions never advance.
+    // Without the focus emulation Druzhe turns on (as when Chrome really hides the page, e.g. a
+    // minimized window), another tab in front means no frames: transitions never advance.
+    e.t.send(
+        Some(&e.session),
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": false }),
+    )
+    .await
+    .unwrap();
     e.t.send(None, "Target.createTarget", json!({"url": "about:blank"}))
         .await
         .unwrap();
@@ -794,6 +803,194 @@ async fn a_covering_toast_names_its_dismiss_button() {
 
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn actions_wait_for_elements_that_are_late_or_briefly_gone() {
+    let e = open().await;
+    e.go("late.html").await;
+    let click = |t: Target| Action::Click { target: t };
+
+    // Not there yet: the click waits for it to appear.
+    e.act(click(Locator::role("button", "Start").into()))
+        .await
+        .unwrap();
+    e.act(click(Locator::role("button", "Apply").into()))
+        .await
+        .unwrap();
+    assert_eq!(e.eval("document.title").await, "applied");
+
+    // A ref whose element a re-render removed and put back: found again once it is back.
+    let s =
+        e.b.snapshot(&SnapshotOpts {
+            interactive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let save = s
+        .refs
+        .iter()
+        .find(|r| r.name == "Save")
+        .map(|r| r.r#ref)
+        .expect("Save ref");
+    e.act(click(css("#rerender"))).await.unwrap();
+    e.act(click(Target::Ref(save))).await.unwrap();
+    assert_eq!(e.eval("document.title").await, "saved");
+
+    // Hidden a moment longer: the click waits for it to show.
+    e.act(click(Locator::role("button", "Re-render").into()))
+        .await
+        .unwrap();
+    e.eval("document.getElementById('fade').style.display = 'none'; setTimeout(() => { document.getElementById('fade').style.display = ''; }, 800)").await;
+    e.act(click(css("#fade"))).await.unwrap();
+    assert_eq!(e.eval("document.title").await, "faded");
+}
+
+/// Visibility, focus and animation frames in one second of the page (or frame) on `session`.
+async fn liveness(t: &dyn CdpTransport, session: &str) -> Value {
+    let r = t
+        .send(
+            Some(session),
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise(done => { let n = 0; const t0 = performance.now(); \
+                    const tick = () => (++n, performance.now() - t0 < 1000 \
+                        ? requestAnimationFrame(tick) : finish()); \
+                    const finish = () => done([document.visibilityState, document.hasFocus(), n]); \
+                    requestAnimationFrame(tick); setTimeout(finish, 1500); })",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        )
+        .await
+        .unwrap();
+    r["result"]["value"].clone()
+}
+
+fn assert_live(state: &Value, what: &str) {
+    assert_eq!(state[0], "visible", "{what}: {state}");
+    assert_eq!(state[1], true, "{what}: {state}");
+    // A hidden page renders none; a loaded machine running tests in parallel still a few.
+    assert!(
+        state[2].as_u64().unwrap() >= 5,
+        "{what}: no frames: {state}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_background_tab_stays_visible_focused_and_rendering() {
+    let e = open().await;
+    e.go("form.html").await;
+    // Another tab in front, as when the user works there.
+    e.t.send(None, "Target.createTarget", json!({"url": "about:blank"}))
+        .await
+        .unwrap();
+    assert_live(&liveness(e.t.as_ref(), &e.session).await, "attached");
+
+    // Across a same-site and a cross-site (new process) navigation.
+    e.go("next.html").await;
+    assert_live(&liveness(e.t.as_ref(), &e.session).await, "navigated");
+    e.b.act(&Action::Navigate {
+        url: e.base.replace("127.0.0.1", "localhost") + "/frames.html",
+    })
+    .await
+    .unwrap();
+    assert_live(&liveness(e.t.as_ref(), &e.session).await, "cross-site");
+
+    // An out-of-process iframe renders and takes focus.
+    e.until(Postcondition::ElementPresent(Locator {
+        frame_url_pattern: Some("*who=oop".into()),
+        ..Locator::css("#btn")
+    }))
+    .await;
+    let targets =
+        e.t.send(None, "Target.getTargets", json!({}))
+            .await
+            .unwrap();
+    let frame = targets["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "iframe")
+        .expect("the cross-site frame is out of process")["targetId"]
+        .clone();
+    let s =
+        e.t.send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": frame, "flatten": true}),
+        )
+        .await
+        .unwrap();
+    let frame_session = s["sessionId"].as_str().unwrap();
+    e.t.send(Some(frame_session), "Runtime.enable", json!({}))
+        .await
+        .unwrap();
+    // A frame has focus once something in it does, as a click on its field gives it.
+    e.t.send(
+        Some(frame_session),
+        "Runtime.evaluate",
+        json!({"expression": "document.getElementById('btn').focus()"}),
+    )
+    .await
+    .unwrap();
+    assert_live(&liveness(e.t.as_ref(), frame_session).await, "OOPIF");
+
+    // A re-attach (a restarted daemon): the old session goes, the new one keeps the page live.
+    let target =
+        e.t.send(Some(&e.session), "Target.getTargetInfo", json!({}))
+            .await
+            .unwrap()["targetInfo"]["targetId"]
+            .clone();
+    let s =
+        e.t.send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target, "flatten": true}),
+        )
+        .await
+        .unwrap();
+    let again = s["sessionId"].as_str().unwrap().to_string();
+    e.t.send(
+        None,
+        "Target.detachFromTarget",
+        json!({"sessionId": e.session}),
+    )
+    .await
+    .unwrap();
+    let _b = CdpBrowser::attach(e.t.clone(), Some(&again)).await.unwrap();
+    assert_live(&liveness(e.t.as_ref(), &again).await, "re-attached");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_typeahead_in_a_background_tab_takes_a_picked_suggestion() {
+    let e = open().await;
+    e.go("typeahead.html").await;
+    // Another tab in front: without focus emulation this page is hidden and never focused, so
+    // its suggestions close (on blur) and the accessibility query waits on a frame forever.
+    e.t.send(None, "Target.createTarget", json!({"url": "about:blank"}))
+        .await
+        .unwrap();
+    assert_eq!(e.eval("document.hasFocus()").await, true);
+    e.act(Action::Type {
+        target: css("#loc"),
+        text: "Lis".into(),
+    })
+    .await
+    .unwrap();
+    e.act(Action::Click {
+        target: Locator::role("option", "Lisbon, Portugal").into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        e.eval("document.getElementById('loc').value").await,
+        "Lisbon, Portugal"
+    );
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn rich_text_editor_takes_typed_text() {
     let e = open().await;
     e.go("editor.html").await;
@@ -1040,4 +1237,92 @@ async fn describe_follows_focus_into_frames() {
         .origin
         .expect("an out-of-process frame reports its own origin");
     assert_ne!(other, e.base);
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn form_lists_every_field_kind() {
+    let e = open().await;
+    e.go("fields.html").await;
+    let form = |scope: Option<&str>| SnapshotOpts {
+        form: true,
+        scope: scope.map(String::from),
+        ..Default::default()
+    };
+    let s = e.b.snapshot(&form(Some("#apply"))).await.unwrap();
+    // Refs differ by run; the rest is the listing.
+    let text: String = s
+        .text
+        .lines()
+        .map(|l| match l.split_once(" [ref=e") {
+            Some((a, b)) => format!("{a} [ref]{}\n", &b[b.find(']').unwrap() + 1..]),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    assert_eq!(
+        text,
+        r#"- text "Full name" [ref] required: Ada
+- text "Email" [ref] type=email required
+- text "Password" [ref] type=password: (set, hidden)
+- text "Cover note" [ref] type=textarea: Hello
+- select "Country" [ref]: France
+  options: "Choose", "Spain", "France" (selected)
+- radio group "Size" required:
+  - radio "Small" [ref] unchecked
+  - radio "Large" [ref] checked
+- checkbox group "Toppings":
+  - checkbox "Cheese" [ref] checked
+  - checkbox "Ham" [ref] unchecked
+- checkbox "I agree" [ref] unchecked
+- combobox "City" [ref] expanded=true: Ma
+  options: "Madrid" (selected), "Malaga"
+- combobox "Browser" [ref]
+  options: "Chrome", "Firefox"
+- file "Resume" [css=#cv] accept=.pdf
+- switch "Notify me" [ref] checked
+- toggle "Bold" [ref] not pressed
+"#
+    );
+    // Its refs act: the email, and the hidden "Ham" checkbox through its label.
+    let r = |name: &str| {
+        let line = s.text.lines().find(|l| l.contains(name)).unwrap();
+        let id = line
+            .split("[ref=e")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
+        Target::Ref(bagent_core::Ref(id.parse().unwrap()))
+    };
+    e.act(Action::Fill {
+        target: r("\"Email\""),
+        value: "ada@example.com".into(),
+    })
+    .await
+    .unwrap();
+    e.act(Action::Click {
+        target: r("\"Ham\""),
+    })
+    .await
+    .unwrap();
+    let s = e.b.snapshot(&form(Some("#apply"))).await.unwrap();
+    assert!(s.text.contains("required: ada@example.com"), "{}", s.text);
+    assert!(s.text.contains(r#"checkbox "Ham" [ref="#), "{}", s.text);
+    assert!(
+        !s.text.contains(r#"Ham" [ref=e14] unchecked"#)
+            && s.text
+                .lines()
+                .any(|l| l.contains("\"Ham\"") && l.ends_with(" checked")),
+        "{}",
+        s.text
+    );
+    // The whole page has the field outside the form too; a missing scope is an error.
+    let all = e.b.snapshot(&form(None)).await.unwrap();
+    assert!(
+        all.text.starts_with("- text \"Outside the form\""),
+        "{}",
+        all.text
+    );
+    assert!(e.b.snapshot(&form(Some("#nope"))).await.is_err());
 }

@@ -15,8 +15,8 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 pub use discover::{default_user_data_dirs, discover, parse_devtools_active_port};
-pub use launch::{Chrome, find_chrome};
-pub use target::{activate_target, close_target, create_target};
+pub use launch::{Chrome, background_tests, find_chrome};
+pub use target::{activate_target, close_target, create_target, create_target_with};
 pub use ws::WsTransport;
 
 /// A CDP event. `params` stays untyped so events from newer Chrome versions never fail to parse.

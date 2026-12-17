@@ -7,7 +7,7 @@
   const { fmtAgo, fmtMs, fmtTokens, fmtUsd, fmtClock, tone } = window.BA.view;
 
   const KINDS = ['', 'action', 'navigate', 'confirm', 'blocked', 'flow', 'error'];
-  const OUTCOMES = ['', 'ok', 'failed', 'approved', 'denied', 'blocked'];
+  const OUTCOMES = ['', 'ok', 'failed', 'approved', 'denied', 'unanswered', 'blocked'];
 
   function useDebounced(v, ms) {
     const [d, setD] = React.useState(v);

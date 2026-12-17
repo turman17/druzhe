@@ -174,6 +174,12 @@ pub enum RelayMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gif: Option<String>,
     },
+    /// Daemon -> extension: label the Druzhe tab group `Druzhe · <label>` (one named tab of
+    /// Druzhe's own), or plain `Druzhe` with none.
+    GroupLabel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
     /// Extension -> daemon: the user takes over a tab (`on: true`) or hands it back. While
     /// taken over, acts on that tab return "paused: the user is driving".
     Takeover {

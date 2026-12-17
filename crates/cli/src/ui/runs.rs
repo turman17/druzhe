@@ -169,10 +169,20 @@ fn summary(e: &AuditEntry) -> String {
     }
 }
 
-fn step_status(d: &AuditDecision) -> &'static str {
-    match d {
+/// An allowed or approved action that the browser then failed (the guard's `failed: ...`).
+fn failed(e: &AuditEntry) -> bool {
+    matches!(e.decision, AuditDecision::Allowed | AuditDecision::Approved)
+        && e.reason.as_deref().is_some_and(|r| r.starts_with("failed"))
+}
+
+fn step_status(e: &AuditEntry) -> &'static str {
+    if failed(e) {
+        return "failed";
+    }
+    match e.decision {
         AuditDecision::Allowed | AuditDecision::Approved => "ok",
         AuditDecision::Denied => "denied",
+        AuditDecision::Unanswered => "unanswered",
         AuditDecision::Blocked => "failed",
     }
 }
@@ -180,7 +190,9 @@ fn step_status(d: &AuditDecision) -> &'static str {
 fn audit_kind(e: &AuditEntry) -> &'static str {
     match (&e.decision, &e.action) {
         (AuditDecision::Blocked, _) => "blocked",
-        (AuditDecision::Approved | AuditDecision::Denied, _) => "confirm",
+        (AuditDecision::Approved | AuditDecision::Denied | AuditDecision::Unanswered, _) => {
+            "confirm"
+        }
         (_, Action::Navigate { .. }) => "navigate",
         _ => "action",
     }
@@ -191,6 +203,7 @@ fn outcome(d: &AuditDecision) -> &'static str {
         AuditDecision::Allowed => "ok",
         AuditDecision::Approved => "approved",
         AuditDecision::Denied => "denied",
+        AuditDecision::Unanswered => "unanswered",
         AuditDecision::Blocked => "blocked",
     }
 }
@@ -433,10 +446,14 @@ impl Runs {
         if r.tracked || now_ms.saturating_sub(r.last_ms) < RUN_GAP_MS {
             return RunStatus::Running;
         }
-        match self.last_action(r).map(|e| &e.decision) {
-            Some(AuditDecision::Denied) => RunStatus::Stopped,
-            Some(AuditDecision::Blocked) => RunStatus::Failed,
-            _ => RunStatus::Done,
+        match self.last_action(r) {
+            Some(e) if failed(e) => RunStatus::Failed,
+            Some(e) => match e.decision {
+                AuditDecision::Denied | AuditDecision::Unanswered => RunStatus::Stopped,
+                AuditDecision::Blocked => RunStatus::Failed,
+                AuditDecision::Allowed | AuditDecision::Approved => RunStatus::Done,
+            },
+            None => RunStatus::Done,
         }
     }
 
@@ -480,9 +497,13 @@ impl Runs {
             Line::Audit(e) => (
                 json!(e.action),
                 summary(e),
-                step_status(&e.decision),
-                matches!(e.decision, AuditDecision::Denied | AuditDecision::Blocked)
-                    .then(|| e.reason.clone().unwrap_or_else(|| "denied".into())),
+                step_status(e),
+                (failed(e)
+                    || matches!(
+                        e.decision,
+                        AuditDecision::Denied | AuditDecision::Unanswered | AuditDecision::Blocked
+                    ))
+                .then(|| e.reason.clone().unwrap_or_else(|| "denied".into())),
             ),
             Line::Tool(t) => (
                 json!({"action": t.tool}),
@@ -881,5 +902,49 @@ mod tests {
             ..Default::default()
         });
         assert_eq!((lim.len(), total), (1, 2));
+    }
+
+    #[test]
+    fn an_approved_action_the_browser_failed_is_a_failed_step_and_run() {
+        let mut r = Runs::default();
+        let reason = "failed: timeout: navigation did not finish";
+        let mut e = entry("act:9-1", 1_000, AuditDecision::Approved);
+        e.reason = Some(reason.into());
+        let i = r.push(e);
+        let id = r.run_id(i).to_string();
+        assert_eq!(
+            r.run_status(&id, 1_000 + RUN_GAP_MS, &none()),
+            Some(RunStatus::Failed)
+        );
+        let d = r.detail(&id, 1_000 + RUN_GAP_MS, &none()).unwrap();
+        assert_eq!(d["steps"][0]["status"], "failed");
+        assert_eq!(d["steps"][0]["error"], reason);
+    }
+
+    #[test]
+    fn an_unanswered_approval_is_not_a_deny() {
+        let mut r = Runs::default();
+        let reason = "approval_timeout: nobody answered within 120s; nothing ran";
+        let mut e = entry("act:9-1", 1_000, AuditDecision::Unanswered);
+        e.reason = Some(reason.into());
+        let i = r.push(e);
+        let id = r.run_id(i).to_string();
+        assert_eq!(
+            r.run_status(&id, 1_000 + RUN_GAP_MS, &none()),
+            Some(RunStatus::Stopped)
+        );
+        let d = r.detail(&id, 1_000 + RUN_GAP_MS, &none()).unwrap();
+        assert_eq!(d["steps"][0]["status"], "unanswered");
+        assert_eq!(d["steps"][0]["error"], reason);
+        let (a, _) = r.audit(&AuditQuery {
+            outcome: Some("unanswered".into()),
+            ..Default::default()
+        });
+        assert_eq!((a.len(), a[0]["kind"].as_str()), (1, Some("confirm")));
+        let (denied, _) = r.audit(&AuditQuery {
+            outcome: Some("denied".into()),
+            ..Default::default()
+        });
+        assert!(denied.is_empty());
     }
 }

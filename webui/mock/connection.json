@@ -17,7 +17,8 @@
       "title": "Job Application for Senior Platform Engineer at Acme",
       "url": "https://boards.greenhouse.io/acme/jobs/4471",
       "active": true,
-      "owner": "agent"
+      "owner": "agent",
+      "name": "apply"
     },
     {
       "id": "T2",

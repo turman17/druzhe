@@ -64,12 +64,26 @@ pub fn bare_command(stdin_tty: bool, no_ui: bool) -> Cmd {
 
 #[derive(Debug, Subcommand)]
 pub enum TabCmd {
-    /// Open a URL in a new agent-owned tab and make it current.
-    Open { url: String },
-    /// Make a tab current (attaching it if allowed) and bring it to the front.
+    /// Open a URL in an agent-owned tab and make it current: an idle Druzhe tab of the same
+    /// site, else a new one.
+    Open {
+        url: String,
+        /// Always open a new tab.
+        #[arg(long)]
+        new: bool,
+        /// Name the tab, to switch to it by name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Make a tab (id or name) current, attaching it if allowed, and bring it to the front.
     Switch { tab_id: String },
-    /// Close a tab the agent opened.
+    /// Close a tab (id or name) the agent opened.
     Close { tab_id: String },
+    /// Name a tab (id or name); no name clears it.
+    Rename {
+        tab_id: String,
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -170,6 +184,12 @@ pub enum Cmd {
     },
     /// Visible text of the page, or of a ref / CSS selector.
     Read { target: Option<String> },
+    /// Form fields with `@eN` refs: label, kind, required, value, options, checked state.
+    Form {
+        /// CSS selector to scope to, e.g. a `<form>`.
+        #[arg(short, long)]
+        selector: Option<String>,
+    },
     /// Saved flows.
     Flow {
         #[command(subcommand)]
@@ -481,12 +501,20 @@ impl Cmd {
             },
             Cmd::Tabs => Command::Tabs,
             Cmd::Tab { cmd } => match cmd {
-                TabCmd::Open { url } => Command::TabOpen { url: url.clone() },
+                TabCmd::Open { url, new, name } => Command::TabOpen {
+                    url: url.clone(),
+                    new: *new,
+                    name: name.clone(),
+                },
                 TabCmd::Switch { tab_id } => Command::TabSwitch {
                     tab_id: tab_id.clone(),
                 },
                 TabCmd::Close { tab_id } => Command::TabClose {
                     tab_id: tab_id.clone(),
+                },
+                TabCmd::Rename { tab_id, name } => Command::TabRename {
+                    tab_id: tab_id.clone(),
+                    name: name.clone(),
                 },
             },
             Cmd::Snapshot {
@@ -500,6 +528,14 @@ impl Cmd {
                     compact: *compact,
                     scope: selector.clone(),
                     depth: *depth,
+                    form: false,
+                },
+            },
+            Cmd::Form { selector } => Command::Snapshot {
+                opts: SnapshotOpts {
+                    form: true,
+                    scope: selector.clone(),
+                    ..SnapshotOpts::default()
                 },
             },
             Cmd::Act { allow, verb } => Command::Act {
@@ -622,7 +658,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
     let mut client = Client::connect_or_spawn(&paths).await?;
     let reveals = matches!(&api_cmd, Command::Act { step, .. } if reveals(step));
     let resp = client.call(api_cmd).await?;
-    if let (Cmd::Snapshot { .. }, Some(d)) = (&cmd, resp.data.as_ref()) {
+    // A form listing gives refs too.
+    if let (Cmd::Snapshot { .. } | Cmd::Form { .. }, Some(d)) = (&cmd, resp.data.as_ref()) {
         remember_snapshot(
             &paths,
             d,
@@ -936,7 +973,7 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
     }
     let d = ok_data(resp)?;
     match cmd {
-        Cmd::Snapshot { .. } | Cmd::Read { .. } => {
+        Cmd::Snapshot { .. } | Cmd::Form { .. } | Cmd::Read { .. } => {
             if let Some(h) = d["hint"].as_str() {
                 eprintln!("warning: {h}");
             }
@@ -1175,7 +1212,22 @@ mod tests {
                     interactive: true,
                     compact: false,
                     scope: Some("form".into()),
-                    depth: Some(3)
+                    depth: Some(3),
+                    form: false,
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn form_is_a_form_snapshot() {
+        assert_eq!(
+            cmd(&["form", "-s", "#apply"]),
+            Command::Snapshot {
+                opts: SnapshotOpts {
+                    form: true,
+                    scope: Some("#apply".into()),
+                    ..SnapshotOpts::default()
                 }
             }
         );
@@ -1198,7 +1250,24 @@ mod tests {
         assert_eq!(
             cmd(&["tab", "open", "https://a.test/"]),
             Command::TabOpen {
-                url: "https://a.test/".into()
+                url: "https://a.test/".into(),
+                new: false,
+                name: None,
+            }
+        );
+        assert_eq!(
+            cmd(&["tab", "open", "https://a.test/", "--new", "--name", "mail"]),
+            Command::TabOpen {
+                url: "https://a.test/".into(),
+                new: true,
+                name: Some("mail".into()),
+            }
+        );
+        assert_eq!(
+            cmd(&["tab", "rename", "7", "mail"]),
+            Command::TabRename {
+                tab_id: "7".into(),
+                name: Some("mail".into()),
             }
         );
         assert_eq!(

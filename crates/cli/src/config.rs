@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -165,6 +166,13 @@ pub struct ChromeConfig {
     /// The agent may use any tab, not only those it opened or was attached to, in direct mode
     /// and through the extension (whose "Any tab" switch edits this).
     pub any_tab: bool,
+    /// Druzhe works out of the user's way: its tabs open in the background and never come to
+    /// the front, not when it opens, switches or clicks in them. A check only the user can pass
+    /// (a captcha) still brings its tab forward.
+    pub background: bool,
+    /// The tabs an agent's task opened close when the task ends (no request for
+    /// `[daemon] task_idle_secs`, or the agent disconnects). Never the user's tabs.
+    pub close_tabs_when_done: bool,
 }
 
 impl Default for ChromeConfig {
@@ -174,6 +182,8 @@ impl Default for ChromeConfig {
             user_data_dir: None,
             overlay: true,
             any_tab: false,
+            background: true,
+            close_tabs_when_done: true,
         }
     }
 }
@@ -282,13 +292,24 @@ impl Default for GuardConfig {
 pub struct DaemonConfig {
     /// The daemon exits after this long without a request.
     pub idle_timeout_secs: u64,
+    /// A task ends when its session disconnects or sends no request for this long: then it
+    /// is saved as a flow and its tabs close. Long, since an agent may think or wait on the
+    /// user in chat mid-task.
+    pub task_idle_secs: u64,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             idle_timeout_secs: 3600,
+            task_idle_secs: 600,
         }
+    }
+}
+
+impl DaemonConfig {
+    pub fn task_idle(&self) -> Duration {
+        Duration::from_secs(self.task_idle_secs)
     }
 }
 
@@ -510,6 +531,7 @@ mod tests {
         let c = Config::parse("").unwrap();
         assert_eq!(c, Config::default());
         assert_eq!(c.daemon.idle_timeout_secs, 3600);
+        assert_eq!(c.daemon.task_idle(), Duration::from_secs(600));
         assert_eq!(c.chrome.mode, ChromeMode::Auto);
         assert!(c.chrome.overlay, "overlay is on by default");
         assert!(!c.chrome.any_tab, "only the agent's own tabs by default");
@@ -518,6 +540,23 @@ mod tests {
                 .unwrap()
                 .chrome
                 .any_tab
+        );
+        assert!(c.chrome.background, "out of the user's way by default");
+        assert!(
+            c.chrome.close_tabs_when_done,
+            "a task's tabs close by default"
+        );
+        assert!(
+            !Config::parse("[chrome]\nclose_tabs_when_done = false")
+                .unwrap()
+                .chrome
+                .close_tabs_when_done
+        );
+        assert!(
+            !Config::parse("[chrome]\nbackground = false")
+                .unwrap()
+                .chrome
+                .background
         );
     }
 

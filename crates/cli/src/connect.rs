@@ -21,6 +21,9 @@ pub struct Tab {
     pub allowed: bool,
     /// The tab the agent works in.
     pub current: bool,
+    /// What an agent named it (`tab_open name=...`, `tab_rename`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl From<TabInfo> for Tab {
@@ -33,6 +36,7 @@ impl From<TabInfo> for Tab {
             owner: t.owner,
             allowed: t.allowed,
             current: false,
+            name: None,
         }
     }
 }

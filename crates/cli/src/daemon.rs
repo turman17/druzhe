@@ -1,11 +1,12 @@
 //! The daemon process: a Unix socket (0600) speaking the JSON-lines API, a pid file, and
 //! an idle exit. Clients autostart it as a detached `druzhe daemon` when the socket is dead.
+//! Every agent's `druzhe mcp` is a client of this one daemon, which holds Chrome and outlives
+//! them: it stays up while any of their sessions is connected, then exits once idle.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -15,8 +16,15 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
+use std::collections::HashMap;
+
+use bagent_core::{ConfirmRequest, Decision};
+use serde_json::json;
+
 use crate::api::{Command, Request, Response};
 use crate::config::{Config, Paths};
+use crate::confirm::Ticket;
+use crate::lock;
 use crate::service::Service;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -90,8 +98,62 @@ pub async fn serve(listener: UnixListener, svc: Arc<Service>, idle: Duration) ->
     r
 }
 
+/// Who gets in: requests in flight and sessions are admitted, and a newer version's
+/// replacement granted, under one lock, so nothing is admitted once the daemon is going.
+#[derive(Default)]
+struct Gate(Mutex<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    inflight: usize,
+    /// A replacement was granted: the daemon is going, nothing new gets in.
+    closing: bool,
+}
+
+const CLOSING: &str = "this Druzhe daemon is stopping for another version; try again";
+
+impl Gate {
+    /// Admits a request; it counts as in flight until the guard drops.
+    fn enter(&self) -> Result<Admitted<'_>> {
+        let mut g = lock(&self.0);
+        if g.closing {
+            bail!(CLOSING);
+        }
+        g.inflight += 1;
+        Ok(Admitted(self))
+    }
+
+    /// Admits a session, registering it with `svc`; returns its tag.
+    fn open_session(&self, svc: &Service) -> Result<String> {
+        let g = lock(&self.0);
+        if g.closing {
+            bail!(CLOSING);
+        }
+        Ok(svc.session_opened())
+    }
+
+    /// Grants a replacement when no session and no request is in: from then on none is.
+    fn replace(&self, svc: &Service) -> bool {
+        let mut g = lock(&self.0);
+        g.closing = svc.sessions() == 0 && g.inflight == 0;
+        g.closing
+    }
+
+    fn idle(&self) -> bool {
+        lock(&self.0).inflight == 0
+    }
+}
+
+struct Admitted<'a>(&'a Gate);
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.0).inflight -= 1;
+    }
+}
+
 async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> Result<()> {
-    let inflight = Arc::new(AtomicUsize::new(0));
+    let inflight = Arc::new(Gate::default());
     let mut tick = tokio::time::interval(idle.min(Duration::from_secs(30)));
     loop {
         tokio::select! {
@@ -108,7 +170,8 @@ async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> R
             _ = tick.tick() => {
                 // A scheduled flow needs the daemon up, and so does a dashboard the
                 // extension's gear opened in a plain daemon.
-                if inflight.load(Ordering::SeqCst) == 0
+                if inflight.idle()
+                    && svc.sessions() == 0
                     && svc.idle_for() >= idle
                     && !svc.has_schedules()
                     && !(svc.mode() == "daemon" && svc.dashboard_url().is_some())
@@ -121,11 +184,7 @@ async fn accept(listener: UnixListener, svc: &Arc<Service>, idle: Duration) -> R
     }
 }
 
-async fn handle_conn(
-    stream: UnixStream,
-    svc: Arc<Service>,
-    inflight: Arc<AtomicUsize>,
-) -> Result<()> {
+async fn handle_conn(stream: UnixStream, svc: Arc<Service>, inflight: Arc<Gate>) -> Result<()> {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Some(line) = lines.next_line().await? {
@@ -151,17 +210,22 @@ async fn handle_conn(
             }
             Ok(Request {
                 id,
+                cmd: Command::Session { version, client },
+            }) => {
+                let conn = (lines, w);
+                return session(conn, &svc, &inflight, id, &version, client.as_deref()).await;
+            }
+            Ok(Request {
+                id,
                 cmd: Command::UiStart { port },
             }) => match crate::ui::start_for(svc.clone(), port).await {
                 Ok(data) => Response::ok(id, data),
                 Err(e) => Response::err(id, format!("{e:#}")),
             },
-            Ok(req) => {
-                inflight.fetch_add(1, Ordering::SeqCst);
-                let resp = handle_streaming(&svc, req, &mut w).await;
-                inflight.fetch_sub(1, Ordering::SeqCst);
-                resp?
-            }
+            Ok(req) => match inflight.enter() {
+                Ok(_admitted) => handle_streaming(&svc, req, &mut w).await?,
+                Err(e) => Response::err(req.id, e.to_string()),
+            },
             Err(e) => {
                 let id = serde_json::from_str::<serde_json::Value>(&line)
                     .ok()
@@ -173,6 +237,127 @@ async fn handle_conn(
         write_line(&mut w, &resp).await?;
     }
     Ok(())
+}
+
+/// One `druzhe mcp` session (`Command::Session`): checks its version, then until the client
+/// closes the connection streams it the confirmations of its own actions (never another
+/// session's or the CLI's) and takes its answers to them.
+async fn session(
+    (mut lines, mut w): (tokio::io::Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf),
+    svc: &Arc<Service>,
+    gate: &Gate,
+    id: String,
+    version: &str,
+    client: Option<&str>,
+) -> Result<()> {
+    let ours = crate::updates::CURRENT;
+    if version != ours {
+        // Never pull Chrome from under another agent, or from a request in flight.
+        if gate.replace(svc) {
+            tracing::info!("replaced by a Druzhe {version} session");
+            write_line(&mut w, &Response::ok(id, json!({"replace": true}))).await?;
+            svc.request_shutdown();
+            return Ok(());
+        }
+        let msg = version_conflict(ours, svc.sessions(), version);
+        return write_line(&mut w, &Response::err(id, msg)).await;
+    }
+    let tag = match gate.open_session(svc) {
+        Ok(tag) => tag,
+        Err(e) => return write_line(&mut w, &Response::err(id, e.to_string())).await,
+    };
+    let _closed = Closed(svc, &tag);
+    // Only this session's questions: another's never counts it as someone to ask.
+    let mut tickets = svc.confirm_hub().map(|h| {
+        let tag = tag.clone();
+        h.subscribe_where(move |req| session_asks(req, &tag))
+    });
+    let mut task_ends = svc.task_ends();
+    tracing::info!(client, session = %tag, "session opened");
+    let hello = json!({
+        "session": tag,
+        "version": ours,
+        "pid": std::process::id(),
+        "sessions": svc.sessions(),
+        "profile_keys": svc.profile_keys(),
+    });
+    write_line(&mut w, &Response::ok(id.clone(), hello)).await?;
+    let mut asked: HashMap<u64, Ticket> = HashMap::new();
+    let (ended, mut withdrawn) = mpsc::unbounded_channel();
+    loop {
+        tokio::select! {
+            Some(t) = async { tickets.as_mut()?.recv().await } => {
+                let ended = ended.clone();
+                let gone = t.withdrawn();
+                let n = t.id;
+                tokio::spawn(async move {
+                    gone.await;
+                    let _ = ended.send(n);
+                });
+                let event = json!({"confirm": {
+                    "ticket": t.id, "req": t.req, "expires_at": t.expires_at,
+                }});
+                write_line(&mut w, &json!({"id": id, "event": event})).await?;
+                asked.insert(t.id, t);
+            }
+            done = task_ends.recv() => {
+                if matches!(&done, Ok(t) if *t == tag) {
+                    write_line(&mut w, &json!({"id": id, "event": {"task_ended": true}})).await?;
+                }
+            }
+            Some(n) = withdrawn.recv() => {
+                if asked.remove(&n).is_some() {
+                    let event = json!({"withdrawn": n});
+                    write_line(&mut w, &json!({"id": id, "event": event})).await?;
+                }
+            }
+            line = lines.next_line() => {
+                let Some(line) = line? else { break };
+                let Ok(a) = serde_json::from_str::<Answer>(&line) else {
+                    tracing::debug!("session {tag}: bad answer line");
+                    continue;
+                };
+                // Only a question this session was asked.
+                if let Some(t) = asked.get(&a.answer) {
+                    t.respond(if a.approve { Decision::Approve } else { Decision::Deny });
+                }
+            }
+        }
+    }
+    tracing::info!(session = %tag, "session closed");
+    Ok(())
+}
+
+/// What a session's client tells a daemon of another version that others still use.
+fn version_conflict(running: &str, others: usize, ours: &str) -> String {
+    format!(
+        "Druzhe {running} is running for {others} other agent session(s), and this agent's \
+         Druzhe is {ours}. Agents share one Druzhe: reconnect this agent's Druzhe MCP server \
+         (or restart the agent) to use the installed version, or once the other agents are \
+         done, run `druzhe stop` and try again."
+    )
+}
+
+/// A session's answer to one of its confirmations.
+#[derive(serde::Deserialize)]
+struct Answer {
+    answer: u64,
+    approve: bool,
+}
+
+/// True when confirmation `req` comes from an action or flow run of session `tag`.
+fn session_asks(req: &ConfirmRequest, tag: &str) -> bool {
+    let of = |id: &str| crate::service::session_of(id) == Some(tag);
+    req.task_id.strip_prefix("act:").is_some_and(of) || req.run_id.as_deref().is_some_and(of)
+}
+
+/// Ends the session when its connection goes, however it goes.
+struct Closed<'a>(&'a Service, &'a str);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        self.0.session_closed(self.1);
+    }
 }
 
 /// Handles one request, writing the events it emits as `{"id", "event"}` lines meanwhile.
@@ -252,14 +437,22 @@ impl Client {
     pub async fn call_streaming(
         &mut self,
         cmd: Command,
-        mut on_event: impl FnMut(serde_json::Value),
+        on_event: impl FnMut(serde_json::Value),
     ) -> Result<Response> {
         // The pid keeps ids (and so audit task ids) distinct across CLI invocations.
-        let req = Request {
-            id: format!("{}-{}", std::process::id(), self.next_id),
-            cmd,
-        };
+        let id = format!("{}-{}", std::process::id(), self.next_id);
         self.next_id += 1;
+        self.call_as(id, cmd, on_event).await
+    }
+
+    /// `call_streaming` with the caller's request id.
+    pub async fn call_as(
+        &mut self,
+        id: String,
+        cmd: Command,
+        mut on_event: impl FnMut(serde_json::Value),
+    ) -> Result<Response> {
+        let req = Request { id, cmd };
         let mut out = serde_json::to_vec(&req)?;
         out.push(b'\n');
         self.w.write_all(&out).await?;
@@ -275,6 +468,13 @@ impl Client {
                 None => return Ok(serde_json::from_value(v)?),
             }
         }
+    }
+}
+
+impl Client {
+    /// The connection's halves, for a session that goes on after its first response.
+    pub fn into_parts(self) -> (tokio::io::Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
+        (self.lines, self.w)
     }
 }
 
@@ -324,6 +524,7 @@ mod tests {
     use bagent_core::Decision;
     use bagent_flow::FlowStore;
     use bagent_guard::{AuditLog, Vault};
+    use std::sync::atomic::AtomicUsize;
 
     async fn service(paths: &Paths) -> Arc<Service> {
         let s = Service::from_parts(Parts {

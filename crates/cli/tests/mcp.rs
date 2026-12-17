@@ -90,6 +90,7 @@ async fn initialize_list_tools_and_call() {
             "flow_list",
             "flow_run",
             "flow_save",
+            "form",
             "navigate",
             "read",
             "record_start",
@@ -97,6 +98,7 @@ async fn initialize_list_tools_and_call() {
             "snapshot",
             "tab_close",
             "tab_open",
+            "tab_rename",
             "tab_switch",
             "tabs",
             "wait",
@@ -172,6 +174,7 @@ async fn snapshot_act_and_save_against_chrome() {
 
     let r = call(&c, "attach", json!({})).await;
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    chrome.cover_if_asked().await.unwrap();
     // Over http: the guard refuses `data:` and other non-http(s) URLs.
     let page = serve_html(
         "<title>t</title><form onsubmit='fetch(\"/\",{method:\"POST\",body:\"n\"})\
@@ -246,6 +249,7 @@ async fn config_upload_dirs_allow_uploads_and_the_confirm_names_the_file() {
         .unwrap();
     let r = call(&c, "attach", json!({})).await;
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    chrome.cover_if_asked().await.unwrap();
     let page = serve_html(
         "<title>t</title><label>CV <input type=file id=cv \
          onchange='document.title=this.files[0].name'></label>",

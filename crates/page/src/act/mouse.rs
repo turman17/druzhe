@@ -3,6 +3,8 @@
 //! never advance: a click there first jumps them to their end, and brings the tab to the front
 //! once if the element is still off-screen or covered.
 
+use std::time::Duration;
+
 use bagent_cdp::CdpTransport;
 use bagent_core::{Error, Result};
 use serde_json::{Value, json};
@@ -38,6 +40,12 @@ const COVER_JS: &str = r#"function(hit) {
     return '<' + el.tagName.toLowerCase() + id + cls + '>' + (text ? ' "' + text + '"' : '')
         + (close ? '; it has a "' + close + '" button' : '');
 }"#;
+
+/// How long a click waits for a hidden element to get a box.
+#[cfg(not(test))]
+const VISIBLE_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const VISIBLE_WAIT: Duration = Duration::from_millis(200);
 
 /// Jumps the finite animations of the node's document to their end, if `always` or the
 /// document is hidden (a background tab). Returns whether it is hidden.
@@ -122,7 +130,8 @@ pub(crate) async fn frame_offset(
     while s != frames.top.as_deref() {
         let o = s.and_then(|s| frames.oopifs.get(s)).ok_or_else(|| {
             Error::NotFound(
-                "element is in a frame that is no longer attached; take a new snapshot".into(),
+                "stale_ref: element is in a frame that is no longer attached; take a new snapshot"
+                    .into(),
             )
         })?;
         let owner = cdp
@@ -190,7 +199,7 @@ pub async fn clickable_point(
         .await
         .map_err(|_| {
             Error::NotFound(format!(
-                "no element at ({x}, {y}); the element is outside the viewport"
+                "offscreen: no element at ({x}, {y}); the element is outside the viewport"
             ))
         })?;
     let hit_bid = hit["backendNodeId"].as_i64();
@@ -211,7 +220,7 @@ pub async fn clickable_point(
         .await?;
         if let Some(desc) = cover.as_str() {
             return Err(Error::Refused(format!(
-                "click refused: the element is covered by {desc} at ({x}, {y}); \
+                "covered: click refused: the element is covered by {desc} at ({x}, {y}); \
                  close or scroll past the overlay, then take a new snapshot"
             )));
         }
@@ -228,9 +237,18 @@ pub async fn click(cdp: &dyn CdpTransport, frames: &Frames, node: &ResolvedNode)
     if hidden != true {
         call(cdp, node, STABLE_JS, json!([])).await?;
     }
-    let (x, y) = match clickable_point(cdp, frames, node).await {
+    // Hidden a moment (fading in, still laid out): wait for its box rather than fail.
+    let until = tokio::time::Instant::now() + VISIBLE_WAIT;
+    let mut first = clickable_point(cdp, frames, node).await;
+    while matches!(&first, Err(Error::NotFound(m)) if m.contains("no visible box"))
+        && tokio::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first = clickable_point(cdp, frames, node).await;
+    }
+    let (x, y) = match first {
         // What the page does once it renders again (rAF, `transitionend`) may move it.
-        Err(e) if hidden == true && off_screen_or_covered(&e) => {
+        Err(e) if hidden == true && !frames.quiet && off_screen_or_covered(&e) => {
             cdp.send(frames.top.as_deref(), "Page.bringToFront", json!({}))
                 .await?;
             call(cdp, node, TWO_FRAMES_JS, json!([])).await?;
@@ -414,7 +432,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(e.contains("covered by <div#overlay>"), "{e}");
+        assert!(
+            e.starts_with("covered: ") && e.contains("covered by <div#overlay>"),
+            "{e}"
+        );
         assert!(f.calls("Input.dispatchMouseEvent").is_empty());
     }
 
@@ -449,6 +470,19 @@ mod tests {
             .unwrap();
         assert_eq!(f.calls("Page.bringToFront").len(), 1);
         assert_eq!(f.calls("Input.dispatchMouseEvent").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_page_never_comes_to_the_front() {
+        let f = background_page(true);
+        let mut frames = Frames::new(Some("T"));
+        frames.quiet = true;
+        let e = click(&f, &frames, &node("T", 5))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("covered by <div.screen>"), "{e}");
+        assert!(f.calls("Page.bringToFront").is_empty());
     }
 
     #[tokio::test]

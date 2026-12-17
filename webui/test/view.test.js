@@ -94,10 +94,11 @@ test('applyEvent updates live state immutably', () => {
 });
 
 test('tone covers every status the API sends', () => {
-  for (const s of ['running', 'waiting_confirm', 'done', 'failed', 'stopped', 'ok', 'healed', 'denied', 'approved', 'blocked', 'connected', 'disconnected']) {
+  for (const s of ['running', 'waiting_confirm', 'done', 'failed', 'stopped', 'ok', 'healed', 'denied', 'unanswered', 'approved', 'blocked', 'connected', 'disconnected']) {
     assert.notEqual(v.tone(s), undefined);
   }
   assert.equal(v.tone('nope'), 'off');
+  assert.equal(v.tone('unanswered'), 'warn', 'nobody answered is not a deny');
 });
 
 test('rememberFor: always allow only with approve, always ask with either', () => {

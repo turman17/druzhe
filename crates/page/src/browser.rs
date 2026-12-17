@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -34,6 +35,17 @@ const UNTIL_POLL: Duration = Duration::from_millis(100);
 const SHORT_PAUSE_MS: u64 = 1000;
 
 const AUTO_ATTACH: &str = "Target.setAutoAttach";
+const FOCUS_EMULATION: &str = "Emulation.setFocusEmulationEnabled";
+/// How long an action looks for a target that is not on the page yet.
+const FIND_WAIT: Duration = Duration::from_secs(5);
+const FIND_POLL: Duration = Duration::from_millis(250);
+
+/// Nothing matches the target right now, which waiting may change; not an ambiguous match or
+/// a ref from a page that is gone.
+fn not_there_yet(e: &Error) -> bool {
+    matches!(e, Error::NotFound(m)
+        if m.starts_with("no element matches") || m.ends_with("element on the page any more"))
+}
 
 /// The directories uploads may read from, shared between pages and their owner.
 pub type UploadDirs = Arc<std::sync::RwLock<Vec<PathBuf>>>;
@@ -47,6 +59,9 @@ struct State {
     /// Directories uploads may read from; empty rejects every upload. Shared, so the owner's
     /// changes apply at the next upload.
     upload_dirs: UploadDirs,
+    /// Never bring this tab to the front (`Frames::quiet`). Shared, so the owner's change
+    /// applies at the next action.
+    quiet: Arc<AtomicBool>,
 }
 
 /// A `Browser` for one page target. Holds the page behind a lock so actions and snapshots run
@@ -89,6 +104,11 @@ async fn enable_oopif(cdp: &dyn CdpTransport, session: &str) {
     ] {
         let _ = cdp.send(s, m, json!({})).await;
     }
+    // Focus emulation on the page does not reach a frame in another process: in a background
+    // tab its type-aheads would close on blur.
+    let _ = cdp
+        .send(s, FOCUS_EMULATION, json!({ "enabled": true }))
+        .await;
 }
 
 /// Registers iframe targets attached under a known session and drops detached ones. Missed
@@ -241,6 +261,11 @@ impl CdpBrowser {
         for m in ["Page.enable", "DOM.enable", "Runtime.enable"] {
             cdp.send(s, m, json!({})).await?;
         }
+        // A tab behind the user's is never focused: type-aheads and menus that close on blur
+        // would close before a click lands. The page acts as if focused; best effort.
+        let _ = cdp
+            .send(s, FOCUS_EMULATION, json!({ "enabled": true }))
+            .await;
         cdp.send(s, AUTO_ATTACH, auto_attach_params()).await?;
         Ok(Self {
             state: tokio::sync::Mutex::new(State {
@@ -249,6 +274,7 @@ impl CdpBrowser {
                 contexts: ContextCache::new(),
                 overlay: None,
                 upload_dirs: UploadDirs::default(),
+                quiet: Arc::default(),
             }),
             cdp,
             top,
@@ -278,6 +304,13 @@ impl CdpBrowser {
     /// Waits for a page just opened in a new tab to load; see [`act::wait_opened`].
     pub async fn wait_opened(&self) {
         act::wait_opened(self.cdp.as_ref(), self.top.as_deref()).await;
+    }
+
+    /// While `quiet` is on, actions never bring this tab to the front, even in a hidden tab
+    /// whose element stays off-screen (it then fails, telling the agent, instead of raising
+    /// Chrome). Whoever holds `quiet` switches it for every page at once.
+    pub async fn share_quiet(&self, quiet: Arc<AtomicBool>) {
+        self.state.lock().await.quiet = quiet;
     }
 
     /// Shows or hides the activity overlay on this page and every document it loads next.
@@ -310,7 +343,8 @@ impl CdpBrowser {
 
     /// Current frames; also registers new and drops detached OOPIF sessions on the page.
     fn frames(&self, st: &mut State) -> Frames {
-        let frames = lock(&self.oopifs).clone();
+        let mut frames = lock(&self.oopifs).clone();
+        frames.quiet = st.quiet.load(Ordering::Relaxed);
         let now: HashSet<String> = frames.oopifs.values().map(|o| o.frame_id.clone()).collect();
         for gone in st.synced.difference(&now) {
             st.page.set_frame_session(gone, None);
@@ -322,11 +356,21 @@ impl CdpBrowser {
         frames
     }
 
+    /// The target's live node. One not on the page yet (still loading, or briefly gone while
+    /// the page re-renders) is looked for again until `FIND_WAIT`; a navigated-away ref or an
+    /// ambiguous match fails at once, since guessing could act on the wrong element.
     async fn resolve(&self, st: &mut State, frames: &Frames, t: &Target) -> Result<ResolvedNode> {
-        match t {
-            Target::Ref(r) => st.page.resolve(*r).await,
-            Target::Locator(l) => {
-                act::locate_unique(self.cdp.as_ref(), frames, &mut st.contexts, l).await
+        let deadline = Instant::now() + FIND_WAIT;
+        loop {
+            let r = match t {
+                Target::Ref(r) => st.page.resolve(*r).await,
+                Target::Locator(l) => {
+                    act::locate_unique(self.cdp.as_ref(), frames, &mut st.contexts, l).await
+                }
+            };
+            match r {
+                Err(e) if not_there_yet(&e) && Instant::now() < deadline => sleep(FIND_POLL).await,
+                r => return r,
             }
         }
     }
@@ -628,7 +672,8 @@ impl CdpBrowser {
             Some(Err(e)) => return Err(e),
             Some(Ok(Held::Denied(asked))) => {
                 return Err(Error::Denied(format!(
-                    "user denied {asked}: the action ran, nothing was sent"
+                    "{}: user denied {asked}: the action ran, nothing was sent",
+                    bagent_core::Code::DeniedByUser
                 )));
             }
             _ => {}
@@ -670,7 +715,10 @@ impl CdpBrowser {
 impl Browser for CdpBrowser {
     async fn snapshot(&self, opts: &SnapshotOpts) -> Result<Snapshot> {
         let mut st = self.state.lock().await;
-        self.frames(&mut st);
+        let frames = self.frames(&mut st);
+        if opts.form {
+            return act::form_snapshot(self.cdp.as_ref(), &frames, &mut st.page, opts).await;
+        }
         st.page.snapshot(opts).await
     }
 

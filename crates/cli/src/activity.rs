@@ -43,13 +43,16 @@ struct Task {
     steps: u32,
     /// Hosts it acted on, in order, each once.
     sites: Vec<String>,
+    /// An approval in it timed out: nobody said no.
+    unanswered: bool,
 }
 
 pub struct Activity {
     relay: Arc<ExtRelay>,
     /// `(event name, data)` for the dashboard: `run_step`, `run_recap`.
     events: broadcast::Sender<(&'static str, Value)>,
-    task: Mutex<Option<Task>>,
+    /// The tasks being shown: at most one flow or CLI task, and one per agent session.
+    tasks: Mutex<Vec<Task>>,
     /// The last recaps, oldest first.
     recaps: Mutex<VecDeque<Value>>,
     /// Stop was pressed; cleared when the task ends.
@@ -66,7 +69,7 @@ impl Activity {
         Self {
             relay,
             events: broadcast::channel(256).0,
-            task: Mutex::default(),
+            tasks: Mutex::default(),
             recaps: Mutex::default(),
             stopped: AtomicBool::new(false),
             taken: Mutex::default(),
@@ -90,13 +93,15 @@ impl Activity {
     }
 
     /// Shows an audited step: the outcome line of an action (attempt lines wait for it).
-    /// Another task's step ends the current one first.
+    /// Another task's step ends the current one first; agent sessions' tasks run side by
+    /// side, each with its own recap.
     pub fn step(&self, e: &AuditEntry, tab_id: Option<i64>) {
         if e.attempt {
             return;
         }
         let status = match e.decision {
             AuditDecision::Denied | AuditDecision::Blocked => "denied",
+            AuditDecision::Unanswered => "unanswered",
             _ if e.reason.as_deref().is_some_and(|r| r.starts_with("failed")) => "failed",
             _ => "ok",
         };
@@ -112,17 +117,28 @@ impl Activity {
         }
         let key = group(&e.task_id);
         let ended = {
-            let mut t = lock(&self.task);
-            let ended = t.take_if(|t| t.id != key);
-            let t = t.get_or_insert_with(|| Task {
-                id: key.clone(),
-                started: Instant::now(),
-                last: Instant::now(),
-                steps: 0,
-                sites: Vec::new(),
-            });
+            let mut tasks = lock(&self.tasks);
+            let ended: Vec<Task> = tasks
+                .extract_if(.., |t| {
+                    t.id != key && !(is_session(&t.id) && is_session(&key))
+                })
+                .collect();
+            if !tasks.iter().any(|t| t.id == key) {
+                tasks.push(Task {
+                    id: key.clone(),
+                    started: Instant::now(),
+                    last: Instant::now(),
+                    steps: 0,
+                    sites: Vec::new(),
+                    unanswered: false,
+                });
+            }
+            let Some(t) = tasks.iter_mut().find(|t| t.id == key) else {
+                unreachable!("just added")
+            };
             t.last = Instant::now();
             t.steps += 1;
+            t.unanswered |= e.decision == AuditDecision::Unanswered;
             if let Some(h) = host(&e.origin)
                 && !t.sites.contains(&h)
             {
@@ -130,7 +146,7 @@ impl Activity {
             }
             ended
         };
-        if let Some(t) = ended {
+        for t in ended {
             self.recap(t, None);
         }
         let msg = RelayMsg::RunStep {
@@ -147,16 +163,18 @@ impl Activity {
     /// Ends the current task if it is `task_id`'s, with the flow its steps are saved as.
     pub fn finish(&self, task_id: &str, flow: Option<&str>) {
         let key = group(task_id);
-        let t = lock(&self.task).take_if(|t| t.id == key);
-        if let Some(t) = t {
+        let ended: Vec<Task> = lock(&self.tasks).extract_if(.., |t| t.id == key).collect();
+        for t in ended {
             self.recap(t, flow);
         }
     }
 
     /// Ends a host task that has been quiet for long enough; call it now and then.
     pub fn tick(&self) {
-        let t = lock(&self.task).take_if(|t| t.last.elapsed() >= self.quiet);
-        if let Some(t) = t {
+        let ended: Vec<Task> = lock(&self.tasks)
+            .extract_if(.., |t| t.last.elapsed() >= self.quiet)
+            .collect();
+        for t in ended {
             self.recap(t, None);
         }
     }
@@ -164,11 +182,14 @@ impl Activity {
     fn recap(&self, t: Task, flow: Option<&str>) {
         self.stopped.store(false, Ordering::SeqCst);
         let plural = if t.steps == 1 { "" } else { "s" };
-        let title = match flow {
+        let mut title = match flow {
             Some(f) => format!("Ran flow {f:?}: {} step{plural}", t.steps),
             None if t.sites.is_empty() => format!("{} step{plural}", t.steps),
             None => format!("{} step{plural} on {}", t.steps, t.sites.join(", ")),
         };
+        if t.unanswered {
+            title.push_str(" · stopped: nobody answered an approval (timed out)");
+        }
         let msg = RelayMsg::RunRecap {
             task_id: t.id,
             title,
@@ -243,13 +264,21 @@ impl Activity {
     }
 }
 
-/// A host's actions each have their own task id (`act:mcp-3`); they are one task to the user.
+/// A host's actions each have their own task id (`act:mcp-s1-3`); an agent session's are
+/// one task to the user (`act:s1`), and the CLI's and older hosts' are one (`act`).
 fn group(task_id: &str) -> String {
-    if task_id.starts_with("act:") || task_id == "act" {
-        "act".into()
-    } else {
-        task_id.to_string()
+    match task_id.strip_prefix("act:") {
+        Some(id) => match crate::service::session_of(id) {
+            Some(tag) => format!("act:{tag}"),
+            None => "act".into(),
+        },
+        None => task_id.to_string(),
     }
+}
+
+/// An agent session's task (see `group`).
+fn is_session(key: &str) -> bool {
+    key.starts_with("act:")
 }
 
 pub(crate) fn host(origin: &str) -> Option<String> {
@@ -398,6 +427,70 @@ mod tests {
         assert_eq!(
             (r["flow"].as_str(), r["cost_usd"].as_f64()),
             (Some("apply"), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn an_unanswered_approval_is_told_as_such() {
+        let (a, _) = activity(Duration::ZERO);
+        let mut rx = a.subscribe();
+        let reason = "approval_timeout: nobody answered; nothing ran";
+        a.step(
+            &entry(
+                "act:mcp-1",
+                click("Publish"),
+                AuditDecision::Unanswered,
+                Some(reason),
+            ),
+            None,
+        );
+        let (_, s) = next(&mut rx);
+        assert_eq!(s["status"], "unanswered");
+        a.tick();
+        let (name, r) = next(&mut rx);
+        assert_eq!(name, "run_recap");
+        assert_eq!(
+            r["title"],
+            "1 step on news.test · stopped: nobody answered an approval (timed out)"
+        );
+    }
+
+    #[test]
+    fn each_sessions_steps_are_its_own_task() {
+        let (a, _) = activity(Duration::from_secs(60));
+        let mut rx = a.subscribe();
+        a.step(
+            &entry("act:mcp-s1-1", click("Go"), AuditDecision::Allowed, None),
+            None,
+        );
+        let reason = "approval_timeout: nobody answered; nothing ran";
+        a.step(
+            &entry(
+                "act:mcp-s2-1",
+                click("Publish"),
+                AuditDecision::Unanswered,
+                Some(reason),
+            ),
+            None,
+        );
+        let (_, s1) = next(&mut rx);
+        let (_, s2) = next(&mut rx);
+        assert_eq!(
+            (&s1["task_id"], &s2["task_id"]),
+            (&json!("act:s1"), &json!("act:s2"))
+        );
+        assert!(rx.try_recv().is_err(), "s2's step does not end s1's task");
+        a.finish("act:mcp-s1-9", None);
+        let (_, r) = next(&mut rx);
+        assert_eq!(
+            r["title"], "1 step on news.test",
+            "s2's timeout is not s1's"
+        );
+        a.finish("act:mcp-s2-9", None);
+        let (_, r) = next(&mut rx);
+        assert!(
+            r["title"].as_str().unwrap().contains("nobody answered"),
+            "{r}"
         );
     }
 

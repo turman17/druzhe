@@ -1,7 +1,7 @@
 //! Daemon state and the request handler. The socket server, and later the MCP server and the
 //! dashboard, all call `Service::handle`; one Chrome connection is shared by every client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,7 +12,7 @@ use bagent_agent::{Agent, Task};
 use bagent_cdp::{CdpTransport, WsTransport};
 use bagent_core::{
     ActOutcome, Action, Browser, Confirm, Element, FILES_NOT_ATTACHED, Flow, Hold, Postcondition,
-    Snapshot, SnapshotOpts, Target, UPLOAD_REFUSED, upload_file,
+    Snapshot, SnapshotOpts, Step, Target, UPLOAD_REFUSED, upload_file,
 };
 use bagent_flow::{FlowStore, HealHook, NoHeal, Outcome, ReplayReport, Replayer};
 use bagent_guard::{
@@ -23,7 +23,7 @@ use bagent_guard::{
 use bagent_page::{CdpBrowser, UploadDirs};
 use bagent_relay::{ExtRelay, RelayConfig};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use crate::activity::{self, Activity};
 use crate::api::{Command, Request, Response};
@@ -129,6 +129,10 @@ struct TabConn {
     browser: Arc<dyn Browser>,
     /// The same tab as `browser` when it is a real Chrome page (overlay toggle).
     page: Option<Arc<CdpBrowser>>,
+    /// What an agent named it (`tab_open name=...`, `tab_rename`); unique among the tabs.
+    name: Option<String>,
+    /// The MCP session whose task opened or reused it, until that task ends.
+    task: Option<String>,
 }
 
 /// One connection per source, with the tabs attached over it and the one the agent works in.
@@ -139,21 +143,101 @@ struct Conn {
     /// `Browser.getVersion` product, e.g. `Chrome/131.0.6778.86` (direct only).
     chrome_version: Option<String>,
     tabs: HashMap<String, TabConn>,
+    /// The shared current tab: the CLI's, the dashboard's, and a session's until it opens or
+    /// switches to its own.
     current: Option<String>,
+    /// Each MCP session's own current tab, by session tag (`None`: it closed).
+    own: HashMap<String, Option<String>>,
+    /// The tab made current last, by anyone: the one the screencast shows.
+    shown: Option<String>,
 }
 
 impl Conn {
+    fn new(source: Option<Source>, cdp: Option<Arc<dyn CdpTransport>>) -> Self {
+        Self {
+            source,
+            cdp,
+            chrome_version: None,
+            tabs: HashMap::new(),
+            current: None,
+            own: HashMap::new(),
+            shown: None,
+        }
+    }
+
+    /// The current tab of `session` (see [`session`]), else the shared one.
+    fn current_in(&self, session: Option<&str>) -> Option<&String> {
+        match session.and_then(|s| self.own.get(s)) {
+            Some(own) => own.as_ref(),
+            None => self.current.as_ref(),
+        }
+    }
+
+    /// The current tab id of the request being served.
+    fn current_id(&self) -> Option<&String> {
+        self.current_in(session().as_deref())
+    }
+
     fn cur(&self) -> Option<&TabConn> {
-        self.current.as_ref().and_then(|id| self.tabs.get(id))
+        self.current_id().and_then(|id| self.tabs.get(id))
+    }
+
+    /// Makes `id` current for the request's session only, else the shared current tab.
+    fn make_current(&mut self, id: &str) {
+        match session() {
+            Some(s) => {
+                self.own.insert(s, Some(id.to_string()));
+            }
+            None => self.current = Some(id.to_string()),
+        }
+        self.shown = Some(id.to_string());
+    }
+
+    /// Unsets every current tab that is no longer attached.
+    fn drop_gone(&mut self) {
+        let Conn {
+            tabs,
+            current,
+            own,
+            shown,
+            ..
+        } = self;
+        for c in [current, shown].into_iter().chain(own.values_mut()) {
+            if c.as_ref().is_some_and(|id| !tabs.contains_key(id)) {
+                *c = None;
+            }
+        }
     }
 }
 
-/// The attached tab, counting ref generations: every snapshot renumbers refs and a navigation
-/// voids them, so an act on a ref from an older generation can be refused.
+/// Ref generations by tab: every snapshot renumbers a tab's refs and a navigation voids them.
+/// Numbers are unique across tabs, so a ref from one tab never passes as another's, and one
+/// session's snapshot leaves refs of another session's tab valid.
+#[derive(Default)]
+struct Generations {
+    next: AtomicU64,
+    tabs: Mutex<HashMap<String, u64>>,
+}
+
+impl Generations {
+    /// Voids the refs of `tab`; returns its new generation.
+    fn renew(&self, tab: &str) -> u64 {
+        let g = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.tabs).insert(tab.to_string(), g);
+        g
+    }
+
+    fn of(&self, tab: &str) -> Option<u64> {
+        lock(&self.tabs).get(tab).copied()
+    }
+}
+
+/// The attached tab, counting its ref generations (see `Generations`), so an act on a ref
+/// from an older generation can be refused.
 /// Also refuses actions while the user drives the tab or has pressed Stop.
 struct Counted {
     inner: Arc<dyn Browser>,
-    generation: Arc<AtomicU64>,
+    generation: Arc<Generations>,
     /// The tab's id in `Conn::tabs`.
     tab: String,
     activity: Arc<Activity>,
@@ -172,7 +256,7 @@ impl Counted {
 impl Browser for Counted {
     async fn snapshot(&self, opts: &SnapshotOpts) -> bagent_core::Result<Snapshot> {
         let s = self.inner.snapshot(opts).await?;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.renew(&self.tab);
         Ok(s)
     }
 
@@ -180,7 +264,7 @@ impl Browser for Counted {
         self.check()?;
         let out = self.inner.act(action).await?;
         if out.navigated {
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.generation.renew(&self.tab);
         }
         Ok(out)
     }
@@ -193,7 +277,7 @@ impl Browser for Counted {
         self.check()?;
         let out = self.inner.act_holding(action, hold).await?;
         if out.as_ref().is_some_and(|o| o.navigated) {
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.generation.renew(&self.tab);
         }
         Ok(out)
     }
@@ -337,6 +421,8 @@ type TabReq = (TabOp, tokio::sync::oneshot::Sender<Result<String>>);
 /// the tab, so tab changes go back to `flow_run` (see `Service::tab_op`).
 struct ServiceTabs {
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
+    /// The run's MCP session: the replay runs on another thread, outside its `SESSION`.
+    session: Option<String>,
     ops: mpsc::UnboundedSender<TabReq>,
 }
 
@@ -353,7 +439,10 @@ impl ServiceTabs {
 #[async_trait::async_trait]
 impl TabHost for ServiceTabs {
     async fn current(&self) -> Option<Arc<dyn Browser>> {
-        Some(self.conn.lock().await.as_ref()?.cur()?.browser.clone())
+        let conn = self.conn.lock().await;
+        let c = conn.as_ref()?;
+        let id = c.current_in(self.session.as_deref())?;
+        Some(c.tabs.get(id)?.browser.clone())
     }
     async fn open(&self, url: &str) -> Result<String> {
         self.ask(TabOp::Open(url.into())).await
@@ -402,13 +491,19 @@ struct ConnSource {
 #[async_trait::async_trait]
 impl record::Source for ConnSource {
     async fn target(&self) -> Option<record::PageTarget> {
-        let (target, browser) = {
+        self.cast().await.map(|(t, _)| t)
+    }
+
+    async fn cast(&self) -> Option<(record::PageTarget, Option<String>)> {
+        let (target, browser, id) = {
             let conn = self.conn.lock().await;
-            let t = conn.as_ref()?.cur()?;
-            ((t.cdp.clone()?, t.session.clone()), t.browser.clone())
+            let c = conn.as_ref()?;
+            let id = c.shown.clone()?;
+            let t = c.tabs.get(&id)?;
+            ((t.cdp.clone()?, t.session.clone()), t.browser.clone(), id)
         };
         let url = browser.url().await.ok()?;
-        (!self.fence.blocks(&url)).then_some(target)
+        (!self.fence.blocks(&url)).then_some((target, Some(id)))
     }
 }
 
@@ -505,12 +600,14 @@ pub struct Service {
     /// Overlay (the agent's cursor and dock) on attached tabs outside `druzhe run`: from
     /// `[chrome] overlay`, and an MCP host's `attach` may change it.
     host_overlay: AtomicBool,
+    /// `[chrome] background`, shared with every attached page: never bring a tab to the front.
+    quiet: Arc<AtomicBool>,
     /// What runs this service: "daemon", "ui" (`druzhe ui`) or "mcp" (`druzhe mcp`).
     mode: Mutex<&'static str>,
     /// The dashboard URL (with its token) under `druzhe ui`, for the extension's welcome.
     dashboard_url: Mutex<Option<String>>,
-    /// Ref generation of the attached tab (see `Counted`).
-    generation: Arc<AtomicU64>,
+    /// Ref generations of the attached tabs.
+    generation: Arc<Generations>,
     /// One action or run at a time on the tab, across MCP, CLI, dashboard and `druzhe run`.
     action: Arc<tokio::sync::Mutex<()>>,
     /// What holds `action`, for the busy error.
@@ -526,6 +623,23 @@ pub struct Service {
     /// The release this process installed and has not restarted on yet (under `druzhe mcp`,
     /// until the agent reconnects): installing it again does nothing.
     installed: Mutex<Option<String>>,
+    /// The agents' `druzhe mcp` sessions connected now, by tag; the daemon stays up while
+    /// any is.
+    sessions: Mutex<HashSet<String>>,
+    /// Sessions that disconnected: their requests still queued are refused.
+    closed: Mutex<HashSet<String>>,
+    next_session: AtomicU64,
+    /// GIF recordings in progress, by the session that started them.
+    recordings: Mutex<HashMap<String, record::Recording>>,
+    /// When each MCP session's last request started or ended, and how many are in flight:
+    /// its task ends once it goes quiet with none.
+    seen: Mutex<HashMap<String, (Instant, u32)>>,
+    /// Sessions that disconnected, whose task ends at the next tick.
+    ended: Mutex<Vec<String>>,
+    /// The sessions whose task just ended (`end_task`), for their `druzhe mcp` to save it.
+    task_ends: broadcast::Sender<String>,
+    /// Held while a flow is saved, so a name or duplicate check and its insert are one step.
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl Service {
@@ -555,6 +669,7 @@ impl Service {
         let (a, c) = (activity.clone(), conn.clone());
         audit.observe(move |e| a.step(e, ext_tab(&c)));
         let overlay = p.config.chrome.overlay;
+        let background = p.config.chrome.background;
         let svc = Self {
             paths: p.paths,
             live_config: Arc::new(std::sync::RwLock::new(p.config.clone())),
@@ -580,6 +695,7 @@ impl Service {
             next_run: AtomicU64::new(1),
             // Every mode draws the agent's cursor when `[chrome] overlay` is on, not only MCP.
             host_overlay: AtomicBool::new(overlay),
+            quiet: Arc::new(AtomicBool::new(background)),
             mode: Mutex::new("daemon"),
             dashboard_url: Mutex::default(),
             generation: Arc::default(),
@@ -590,6 +706,14 @@ impl Service {
             releases: Mutex::new(Arc::new(crate::updates::NoReleases)),
             update: Mutex::default(),
             installed: Mutex::default(),
+            sessions: Mutex::default(),
+            closed: Mutex::default(),
+            next_session: AtomicU64::new(1),
+            recordings: Mutex::default(),
+            seen: Mutex::default(),
+            ended: Mutex::default(),
+            task_ends: broadcast::channel(64).0,
+            saving: tokio::sync::Mutex::default(),
         };
         svc.push_settings();
         svc.publish_update();
@@ -628,6 +752,20 @@ impl Service {
         Ok(svc)
     }
 
+    /// Asks by `hub` (as `open` does), so sessions get confirmations (tests).
+    #[cfg(test)]
+    pub(crate) fn with_hub(mut self, hub: Arc<ConfirmHub>) -> Self {
+        self.hub = Some(hub);
+        self
+    }
+
+    /// Screencasts and records from `live` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_live(mut self, live: Arc<Live>) -> Self {
+        self.live = live;
+        self
+    }
+
     /// Learned approvals, for listing and forgetting.
     pub fn learned(&self) -> &EffectsMemory {
         &self.learned
@@ -647,13 +785,14 @@ impl Service {
             session: None,
             browser: self.counted(browser, EMBEDDED),
             page: None,
+            name: None,
+            task: None,
         };
         *self.conn.lock().await = Some(Conn {
-            source: None,
-            cdp: None,
-            chrome_version: None,
             tabs: HashMap::from([(EMBEDDED.to_string(), tab)]),
             current: Some(EMBEDDED.to_string()),
+            shown: Some(EMBEDDED.to_string()),
+            ..Conn::new(None, None)
         });
     }
 
@@ -670,6 +809,8 @@ impl Service {
             session: None,
             browser: self.counted(browser, id),
             page: None,
+            name: None,
+            task: None,
         };
         let mut conn = self.conn.lock().await;
         conn.as_mut()
@@ -980,8 +1121,7 @@ impl Service {
         self.relay.dashboard(url);
     }
 
-    /// Reported by `status`, so `druzhe mcp` knows whether it may replace this process, and
-    /// told to the extension.
+    /// Reported by `status`, and told to the extension.
     pub fn set_mode(&self, mode: &'static str) {
         *lock(&self.mode) = mode;
         self.relay
@@ -1009,13 +1149,8 @@ impl Service {
         self.relay.clone()
     }
 
-    /// Voids every ref handed out so far: the page they came from is no longer current.
-    fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
     fn counted(&self, inner: Arc<dyn Browser>, tab: &str) -> Arc<dyn Browser> {
-        self.bump();
+        self.generation.renew(tab);
         Arc::new(Counted {
             inner,
             generation: self.generation.clone(),
@@ -1034,6 +1169,8 @@ impl Service {
             ),
         };
         *lock(&self.holder) = what.to_string();
+        // Waited for while its session disconnected: its task is over.
+        self.check_session()?;
         Ok(g)
     }
 
@@ -1053,6 +1190,54 @@ impl Service {
         self.shutdown.notified().await;
     }
 
+    /// Registers an MCP session; returns its tag, which prefixes its request ids
+    /// (`mcp-<tag>-<n>`, see [`session_of`]).
+    pub fn session_opened(&self) -> String {
+        self.touch();
+        let tag = format!("s{}", self.next_session.fetch_add(1, Ordering::SeqCst));
+        lock(&self.sessions).insert(tag.clone());
+        tag
+    }
+
+    /// Ends session `tag`, dropping what it left running. Its requests still queued for the
+    /// tab are refused (see `check_session`), so none acts after its task ended.
+    pub fn session_closed(&self, tag: &str) {
+        lock(&self.sessions).remove(tag);
+        lock(&self.closed).insert(tag.to_string());
+        lock(&self.recordings).remove(tag);
+        lock(&self.seen).remove(tag);
+        lock(&self.ended).push(tag.to_string());
+        let (conn, tag) = (self.conn.clone(), tag.to_string());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Some(c) = conn.lock().await.as_mut() {
+                    c.own.remove(&tag);
+                }
+            });
+        }
+        self.touch();
+    }
+
+    /// The MCP sessions connected now.
+    pub fn sessions(&self) -> usize {
+        lock(&self.sessions).len()
+    }
+
+    /// Refuses a request of an MCP session that has disconnected.
+    fn check_session(&self) -> Result<()> {
+        match session() {
+            Some(tag) if lock(&self.closed).contains(&tag) => {
+                bail!("this agent's Druzhe session closed; the request did not run")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Tags of the sessions whose task ended from now on (see `end_task`).
+    pub fn task_ends(&self) -> broadcast::Receiver<String> {
+        self.task_ends.subscribe()
+    }
+
     pub async fn handle(&self, req: Request) -> Response {
         self.handle_with(req, None).await
     }
@@ -1060,7 +1245,20 @@ impl Service {
     /// `handle`, with a sink for the progress events a command emits (`run` steps).
     pub async fn handle_with(&self, req: Request, events: Option<Events>) -> Response {
         self.touch();
-        let res = self.dispatch(&req.id, req.cmd, events).await;
+        let res = match session_of(&req.id) {
+            Some(tag) => {
+                // Saving the task that ended is no new work for it, nor is a refused request.
+                let counts = !matches!(req.cmd, Command::FlowAutoSave { .. })
+                    && !lock(&self.closed).contains(tag);
+                let _req = counts.then(|| InFlight::new(&self.seen, tag));
+                let work = async {
+                    self.check_session()?;
+                    self.dispatch(&req.id, req.cmd, events).await
+                };
+                SESSION.scope(tag.to_string(), work).await
+            }
+            None => self.dispatch(&req.id, req.cmd, events).await,
+        };
         self.touch();
         match self.reset_on_disconnect(res).await {
             Ok(data) => Response::ok(req.id, data),
@@ -1093,9 +1291,13 @@ impl Service {
                 .await
             }
             Command::Tabs => self.tabs().await,
-            Command::TabOpen { url } => self.open_tab(&url).await,
+            Command::TabOpen { url, new, name } => {
+                let _busy = self.exclusive("a tab change").await?;
+                self.open_tab_held(&url, new, name.as_deref()).await
+            }
             Command::TabSwitch { tab_id } => self.switch_tab(&tab_id).await,
             Command::TabClose { tab_id } => self.close_tab(&tab_id).await,
+            Command::TabRename { tab_id, name } => self.rename_tab(&tab_id, name.as_deref()).await,
             Command::ExtensionLink => {
                 bail!("extension_link is only served on the daemon socket, to the native host")
             }
@@ -1107,14 +1309,14 @@ impl Service {
                 generation,
             } => {
                 let _busy = self.exclusive("another client's action").await?;
-                if let (Some(Target::Ref(r)), Some(seen)) = (step.target(), generation) {
-                    let now = self.generation.load(Ordering::SeqCst);
-                    if seen != now {
-                        bail!(
-                            "stale ref {r}: the page was snapshotted again or navigated since \
-                             (snapshot {seen}, now {now}); take a new snapshot"
-                        );
-                    }
+                if let (Some(Target::Ref(r)), Some(seen), Some(now)) =
+                    (step.target(), generation, self.current_generation().await)
+                    && seen != now
+                {
+                    bail!(
+                        "stale ref {r}: the page was snapshotted again or navigated since, or \
+                         the current tab changed (snapshot {seen}, now {now}); take a new snapshot"
+                    );
                 }
                 // Stop cancels the act like a run, which withdraws its open question.
                 let stop = self.stoppable_act();
@@ -1200,7 +1402,244 @@ impl Service {
                 let _busy = self.exclusive("a `druzhe run` task").await?;
                 crate::run::run(self, id, args, events).await
             }
+            Command::Session { .. } => bail!("session is only served on the daemon socket"),
+            Command::SnapshotRaw { opts } => {
+                let (s, generation) = self.snapshot_gen(&opts).await?;
+                Ok(json!({"snapshot": s, "generation": generation}))
+            }
+            Command::ReadRaw { target } => {
+                let (url, text) = self.read_raw(target.as_ref()).await?;
+                Ok(json!({"url": url, "text": text}))
+            }
+            Command::CurrentTab => Ok(json!({"id": self.current_tab_id().await})),
+            Command::Overlay { on } => {
+                self.set_host_overlay(on).await;
+                Ok(json!({"overlay": on}))
+            }
+            Command::WaitForUser { reason, timeout_s } => {
+                let timeout = Duration::from_secs(timeout_s);
+                let task = task_id(id, "act");
+                let solved = self.handover(reason.as_deref(), timeout, &task).await?;
+                Ok(json!({"solved": solved}))
+            }
+            Command::Timing(mut t) => {
+                if t.task_id.is_empty() {
+                    t.task_id = task_id(id, "act");
+                }
+                self.record_timing(t);
+                Ok(json!({}))
+            }
+            Command::CheckUrl { url } => {
+                self.guard(&[])?.check_url(&url)?;
+                Ok(json!({"allowed": true}))
+            }
+            Command::FlowSave {
+                name,
+                steps,
+                url_patterns,
+                vars,
+                overwrite,
+                version,
+            } => {
+                self.flow_save(&name, steps, url_patterns, vars, overwrite, version)
+                    .await
+            }
+            Command::FlowAutoSave {
+                name,
+                steps,
+                url_patterns,
+                vars,
+            } => self.flow_auto_save(&name, steps, url_patterns, vars).await,
+            Command::FlowHeal {
+                name,
+                index,
+                version,
+                step,
+            } => self.flow_heal(&name, index, version, *step).await,
+            Command::RecordStart { name } => {
+                let tag = session_of(id).unwrap_or(id).to_string();
+                // Only the requester's tab: the screencast follows whichever tab anyone made
+                // current last, which may be another session's.
+                let tab = self.current_tab_id().await;
+                let mut recs = lock(&self.recordings);
+                if let Some(r) = recs.get(&tag) {
+                    bail!("already recording to {}", r.path().display());
+                }
+                let r = self.live.record_tab(&name, tab)?;
+                let path = r.path().to_path_buf();
+                recs.insert(tag, r);
+                Ok(json!({"recording": true, "path": path}))
+            }
+            Command::RecordStop => {
+                let tag = session_of(id).unwrap_or(id);
+                let r = lock(&self.recordings)
+                    .remove(tag)
+                    .ok_or_else(|| anyhow!("not recording; call record_start first"))?;
+                Ok(json!({"path": r.stop().await?}))
+            }
         }
+    }
+
+    /// Stores recorded `steps` as flow `name`: a new flow, or with `overwrite` a new version
+    /// of the one at `version`.
+    async fn flow_save(
+        &self,
+        name: &str,
+        steps: Vec<Step>,
+        patterns: Vec<String>,
+        vars: Vec<String>,
+        overwrite: bool,
+        version: Option<u32>,
+    ) -> Result<Value> {
+        let _saving = self.saving.lock().await;
+        self.flow_save_held(name, steps, patterns, vars, overwrite, version)
+            .await
+    }
+
+    /// `flow_save` for a caller that holds `saving`.
+    async fn flow_save_held(
+        &self,
+        name: &str,
+        steps: Vec<Step>,
+        patterns: Vec<String>,
+        vars: Vec<String>,
+        overwrite: bool,
+        version: Option<u32>,
+    ) -> Result<Value> {
+        let version = match self.store.by_name(name).await? {
+            Some(f) if !overwrite => bail!(
+                "a flow named {:?} exists (version {}); pick another name, or pass \
+                 overwrite=true with version={} to replace it",
+                f.name,
+                f.version,
+                f.version
+            ),
+            Some(f) => {
+                let expected =
+                    version.ok_or_else(|| anyhow!("overwrite needs the version being replaced"))?;
+                self.store
+                    .replace_if(&f.id, expected, steps, &patterns, &vars)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "flow {:?} is at version {}, not {expected}",
+                            f.name, f.version
+                        )
+                    })?
+                    .version
+            }
+            None => {
+                let now = bagent_agent::unix_now();
+                let flow = Flow {
+                    id: bagent_agent::new_id(name),
+                    name: name.into(),
+                    version: 1,
+                    url_patterns: patterns,
+                    vars,
+                    steps,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.store.insert(&flow).await?;
+                1
+            }
+        };
+        Ok(json!({"name": name, "version": version}))
+    }
+
+    /// Stores a host task as a new flow, unless a flow already replays the same way: the same
+    /// steps (actions, locators, postconditions; typed values are vars by now, so a repeat
+    /// with other values is the same flow) on the same pages. Returns the flow's name and
+    /// version, or `duplicate`: the flow it repeats.
+    async fn flow_auto_save(
+        &self,
+        name: &str,
+        steps: Vec<Step>,
+        patterns: Vec<String>,
+        vars: Vec<String>,
+    ) -> Result<Value> {
+        let steps = self.masked(&steps)?;
+        let _saving = self.saving.lock().await;
+        if let Some(f) = self
+            .store
+            .list()
+            .await?
+            .into_iter()
+            .find(|f| f.steps == steps && f.url_patterns == patterns)
+        {
+            return Ok(json!({"duplicate": f.name}));
+        }
+        let mut unique = name.to_string();
+        for n in 2.. {
+            if self.store.by_name(&unique).await?.is_none() {
+                break;
+            }
+            unique = format!("{name} ({n})");
+        }
+        self.flow_save_held(&unique, steps, patterns, vars, false, None)
+            .await
+    }
+
+    /// `steps` with every profile value in them (as typed, or URL-encoded in a page address)
+    /// put back as its `{{profile.key}}`: what the host typed itself is never stored.
+    fn masked(&self, steps: &[Step]) -> Result<Vec<Step>> {
+        let vault = self.vault();
+        let encoded: Vec<(String, String)> = vault
+            .keys()
+            .into_iter()
+            .filter_map(|k| {
+                let p = format!("{{{{profile.{k}}}}}");
+                let v = vault.resolve_str(&p).ok()?.expose().clone();
+                Some((v, p))
+            })
+            .flat_map(|(v, p)| {
+                let forms = crate::mcp::encodings(&v).into_iter().skip(1);
+                forms.map(move |f| (f, p.clone()))
+            })
+            .collect();
+        crate::mcp::map_values(steps, &mut |s| {
+            *s = vault.mask(s);
+            for (f, p) in &encoded {
+                if s.contains(f.as_str()) {
+                    *s = s.replace(f.as_str(), p);
+                }
+            }
+        })
+    }
+
+    /// Replaces step `index` of flow `name` at `version`. A heal never drops the confirmation
+    /// an irreversible step had; `apply_heals` also re-classifies and checks the version
+    /// atomically.
+    async fn flow_heal(
+        &self,
+        name: &str,
+        index: usize,
+        version: u32,
+        mut step: Step,
+    ) -> Result<Value> {
+        let flow = self.flow(name).await?;
+        if flow.version != version {
+            bail!(
+                "flow {:?} is at version {}, not {}; run flow_run again",
+                flow.name,
+                flow.version,
+                version
+            );
+        }
+        let old = flow
+            .steps
+            .get(index)
+            .ok_or_else(|| anyhow!("flow {:?} has no step {}", flow.name, index))?;
+        step.irreversible |= old.irreversible;
+        let healed = bagent_flow::apply_heals(
+            &self.store,
+            &flow.id,
+            version,
+            vec![(index, step)],
+            &irreversible_reason,
+        )
+        .await?;
+        Ok(json!({"name": healed.name, "version": healed.version}))
     }
 
     async fn status(&self) -> Result<Value> {
@@ -1227,6 +1666,8 @@ impl Service {
             "socket": self.paths.socket(),
             "flows_db": self.paths.flows_db(),
             "idle_secs": self.idle_for().as_secs(),
+            "version": crate::updates::CURRENT,
+            "sessions": self.sessions(),
         }))
     }
 
@@ -1355,8 +1796,12 @@ impl Service {
             let t = self.attach_tab(&source, &cdp, tab.clone(), owner).await?;
             c.tabs.insert(tab.id.clone(), t);
         }
-        c.current = Some(tab.id.clone());
-        self.bump();
+        // The tab the user attaches is everyone's until they open or switch to their own; an
+        // agent's attach is its own session's only, never another session's current tab.
+        if !a.host {
+            c.current = Some(tab.id.clone());
+        }
+        c.make_current(&tab.id);
         let transport = match source {
             Source::Direct(_) => "direct",
             Source::Extension => "extension",
@@ -1390,11 +1835,8 @@ impl Service {
             Source::Extension => None,
         };
         *conn = Some(Conn {
-            source: Some(source.clone()),
-            cdp: Some(cdp.clone()),
             chrome_version,
-            tabs: HashMap::new(),
-            current: None,
+            ..Conn::new(Some(source.clone()), Some(cdp.clone()))
         });
         Ok(cdp)
     }
@@ -1450,6 +1892,7 @@ impl Service {
         };
         let page = Arc::new(page);
         page.share_upload_dirs(self.upload_dirs.clone()).await;
+        page.share_quiet(self.quiet.clone()).await;
         if self.host_overlay()
             && let Err(e) = page.set_overlay(true).await
         {
@@ -1481,6 +1924,8 @@ impl Service {
             cdp: Some(tab_cdp),
             session,
             page: Some(page),
+            name: None,
+            task: None,
         })
     }
 
@@ -1488,29 +1933,122 @@ impl Service {
     /// it current.
     pub async fn open_tab(&self, url: &str) -> Result<Value> {
         let _busy = self.exclusive("a tab change").await?;
-        self.open_tab_held(url).await
+        self.open_tab_held(url, true, None).await
     }
 
-    /// `open_tab` for a caller that already holds the tab (`exclusive`).
-    async fn open_tab_held(&self, url: &str) -> Result<Value> {
+    /// Opens `url` for a caller that already holds the tab (`exclusive`): in an idle Druzhe
+    /// tab of the same site (see `reuse_tab`) unless `new`, else in a new tab.
+    async fn open_tab_held(&self, url: &str, new: bool, name: Option<&str>) -> Result<Value> {
+        let name = name.map(tab_name).transpose()?;
+        let name = name.as_deref();
         self.fixable(
             "tab_open",
             &[],
             None,
             &[],
             self.notice_timeout(),
-            move || self.open_tab_once(url),
+            move || async move {
+                if !new && let Some(v) = self.reuse_tab(url, name).await? {
+                    return Ok(v);
+                }
+                self.open_tab_once(url, name).await
+            },
         )
         .await
     }
 
-    async fn open_tab_once(&self, url: &str) -> Result<Value> {
+    /// Navigates an idle Druzhe tab of `url`'s site to `url` and makes it current: one the
+    /// agent opened that is nobody's current tab and no other task's. `None` if there is none.
+    async fn reuse_tab(&self, url: &str, name: Option<&str>) -> Result<Option<Value>> {
+        self.guard(&[])?.check_url(url)?;
+        let Some(site) = site_of(url) else {
+            return Ok(None);
+        };
+        let me = session();
+        let mut conn = self.conn.lock().await;
+        let Some(c) = conn.as_mut() else {
+            return Ok(None);
+        };
+        self.prune(c);
+        let (Some(source), Some(cdp)) = (c.source.clone(), c.cdp.clone()) else {
+            return Ok(None);
+        };
+        let urls: HashMap<String, String> = self
+            .list_tabs(&source, cdp.as_ref())
+            .await?
+            .into_iter()
+            .map(|t| (t.id, t.url))
+            .collect();
+        let current = |id: &String| {
+            c.current.as_ref() == Some(id) || c.own.values().any(|o| o.as_ref() == Some(id))
+        };
+        let Some(id) = c
+            .tabs
+            .iter()
+            .filter(|(id, t)| {
+                t.owner == Some(Owner::Agent)
+                    && (t.task.is_none() || t.task == me)
+                    && !current(id)
+                    && !self.activity.is_taken(id)
+                    && urls.get(*id).and_then(|u| site_of(u)).as_ref() == Some(&site)
+            })
+            .map(|(id, _)| id.clone())
+            .min()
+        else {
+            return Ok(None);
+        };
+        if let Some(n) = name {
+            name_free(c, n, Some(&id))?;
+        }
+        let browser = c.tabs[&id].browser.clone();
+        drop(conn);
+        if urls.get(&id).map(String::as_str) != Some(url) {
+            browser.act(&Action::Navigate { url: url.into() }).await?;
+        }
+        let mut conn = self.conn.lock().await;
+        let c = conn.as_mut().context("not connected")?;
+        let t = c
+            .tabs
+            .get_mut(&id)
+            .with_context(|| format!("tab {id} closed while it was being reused"))?;
+        t.task = me;
+        if let Some(n) = name {
+            t.name = Some(n.to_string());
+        }
+        let tab = Tab {
+            id: id.clone(),
+            url: url.to_string(),
+            owner: Some(Owner::Agent.as_str().into()),
+            allowed: true,
+            current: true,
+            name: t.name.clone(),
+            ..Tab::default()
+        };
+        c.make_current(&id);
+        if !self.live_config().chrome.background {
+            front(c, &self.relay, &id).await;
+        }
+        self.sync_group_label(c);
+        Ok(Some(json!({"tab": tab, "reused": true})))
+    }
+
+    async fn open_tab_once(&self, url: &str, name: Option<&str>) -> Result<Value> {
         self.guard(&[])?.check_url(url)?;
         let mut conn = self.conn.lock().await;
+        if let (Some(n), Some(c)) = (name, conn.as_ref()) {
+            name_free(c, n, None)?;
+        }
         let (source, cdp) = self.ensure_link(&mut conn).await?;
         let id = match &source {
-            Source::Direct(_) => bagent_cdp::create_target(cdp.as_ref(), url).await?,
-            Source::Extension => self.relay.open_tab(url, true).await?.to_string(),
+            Source::Direct(_) => {
+                let background = self.live_config().chrome.background;
+                bagent_cdp::create_target_with(cdp.as_ref(), url, background).await?
+            }
+            // Working in the background, its tab opens behind the user's.
+            Source::Extension => {
+                let active = !self.live_config().chrome.background;
+                self.relay.open_tab(url, active).await?.to_string()
+            }
         };
         let tab = Tab {
             id: id.clone(),
@@ -1518,17 +2056,20 @@ impl Service {
             owner: Some(Owner::Agent.as_str().into()),
             allowed: true,
             current: true,
+            name: name.map(String::from),
             ..Tab::default()
         };
-        let t = self
+        let mut t = self
             .attach_tab(&source, &cdp, tab.clone(), Some(Owner::Agent))
             .await?;
+        t.name = tab.name.clone();
+        t.task = session();
         let page = t.page.clone();
         let c = conn.as_mut().context("not connected")?;
         c.tabs.insert(id.clone(), t);
-        c.current = Some(id);
+        c.make_current(&id);
+        self.sync_group_label(c);
         drop(conn);
-        self.bump();
         // The new tab starts on about:blank: without this, a read right after sees nothing.
         if let Some(p) = page.filter(|_| url != "about:blank") {
             p.wait_opened().await;
@@ -1545,7 +2086,113 @@ impl Service {
 
     /// `switch_tab` for a caller that already holds the tab (`exclusive`).
     async fn switch_tab_held(&self, id: &str) -> Result<Value> {
-        self.switch_tab_within(id, self.notice_timeout()).await
+        let id = self.tab_named(id).await;
+        self.switch_tab_within(&id, self.notice_timeout()).await
+    }
+
+    /// The id of the tab named `id`, else `id` itself.
+    async fn tab_named(&self, id: &str) -> String {
+        match self.conn.lock().await.as_ref() {
+            Some(c) => named(c, id),
+            None => id.to_string(),
+        }
+    }
+
+    /// Names (or with `None`, unnames) a tab Druzhe uses.
+    async fn rename_tab(&self, id: &str, name: Option<&str>) -> Result<Value> {
+        let name = name
+            .filter(|n| !n.trim().is_empty())
+            .map(tab_name)
+            .transpose()?;
+        let mut conn = self.conn.lock().await;
+        let c = conn.as_mut().context("not connected")?;
+        let id = named(c, id);
+        if let Some(n) = &name {
+            name_free(c, n, Some(&id))?;
+        }
+        let t = c.tabs.get_mut(&id).with_context(|| {
+            format!("tab {id:?} is not one Druzhe uses: tab_switch to it first")
+        })?;
+        t.name = name.clone();
+        self.sync_group_label(c);
+        Ok(json!({"tab": id, "name": name}))
+    }
+
+    /// The Druzhe tab group is labelled with the tab's name while Druzhe has one tab of its
+    /// own and it is named (extension only).
+    fn sync_group_label(&self, c: &Conn) {
+        if c.source != Some(Source::Extension) {
+            return;
+        }
+        let mut ours = c.tabs.values().filter(|t| t.owner == Some(Owner::Agent));
+        let label = match (ours.next(), ours.next()) {
+            (Some(t), None) => t.name.clone(),
+            _ => None,
+        };
+        self.relay
+            .notify(bagent_core::relay::RelayMsg::GroupLabel { label });
+    }
+
+    /// The sessions whose task ended since the last call: disconnected, or no request for
+    /// `quiet` (`[daemon] task_idle_secs`: the host is done, or left).
+    fn ended_tasks(&self, quiet: Duration) -> Vec<String> {
+        let mut ended = std::mem::take(&mut *lock(&self.ended));
+        lock(&self.seen).retain(|tag, (at, busy)| {
+            let done = *busy == 0 && at.elapsed() >= quiet;
+            if done {
+                ended.push(tag.clone());
+            }
+            !done
+        });
+        ended
+    }
+
+    /// Ends session `tag`'s task: its `druzhe mcp` is told (it saves the task as a flow), and
+    /// the tabs it opened close (`[chrome] close_tabs_when_done`), else they stay for the next
+    /// task to reuse. A tab someone else made current, or the user is driving, stays.
+    pub(crate) async fn end_task(&self, tag: &str) {
+        // Holding the tab, so no switch, reuse or attach lands between choosing a tab and
+        // closing it. Busy for long: tried again at the next tick.
+        let _busy = match self.exclusive("closing a finished task's tabs").await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::debug!("end task {tag} later: {e:#}");
+                lock(&self.ended).push(tag.to_string());
+                return;
+            }
+        };
+        let _ = self.task_ends.send(tag.to_string());
+        let close = self.live_config().chrome.close_tabs_when_done;
+        let ids: Vec<String> = {
+            let mut conn = self.conn.lock().await;
+            let Some(c) = conn.as_mut() else { return };
+            let Conn {
+                tabs, own, current, ..
+            } = c;
+            let mut ids = Vec::new();
+            for (id, t) in tabs.iter_mut() {
+                if t.task.as_deref() != Some(tag) {
+                    continue;
+                }
+                t.task = None;
+                let elsewhere = current.as_ref() == Some(id)
+                    || own.iter().any(|(s, o)| s != tag && o.as_ref() == Some(id));
+                if close
+                    && t.owner == Some(Owner::Agent)
+                    && !elsewhere
+                    && !self.activity.is_taken(id)
+                {
+                    ids.push(id.clone());
+                }
+            }
+            ids
+        };
+        for id in ids {
+            match self.close_tab_held(&id).await {
+                Ok(_) => tracing::info!(tab = %id, session = tag, "closed a finished task's tab"),
+                Err(e) => tracing::warn!("close tab {id} of a finished task: {e:#}"),
+            }
+        }
     }
 
     /// `switch_tab_held`, waiting up to `timeout` for the user to hand the tab over.
@@ -1583,9 +2230,11 @@ impl Service {
                 .insert(id.to_string(), t);
         }
         let c = conn.as_mut().context("not connected")?;
-        c.current = Some(id.to_string());
-        self.bump();
-        front(c, &self.relay, id).await;
+        c.make_current(id);
+        // Working in the background Druzhe never pulls a tab to the front; CDP drives it unseen.
+        if !self.live_config().chrome.background {
+            front(c, &self.relay, id).await;
+        }
         let t = &c.tabs[id];
         if let Some(p) = &t.page
             && let Err(e) = p.set_overlay(self.host_overlay()).await
@@ -1604,6 +2253,8 @@ impl Service {
 
     /// `close_tab` for a caller that already holds the tab (`exclusive`).
     async fn close_tab_held(&self, id: &str) -> Result<Value> {
+        let id = self.tab_named(id).await;
+        let id = id.as_str();
         let mut conn = self.conn.lock().await;
         let known_user_tab = conn.as_ref().is_some_and(|c| {
             c.cdp.is_none()
@@ -1613,6 +2264,18 @@ impl Service {
         });
         if known_user_tab {
             bail!("only tabs Druzhe opened can be closed");
+        }
+        // An agent closes only tabs no other agent's task is using.
+        if let (Some(me), Some(c)) = (session(), conn.as_ref())
+            && let Some(t) = c.tabs.get(id)
+        {
+            let theirs = t.task.as_ref().is_some_and(|o| *o != me)
+                || c.own
+                    .iter()
+                    .any(|(s, o)| *s != me && o.as_deref() == Some(id));
+            if theirs {
+                bail!("tab {id} is in use by another agent's task; close only your own tabs");
+            }
         }
         // Connects like any other command: right after a restart nothing is attached yet.
         let (source, cdp) = self.ensure_link(&mut conn).await?;
@@ -1639,23 +2302,26 @@ impl Service {
         }
         let c = conn.as_mut().context("not connected")?;
         c.tabs.remove(id);
-        if c.current.as_deref() == Some(id) {
-            c.current = None;
-        }
-        self.bump();
-        Ok(json!({"closed": id, "current": c.current}))
+        c.drop_gone();
+        self.sync_group_label(c);
+        Ok(json!({"closed": id, "current": c.current_id()}))
     }
 
     /// The browser id of the current tab, if any.
     pub async fn current_tab_id(&self) -> Option<String> {
-        self.conn.lock().await.as_ref()?.current.clone()
+        self.conn.lock().await.as_ref()?.current_id().cloned()
+    }
+
+    /// The ref generation of the current tab, if any.
+    async fn current_generation(&self) -> Option<u64> {
+        self.generation.of(&self.current_tab_id().await?)
     }
 
     /// Runs a replay's tab change; the replay's `flow_run` holds the tab.
     async fn tab_op(&self, op: TabOp) -> Result<String> {
         match op {
             TabOp::Open(url) => {
-                let v = self.open_tab_held(&url).await?;
+                let v = self.open_tab_held(&url, true, None).await?;
                 v["tab"]["id"]
                     .as_str()
                     .map(str::to_owned)
@@ -1683,13 +2349,7 @@ impl Service {
         let attached = self.relay.attached_tabs();
         c.tabs
             .retain(|id, _| id.parse().is_ok_and(|n: i64| attached.contains(&n)));
-        if c.current
-            .as_ref()
-            .is_some_and(|id| !c.tabs.contains_key(id))
-        {
-            c.current = None;
-            self.bump();
-        }
+        c.drop_gone();
     }
 
     async fn tabs(&self) -> Result<Value> {
@@ -1711,20 +2371,22 @@ impl Service {
             if t.owner.is_none() {
                 t.owner = ours.and_then(|o| o.owner).map(|o| o.as_str().into());
             }
+            t.name = ours.and_then(|o| o.name.clone());
             t.allowed = match source {
                 Source::Direct(_) => t.owner.is_some() || any,
                 // The extension decides, and an attached tab is one it allowed.
                 Source::Extension => t.allowed || ours.is_some(),
             };
-            t.current = c.current.as_ref() == Some(&t.id);
+            t.current = c.current_id() == Some(&t.id);
         }
-        Ok(json!({"tabs": tabs, "current": c.current}))
+        Ok(json!({"tabs": tabs, "current": c.current_id()}))
     }
 
     /// The current tab, connecting with the config defaults first if needed.
     /// A tab the user attached from the extension's popup replaces a current tab that is
     /// not the agent's own.
     pub async fn browser(&self) -> Result<Arc<dyn Browser>> {
+        self.check_session()?;
         let mut extension = false;
         {
             let mut conn = self.conn.lock().await;
@@ -1738,8 +2400,8 @@ impl Service {
                         return Ok(t.browser.clone());
                     }
                     bail!(
-                        "no current tab (it was closed or detached): switch to a tab, open one, \
-                         or attach"
+                        "no current tab (it was closed or detached, or your task went quiet and \
+                         its tabs closed): switch to a tab, open one, or attach"
                     );
                 } else {
                     extension = true;
@@ -1873,7 +2535,8 @@ impl Service {
         if let Some(hub) = &self.hub {
             hub.set_native_dialog(config.approvals.native_dialog);
         }
-        // Attached pages see it at their next upload, also mid-run.
+        // Attached pages see it at their next upload or action, also mid-run.
+        self.quiet.store(config.chrome.background, Ordering::SeqCst);
         *self
             .upload_dirs
             .write()
@@ -1950,7 +2613,7 @@ impl Service {
         }
         .await;
         let s = self.reset_on_disconnect(res).await?;
-        Ok((s, self.generation.load(Ordering::SeqCst)))
+        Ok((s, self.current_generation().await.unwrap_or_default()))
     }
 
     /// The page URL and its visible text (or of `target`), not yet fenced.
@@ -2232,9 +2895,7 @@ impl Service {
             if let Some(c) = conn.as_mut() {
                 self.prune(c);
             }
-            !conn
-                .as_ref()
-                .is_some_and(|c| c.current.as_ref() == Some(&tab))
+            !conn.as_ref().is_some_and(|c| c.current_id() == Some(&tab))
         };
         if lost {
             Box::pin(self.switch_tab_within(&tab, timeout)).await?;
@@ -2488,7 +3149,20 @@ impl Service {
                 svc.auto_update().await;
             }
         });
-        vec![user, quiet, schedules, updates]
+        // Tasks that ended close their tabs.
+        let svc = Arc::downgrade(self);
+        let tasks = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let Some(svc) = svc.upgrade() else { return };
+                let idle = svc.live_config().daemon.task_idle();
+                for tag in svc.ended_tasks(idle) {
+                    svc.end_task(&tag).await;
+                }
+            }
+        });
+        vec![user, quiet, schedules, updates, tasks]
     }
 
     /// Flows due now by `flows.toml`; a bad file is logged and runs nothing.
@@ -2618,6 +3292,7 @@ impl Service {
             let (ops, mut asks) = mpsc::unbounded_channel();
             let tabs = ServiceTabs {
                 conn: self.conn.clone(),
+                session: session(),
                 ops,
             };
             let tabs = TabsBrowser::new(tabs, self.current_tab_id().await);
@@ -2654,6 +3329,14 @@ impl Service {
                 return Ok(
                     json!({"flow": flow.name, "daemon_run_id": run_id, "outcome": "cancelled"}),
                 );
+            }
+            // Nobody answered an approval: not a deny. The guard audited it.
+            Err(e)
+                if matches!(e.downcast_ref(), Some(bagent_flow::ReplayError::Browser(b))
+                    if b.code() == Some(bagent_core::Code::ApprovalTimeout)) =>
+            {
+                return Ok(json!({"flow": flow.name, "daemon_run_id": run_id,
+                    "outcome": "unanswered", "reason": e.to_string()}));
             }
             r => r?,
         };
@@ -2696,7 +3379,7 @@ fn ext_tab(conn: &tokio::sync::Mutex<Option<Conn>>) -> Option<i64> {
     let conn = conn.try_lock().ok()?;
     let c = conn.as_ref()?;
     (c.source == Some(Source::Extension))
-        .then(|| c.current.as_ref()?.parse().ok())
+        .then(|| c.current_id()?.parse().ok())
         .flatten()
 }
 
@@ -2757,7 +3440,7 @@ async fn front(c: &Conn, relay: &ExtRelay, id: &str) {
 async fn front_current(conn: &tokio::sync::Mutex<Option<Conn>>, relay: &ExtRelay) -> Option<i64> {
     let conn = conn.lock().await;
     let c = conn.as_ref()?;
-    let id = c.current.clone()?;
+    let id = c.current_id()?.clone();
     front(c, relay, &id).await;
     (c.source == Some(Source::Extension))
         .then(|| id.parse().ok())
@@ -2823,6 +3506,91 @@ async fn replay(
 /// Request ids of the MCP server's commands (its host model is the brain).
 pub const HOST_ID_PREFIX: &str = "mcp-";
 
+/// The session tag of an MCP request id (`mcp-<tag>-<n>`).
+pub fn session_of(id: &str) -> Option<&str> {
+    let (tag, _) = id.strip_prefix(HOST_ID_PREFIX)?.rsplit_once('-')?;
+    (!tag.is_empty()).then_some(tag)
+}
+
+tokio::task_local! {
+    /// The MCP session the request being served came from (`session_of` its id): its tabs
+    /// calls work on its own current tab. Unset for the CLI, the dashboard and schedules.
+    static SESSION: String;
+}
+
+/// The MCP session of the request being served, if any (see [`SESSION`]).
+fn session() -> Option<String> {
+    SESSION.try_with(Clone::clone).ok()
+}
+
+/// One request of an MCP session in flight (see `Service::seen`); a request that waits long,
+/// on an approval or the user, never makes its session look quiet.
+struct InFlight<'a> {
+    seen: &'a Mutex<HashMap<String, (Instant, u32)>>,
+    tag: String,
+}
+
+impl<'a> InFlight<'a> {
+    fn new(seen: &'a Mutex<HashMap<String, (Instant, u32)>>, tag: &str) -> Self {
+        let mut all = lock(seen);
+        let e = all.entry(tag.to_string()).or_insert((Instant::now(), 0));
+        *e = (Instant::now(), e.1 + 1);
+        Self {
+            seen,
+            tag: tag.to_string(),
+        }
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        // Gone when the session disconnected meanwhile.
+        if let Some(e) = lock(self.seen).get_mut(&self.tag) {
+            *e = (Instant::now(), e.1.saturating_sub(1));
+        }
+    }
+}
+
+/// The site `tab_open` reuses a tab of: the URL's host, for http(s).
+fn site_of(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    matches!(u.scheme(), "http" | "https")
+        .then(|| u.host_str().map(str::to_ascii_lowercase))
+        .flatten()
+}
+
+/// A tab name as given: trimmed, at most 40 characters.
+fn tab_name(n: &str) -> Result<String> {
+    let n = n.trim();
+    if n.is_empty() || n.chars().count() > 40 {
+        bail!("a tab name has 1 to 40 characters, got {n:?}");
+    }
+    Ok(n.to_string())
+}
+
+/// Fails when another tab than `except` is named `name`.
+fn name_free(c: &Conn, name: &str, except: Option<&str>) -> Result<()> {
+    match c
+        .tabs
+        .iter()
+        .find(|(id, t)| t.name.as_deref() == Some(name) && Some(id.as_str()) != except)
+    {
+        Some((id, _)) => bail!("the name {name:?} is taken by tab {id}: pick another"),
+        None => Ok(()),
+    }
+}
+
+/// The attached tab `id` names: its id, else the tab with that name, else `id` as given.
+fn named(c: &Conn, id: &str) -> String {
+    if c.tabs.contains_key(id) {
+        return id.to_string();
+    }
+    c.tabs
+        .iter()
+        .find(|(_, t)| t.name.as_deref() == Some(id))
+        .map_or_else(|| id.to_string(), |(k, _)| k.clone())
+}
+
 /// A CDP WebSocket on this machine. Any other host would get every filled value: it can
 /// report a bound origin (`https://bank.test`) for its fake page and the guard would trust it.
 fn check_loopback_ws(ws: &str) -> Result<()> {
@@ -2874,7 +3642,7 @@ fn is_disconnect(e: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn a_new_tab_is_named_by_id_only() {
@@ -2975,13 +3743,14 @@ mod tests {
             session: Some("S".into()),
             browser: fake.clone(),
             page: None,
+            name: None,
+            task: None,
         };
         let conn = Arc::new(tokio::sync::Mutex::new(Some(Conn {
-            source: None,
-            cdp: None,
-            chrome_version: None,
             tabs: HashMap::from([("1".to_string(), tab)]),
             current: Some("1".into()),
+            shown: Some("1".into()),
+            ..Conn::new(None, None)
         })));
         let fence = Arc::new(Fence::default());
         *lock(&fence.ui_port) = Some(48125);
@@ -3399,6 +4168,45 @@ mod tests {
         assert_eq!(lines.last().unwrap()["decision"], "denied");
     }
 
+    /// Answers nothing within its timeout.
+    struct TimedOut;
+
+    #[async_trait::async_trait]
+    impl bagent_core::Confirm for TimedOut {
+        async fn confirm(&self, _: &bagent_core::ConfirmRequest) -> bagent_core::Result<Decision> {
+            Err(bagent_core::Error::Denied(
+                "approval_timeout: nobody answered in 120s".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_run_unanswered_submit_is_not_denied() {
+        let (s, fake, paths) = svc_asking("rununanswered", Arc::new(TimedOut)).await;
+        call(
+            &s,
+            json!({"action": "flow_import", "json": flow_json("apply")}),
+        )
+        .await;
+        let r = call(
+            &s,
+            json!({"action": "flow_run", "name": "apply", "vars": {"q": "hi"}}),
+        )
+        .await;
+        let d = r.data.unwrap();
+        assert_eq!(d["outcome"], "unanswered", "{d}");
+        assert!(
+            d["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("approval_timeout: "),
+            "{d}"
+        );
+        assert_eq!(fake.acts.lock().unwrap().len(), 1);
+        let last = audit_lines(&paths.audit_log()).pop().unwrap();
+        assert_eq!(last["decision"], "unanswered", "{last}");
+    }
+
     #[tokio::test]
     async fn flow_run_missing_var_fails() {
         let (s, fake, _) = svc("runvar", Decision::Approve).await;
@@ -3613,7 +4421,7 @@ mod tests {
 
     /// A browser connection that opens tabs `T1`, `T2`... next to the user's tab `U`.
     #[derive(Default)]
-    struct FakeChrome {
+    pub(crate) struct FakeChrome {
         sent: Mutex<Vec<(String, Value)>>,
         opened: Mutex<Vec<String>>,
     }
@@ -3670,16 +4478,21 @@ mod tests {
 
     async fn direct(name: &str) -> (Service, Arc<FakeChrome>) {
         let (s, _, _) = svc(name, Decision::Approve).await;
-        let chrome = Arc::new(FakeChrome::default());
-        *s.conn.lock().await = Some(Conn {
-            source: Some(Source::Direct("ws://127.0.0.1:1/devtools/browser/x".into())),
-            cdp: Some(chrome.clone()),
-            chrome_version: None,
-            tabs: HashMap::new(),
-            current: None,
-        });
+        let chrome = fake_chrome(&s).await;
         (s, chrome)
     }
+
+    /// Connects `s` to a fake Chrome in direct mode (no tab attached).
+    pub(crate) async fn fake_chrome(s: &Service) -> Arc<FakeChrome> {
+        let chrome = Arc::new(FakeChrome::default());
+        *s.conn.lock().await = Some(Conn::new(
+            Some(Source::Direct(FAKE_WS.into())),
+            Some(chrome.clone()),
+        ));
+        chrome
+    }
+
+    const FAKE_WS: &str = "ws://127.0.0.1:1/devtools/browser/x";
 
     async fn ok(s: &Service, cmd: Value) -> Value {
         let r = call(s, cmd).await;
@@ -3747,9 +4560,10 @@ mod tests {
         let (s, chrome) = direct("direct-tabs").await;
         let t = ok(&s, json!({"action": "tab_open", "url": "https://a.test/"})).await;
         assert_eq!(t["tab"]["id"], "T1");
+        // Druzhe's own tabs open without coming to the front (`background`, on by default).
         assert_eq!(
             chrome.sent("Target.createTarget"),
-            [json!({"url": "https://a.test/"})]
+            [json!({"url": "https://a.test/", "background": true})]
         );
         ok(&s, json!({"action": "tab_open", "url": "https://a.test/"})).await;
 
@@ -3774,9 +4588,16 @@ mod tests {
         let r = call(&s, json!({"action": "tab_switch", "tab_id": "U"})).await;
         assert!(r.error.unwrap().contains("tab not allowed"));
         assert!(ok(&s, json!({"action": "tab_switch", "tab_id": "T1"})).await["tab"]["id"] == "T1");
+        // A switch never pulls the tab in front of the user's work.
+        assert!(chrome.sent("Target.activateTarget").is_empty());
+        let mut c = s.live_config();
+        c.chrome.background = false;
+        s.reload_config(c);
+        ok(&s, json!({"action": "tab_switch", "tab_id": "T2"})).await;
+        ok(&s, json!({"action": "tab_switch", "tab_id": "T1"})).await;
         assert_eq!(
             chrome.sent("Target.activateTarget"),
-            [json!({"targetId": "T1"})]
+            [json!({"targetId": "T2"}), json!({"targetId": "T1"})]
         );
 
         let r = call(&s, json!({"action": "tab_close", "tab_id": "U"})).await;
@@ -3870,6 +4691,8 @@ mod tests {
                 session: None,
                 browser: s.counted(b.clone(), "B"),
                 page: None,
+                name: None,
+                task: None,
             };
             c.tabs.insert("B".into(), t);
         }
@@ -3888,6 +4711,440 @@ mod tests {
         ok(&s, click).await;
         assert_eq!(b.acts.lock().unwrap().len(), 1);
         assert!(a.acts.lock().unwrap().is_empty());
+    }
+
+    /// `cmd` as a request of MCP session `tag`.
+    fn as_session(tag: &str, mut cmd: Value) -> Value {
+        cmd["id"] = json!(format!("{HOST_ID_PREFIX}{tag}-1"));
+        cmd
+    }
+
+    #[tokio::test]
+    async fn each_session_acts_in_its_own_current_tab() {
+        let (s, shared, _) = svc("session-tabs", Decision::Approve).await;
+        let (a, b) = (
+            Arc::new(FakeBrowser::new("https://a.test/")),
+            Arc::new(FakeBrowser::new("https://b.test/")),
+        );
+        s.add_test_tab("A", a.clone(), true).await;
+        s.add_test_tab("B", b.clone(), true).await;
+        ok(
+            &s,
+            as_session("s1", json!({"action": "tab_switch", "tab_id": "A"})),
+        )
+        .await;
+        ok(
+            &s,
+            as_session("s2", json!({"action": "tab_switch", "tab_id": "B"})),
+        )
+        .await;
+
+        // Each snapshots its own tab; the other's snapshot leaves its refs valid.
+        let snap = json!({"action": "snapshot", "opts": {"interactive": true}});
+        let g1 = ok(&s, as_session("s1", snap.clone())).await["generation"].clone();
+        let g2 = ok(&s, as_session("s2", snap.clone())).await["generation"].clone();
+        let click = |g: &Value| {
+            json!({"action": "act", "generation": g,
+                   "step": {"action": "click", "target": {"ref": "e1"}}})
+        };
+        ok(&s, as_session("s1", click(&g1))).await;
+        ok(&s, as_session("s2", click(&g2))).await;
+        ok(&s, as_session("s1", click(&g1))).await;
+        assert_eq!(a.acts.lock().unwrap().len(), 2);
+        assert_eq!(b.acts.lock().unwrap().len(), 1);
+        // A ref from the other session's tab never passes as one of this tab's.
+        let e = call(&s, as_session("s1", click(&g2))).await.error.unwrap();
+        assert!(e.contains("stale ref"), "{e}");
+
+        // The CLI and a session that switched nowhere keep the shared tab.
+        ok(&s, click(&Value::Null)).await;
+        ok(&s, as_session("s3", click(&Value::Null))).await;
+        assert_eq!(shared.acts.lock().unwrap().len(), 2);
+        assert_eq!(a.acts.lock().unwrap().len(), 2);
+        let cur = |tag: &str| {
+            let s = &s;
+            let tag = tag.to_string();
+            async move { ok(s, as_session(&tag, json!({"action": "current_tab"}))).await["id"].clone() }
+        };
+        assert_eq!(cur("s1").await, "A");
+        assert_eq!(cur("s2").await, "B");
+        assert_eq!(cur("s3").await, EMBEDDED);
+    }
+
+    #[tokio::test]
+    async fn a_tab_one_session_opened_is_not_anothers_current() {
+        let (s, _) = direct("session-open").await;
+        let (s1, s2) = (s.session_opened(), s.session_opened());
+        assert_eq!((s1.as_str(), s2.as_str()), ("s1", "s2"));
+        let s2 = s2.as_str();
+        let open = json!({"action": "tab_open", "url": "https://a.test/"});
+        assert_eq!(
+            ok(&s, as_session("s1", open.clone())).await["tab"]["id"],
+            "T1"
+        );
+        assert_eq!(ok(&s, as_session(s2, open)).await["tab"]["id"], "T2");
+        let tabs = |tag: &str| as_session(tag, json!({"action": "tabs"}));
+        assert_eq!(ok(&s, tabs("s1")).await["current"], "T1");
+        assert_eq!(ok(&s, tabs(s2)).await["current"], "T2");
+        // Nobody else got either tab as current.
+        assert!(ok(&s, json!({"action": "tabs"})).await["current"].is_null());
+        assert!(ok(&s, tabs("s3")).await["current"].is_null());
+
+        // Closing s1's tab leaves s1 with none, and s2 untouched.
+        let c = ok(
+            &s,
+            as_session("s1", json!({"action": "tab_close", "tab_id": "T1"})),
+        )
+        .await;
+        assert!(c["current"].is_null(), "{c}");
+        assert_eq!(ok(&s, tabs(s2)).await["current"], "T2");
+        // A session may still switch to another's tab on purpose.
+        ok(
+            &s,
+            as_session("s1", json!({"action": "tab_switch", "tab_id": "T2"})),
+        )
+        .await;
+        assert_eq!(ok(&s, tabs("s1")).await["current"], "T2");
+
+        // A session that ends forgets its current tab.
+        assert_eq!(s.sessions(), 2);
+        s.session_closed(s2);
+        assert_eq!(s.sessions(), 1);
+        for _ in 0..100 {
+            if !s.conn.lock().await.as_ref().unwrap().own.contains_key(s2) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let own = s.conn.lock().await.as_ref().unwrap().own.clone();
+        assert!(!own.contains_key(s2), "{own:?}");
+        // Closing a session it never opened changes no count.
+        s.session_closed("s99");
+        assert_eq!(s.sessions(), 1);
+    }
+
+    #[tokio::test]
+    async fn tab_open_reuses_an_idle_tab_of_the_site_unless_new() {
+        let (s, chrome) = direct("tab-reuse").await;
+        let open =
+            |tag: &str, url: &str| as_session(tag, json!({"action": "tab_open", "url": url}));
+        let id = |v: Value| v["tab"]["id"].as_str().unwrap().to_string();
+        assert_eq!(id(ok(&s, open("s1", "https://a.test/")).await), "T1");
+        // T1 is s1's current tab: not reused.
+        assert_eq!(id(ok(&s, open("s1", "https://a.test/x")).await), "T2");
+        // T1 is now idle and s1's own: reused, and sent to the new URL.
+        let r = ok(&s, open("s1", "https://a.test/y")).await;
+        assert_eq!((id(r.clone()), &r["reused"]), ("T1".into(), &json!(true)));
+        assert_eq!(
+            chrome.sent("Page.navigate").last().unwrap()["url"],
+            "https://a.test/y"
+        );
+        let tabs = |tag: &str| as_session(tag, json!({"action": "tabs"}));
+        assert_eq!(ok(&s, tabs("s1")).await["current"], "T1");
+        // T2 is idle but s1's task's: s2 gets a new tab, as does `new`.
+        assert_eq!(id(ok(&s, open("s2", "https://a.test/")).await), "T3");
+        let fresh = as_session(
+            "s1",
+            json!({"action": "tab_open", "url": "https://a.test/", "new": true}),
+        );
+        assert_eq!(id(ok(&s, fresh).await), "T4");
+        // Another site is never reused.
+        assert_eq!(id(ok(&s, open("s1", "https://b.test/")).await), "T5");
+        // Once s1's task ends (closing off), its tabs are free for anyone.
+        s.live_config.write().unwrap().chrome.close_tabs_when_done = false;
+        s.end_task("s1").await;
+        assert_eq!(id(ok(&s, open("s2", "https://a.test/z")).await), "T1");
+    }
+
+    #[tokio::test]
+    async fn tabs_are_named_switched_to_and_renamed_by_name() {
+        let (s, _) = direct("tab-names").await;
+        let open = |name: &str| {
+            as_session(
+                "s1",
+                json!({"action": "tab_open", "url": "https://a.test/", "new": true, "name": name}),
+            )
+        };
+        assert_eq!(ok(&s, open("mail")).await["tab"]["name"], "mail");
+        ok(&s, open("docs")).await;
+        let r = call(&s, open(" mail ")).await;
+        assert!(r.error.unwrap().contains("taken by tab T1"));
+        assert!(call(&s, open("")).await.error.unwrap().contains("1 to 40"));
+
+        let switch = as_session("s1", json!({"action": "tab_switch", "tab_id": "mail"}));
+        assert_eq!(ok(&s, switch).await["tab"]["id"], "T1");
+        let list = ok(&s, as_session("s1", json!({"action": "tabs"}))).await;
+        assert_eq!(list["current"], "T1");
+        let names: Vec<_> = list["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["id"].clone(), t["name"].clone()))
+            .collect();
+        assert!(names.contains(&(json!("T2"), json!("docs"))), "{names:?}");
+        assert!(names.contains(&(json!("U"), Value::Null)), "{names:?}");
+
+        let rename = |tab: &str, name: Value| {
+            as_session(
+                "s1",
+                json!({"action": "tab_rename", "tab_id": tab, "name": name}),
+            )
+        };
+        assert!(
+            call(&s, rename("docs", json!("mail")))
+                .await
+                .error
+                .unwrap()
+                .contains("taken")
+        );
+        assert_eq!(ok(&s, rename("docs", json!("notes"))).await["tab"], "T2");
+        assert!(ok(&s, rename("T2", Value::Null)).await["name"].is_null());
+        let r = call(&s, rename("U", json!("x"))).await;
+        assert!(r.error.unwrap().contains("not one Druzhe uses"));
+        // Closing by name.
+        let close = as_session("s1", json!({"action": "tab_close", "tab_id": "notes"}));
+        assert!(!call(&s, close).await.success, "the name was cleared");
+        let close = as_session("s1", json!({"action": "tab_close", "tab_id": "mail"}));
+        assert_eq!(ok(&s, close).await["closed"], "T1");
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_closes_only_the_tabs_it_opened() {
+        let (s, chrome) = direct("tab-done").await;
+        let open = |tag: &str| {
+            as_session(
+                tag,
+                json!({"action": "tab_open", "url": "https://a.test/", "new": true}),
+            )
+        };
+        ok(&s, open("s1")).await; // T1
+        ok(&s, open("s1")).await; // T2
+        ok(&s, open("s2")).await; // T3
+        let back = as_session("s1", json!({"action": "tab_switch", "tab_id": "T1"}));
+        ok(&s, back).await;
+        // s2 made T2 its current tab: it stays when s1's task ends.
+        ok(
+            &s,
+            as_session("s2", json!({"action": "tab_switch", "tab_id": "T2"})),
+        )
+        .await;
+        s.end_task("s1").await;
+        let closed: Vec<_> = chrome
+            .sent("Target.closeTarget")
+            .iter()
+            .map(|p| p["targetId"].clone())
+            .collect();
+        assert_eq!(closed, [json!("T1")]);
+        // s1 has no current tab now, and says why.
+        let r = call(&s, as_session("s1", json!({"action": "read"}))).await;
+        let e = r.error.unwrap();
+        assert!(e.contains("task went quiet"), "{e}");
+        // s2's task: T3 closes, and T2 (no longer anyone's task) stays.
+        s.end_task("s2").await;
+        let closed = chrome.sent("Target.closeTarget");
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[1]["targetId"], "T3");
+        assert!(
+            s.conn
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .tabs
+                .contains_key("T2")
+        );
+    }
+
+    fn closed_ids(chrome: &FakeChrome) -> Vec<Value> {
+        chrome
+            .sent("Target.closeTarget")
+            .iter()
+            .map(|p| p["targetId"].clone())
+            .collect()
+    }
+
+    fn open_new(tag: &str) -> Value {
+        as_session(
+            tag,
+            json!({"action": "tab_open", "url": "https://a.test/", "new": true}),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_chooses_its_tabs_to_close_while_holding_the_tab() {
+        let (s, chrome) = direct("tab-done-race").await;
+        let s = Arc::new(s);
+        ok(&s, open_new("s1")).await; // T1
+        ok(&s, open_new("s1")).await; // T2, s1's current
+        let busy = s.exclusive("a test").await.unwrap();
+        let ending = {
+            let s = s.clone();
+            tokio::spawn(async move { s.end_task("s1").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // While the end waits for the tab, s2 makes T1 its current tab.
+        let mut conn = s.conn.lock().await;
+        let c = conn.as_mut().unwrap();
+        c.own.insert("s2".into(), Some("T1".into()));
+        drop(conn);
+        drop(busy);
+        ending.await.unwrap();
+        assert_eq!(closed_ids(&chrome), [json!("T2")]);
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_leaves_a_tab_the_user_took_over() {
+        let (s, chrome) = direct("tab-done-taken").await;
+        ok(&s, open_new("s1")).await; // T1
+        ok(&s, open_new("s1")).await; // T2
+        s.activity.takeover("T1", true);
+        s.end_task("s1").await;
+        assert_eq!(closed_ids(&chrome), [json!("T2")]);
+    }
+
+    #[tokio::test]
+    async fn an_agents_attach_is_its_own_current_tab_only() {
+        let (s, _) = direct("attach-own").await;
+        s.live_config.write().unwrap().chrome.any_tab = true;
+        let open = json!({"action": "tab_open", "url": "https://a.test/", "new": true});
+        ok(&s, open).await; // T1: the CLI's, so the shared current tab
+        let attach = json!({"action": "attach", "ws_url": FAKE_WS, "tab": "U"});
+        ok(&s, as_session("s1", attach)).await;
+        let current = |cmd: Value| {
+            let s = &s;
+            async move { ok(s, cmd).await["id"].clone() }
+        };
+        let cur = json!({"action": "current_tab"});
+        assert_eq!(current(as_session("s1", cur.clone())).await, "U");
+        assert_eq!(current(as_session("s2", cur.clone())).await, "T1");
+        assert_eq!(current(cur).await, "T1");
+    }
+
+    #[tokio::test]
+    async fn an_agent_cannot_close_another_agents_tab() {
+        let (s, chrome) = direct("close-theirs").await;
+        ok(&s, open_new("s2")).await; // T1, s2's task
+        let close = json!({"action": "tab_close", "tab_id": "T1"});
+        let e = call(&s, as_session("s1", close.clone()))
+            .await
+            .error
+            .unwrap();
+        assert!(e.contains("in use by another agent's task"), "{e}");
+        assert!(closed_ids(&chrome).is_empty());
+        ok(&s, as_session("s2", close)).await;
+        assert_eq!(closed_ids(&chrome), [json!("T1")]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_sessions_queued_request_does_not_run() {
+        let (s, fake, _) = svc("session-gone", Decision::Approve).await;
+        let s = Arc::new(s);
+        let tag = s.session_opened();
+        let click = json!({"action": "act",
+                           "step": {"action": "click", "target": {"ref": "e1"}}});
+        let busy = s.exclusive("a test").await.unwrap();
+        let queued = {
+            let (s, cmd) = (s.clone(), as_session(&tag, click.clone()));
+            tokio::spawn(async move { call(&s, cmd).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        s.session_closed(&tag);
+        drop(busy);
+        let e = queued.await.unwrap().error.unwrap();
+        assert!(e.contains("session closed"), "{e}");
+        let snap = json!({"action": "snapshot", "opts": {"interactive": true}});
+        let e = call(&s, as_session(&tag, snap)).await.error.unwrap();
+        assert!(e.contains("session closed"), "{e}");
+        assert!(fake.acts.lock().unwrap().is_empty());
+        assert!(
+            !lock(&s.seen).contains_key(&tag),
+            "a refused request starts no task"
+        );
+    }
+
+    fn auto_save(steps: Value) -> Value {
+        json!({"action": "flow_auto_save", "name": "shop.test: Go", "steps": steps,
+               "url_patterns": ["https://shop.test/*"], "vars": []})
+    }
+
+    #[tokio::test]
+    async fn auto_save_compares_whole_steps_and_saves_one_of_two_at_once() {
+        let (s, _, _) = svc("auto-dedup", Decision::Approve).await;
+        let go = |text: &str| {
+            json!([{"action": {"action": "click", "target": {"locator": {"role": "button", "name": "Go"}}},
+                    "locators": [{"role": "button", "name": "Go"}],
+                    "postcondition": {"text_contains": {"text": text}}}])
+        };
+        let (a, b) = tokio::join!(
+            call(&s, auto_save(go("Done"))),
+            call(&s, auto_save(go("Done")))
+        );
+        let (a, b) = (a.data.unwrap(), b.data.unwrap());
+        assert_eq!(s.store.list().await.unwrap().len(), 1, "{a} {b}");
+        assert!(
+            a["duplicate"].is_string() != b["duplicate"].is_string(),
+            "{a} {b}"
+        );
+        // The same click checked for something else is another flow.
+        let c = ok(&s, auto_save(go("Sent"))).await;
+        assert_eq!(c["name"], "shop.test: Go (2)", "{c}");
+    }
+
+    #[tokio::test]
+    async fn auto_save_stores_profile_values_as_placeholders() {
+        let (s, _, _) = svc("auto-vault", Decision::Approve).await;
+        let steps = json!([
+            {"action": {"action": "fill", "target": {"locator": {"label": "Email"}},
+                        "value": "me@x.test"}},
+            {"action": {"action": "navigate", "url": "https://shop.test/?e=me%40x.test"}},
+        ]);
+        ok(&s, auto_save(steps)).await;
+        let f = &s.store.list().await.unwrap()[0];
+        let saved = serde_json::to_string(&f.steps).unwrap();
+        assert!(
+            !saved.contains("me@x.test") && !saved.contains("me%40x.test"),
+            "{saved}"
+        );
+        assert_eq!(
+            f.steps[1].action,
+            Action::Navigate {
+                url: "https://shop.test/?e={{profile.email}}".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_ends_when_its_session_goes_quiet_or_disconnects() {
+        let (s, _) = direct("tab-quiet").await;
+        ok(&s, as_session("s1", json!({"action": "tabs"}))).await;
+        assert!(s.ended_tasks(Duration::from_secs(60)).is_empty());
+        assert_eq!(s.ended_tasks(Duration::ZERO), ["s1"]);
+        assert!(s.ended_tasks(Duration::ZERO).is_empty(), "ended once");
+        // A request that waits (an approval, the user) keeps its session's task going.
+        let waiting = InFlight::new(&s.seen, "s1");
+        assert!(s.ended_tasks(Duration::ZERO).is_empty());
+        drop(waiting);
+        assert_eq!(s.ended_tasks(Duration::ZERO), ["s1"]);
+        let tag = s.session_opened();
+        ok(&s, as_session(&tag, json!({"action": "tabs"}))).await;
+        s.session_closed(&tag);
+        assert_eq!(s.ended_tasks(Duration::from_secs(60)), [tag]);
+    }
+
+    #[tokio::test]
+    async fn a_task_quiet_for_minutes_goes_on_until_task_idle_secs() {
+        // An agent thinking or waiting on the user in chat for a minute is mid-task.
+        let (s, _) = direct("tab-idle").await;
+        ok(&s, as_session("s1", json!({"action": "tabs"}))).await;
+        let idle = s.live_config().daemon.task_idle();
+        let quiet_for = |d: u64| {
+            let at = Instant::now().checked_sub(Duration::from_secs(d)).unwrap();
+            lock(&s.seen).get_mut("s1").unwrap().0 = at;
+        };
+        quiet_for(120);
+        assert!(s.ended_tasks(idle).is_empty());
+        quiet_for(idle.as_secs() + 1);
+        assert_eq!(s.ended_tasks(idle), ["s1"]);
     }
 
     #[test]
@@ -4505,13 +5762,7 @@ mod tests {
 
     /// Makes `s` an extension connection with no tab yet.
     async fn on_extension(s: &Service) {
-        *s.conn.lock().await = Some(Conn {
-            source: Some(Source::Extension),
-            cdp: Some(s.relay.clone()),
-            chrome_version: None,
-            tabs: HashMap::new(),
-            current: None,
-        });
+        *s.conn.lock().await = Some(Conn::new(Some(Source::Extension), Some(s.relay.clone())));
     }
 
     /// Answers the daemon like the extension: `tabs` for list_tabs, `attach` as given, and
@@ -4858,13 +6109,13 @@ mod tests {
             session: None,
             browser: s.counted(b.clone(), "5"),
             page: Some(b),
+            name: None,
+            task: None,
         };
         *s.conn.lock().await = Some(Conn {
-            source: Some(Source::Extension),
-            cdp: Some(s.relay.clone()),
-            chrome_version: None,
             tabs: HashMap::from([("5".to_string(), tab)]),
             current: Some("5".into()),
+            ..Conn::new(Some(Source::Extension), Some(s.relay.clone()))
         });
         let s = Arc::new(s);
         let s2 = s.clone();

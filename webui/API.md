@@ -70,7 +70,7 @@ RunSummary    { id, task, status: RunStatus, mode: "standalone"|"host"|"replay",
 RunStatus     "running"|"waiting_confirm"|"done"|"failed"|"stopped"
 Run           RunSummary + { origin, steps: RunStep[], snapshot: SnapshotText|null, has_screenshot }
 RunStep       { n, at, tier: "replay"|"cheap"|"top"|"vision", model: string|null, action: core::Action,
-                summary, status: "ok"|"failed"|"healed"|"running"|"waiting_confirm"|"denied",
+                summary, status: "ok"|"failed"|"healed"|"running"|"waiting_confirm"|"denied"|"unanswered",
                 input_tokens, output_tokens, cache_read_tokens, cost_usd, duration_ms, error? }
 Totals        { llm_calls, input_tokens, output_tokens, cost_usd }
 SnapshotText  { url, title, text }                       // core::Snapshot minus refs
@@ -83,17 +83,18 @@ Schedule      "hourly" | "daily HH:MM"                   // 24h local time, as f
 Recap         core::RelayMsg::RunRecap fields + { ended_at }  // { task_id, title, steps, wall_ms, tokens?, cost_usd?, flow?, gif?, ended_at }
 FlowVersion   { version, updated_at, change }            // change: "recorded" | "healed step 3" | ...
 AuditEntry    { id, at, run_id, kind: "action"|"navigate"|"confirm"|"blocked"|"flow"|"error",
-                origin, summary, tier: Tier|null, outcome: "ok"|"failed"|"approved"|"denied"|"blocked" }
+                origin, summary, tier: Tier|null, outcome: "ok"|"failed"|"approved"|"denied"|"unanswered"|"blocked" }
 Usage         { days, by_task: UsageRow[], by_day: UsageRow[] }
 UsageRow      { key, label, runs, llm_calls, input_tokens, output_tokens, cost_usd, replay_steps, llm_steps }
                 // by_task: key = run_id, label = task; by_day: key = label = "YYYY-MM-DD"
 Settings      { providers: Provider[], tiers: { cheap, top, vision }, allowlist: Allowlist, read_agent_logs, native_dialog,
                 upload_dirs: string[], approvals_mode: "ask"|"off", trusted_sites: string[], any_tab,
-                agents: AgentAccess[], profile_keys: string[], updates: { check, auto_install } }
+                background, close_tabs_when_done, agents: AgentAccess[], profile_keys: string[], updates: { check, auto_install } }
                 // upload_dirs: as in config.toml (absolute or ~/); on PUT every field is optional (absent
                 // keeps it; each Settings section sends only what it changed) and agents lists only the
                 // changed ones ({ id, access }); profile_keys is read-only. any_tab is [chrome] any_tab,
-                // which the extension's "Any tab" switch also edits.
+                // which the extension's "Any tab" switch also edits. background and close_tabs_when_done
+                // are [chrome] background and close_tabs_when_done.
 UpdateStatus  { current, latest: string|null, url: string|null, checked_at_ms: number|null, available,
                 progress: string|null, error: string|null, check, auto_install,
                 extension: { version, unpacked } | null, extension_outdated }
@@ -109,7 +110,7 @@ Connection    { mode: "auto_connect"|"extension", status: ConnectionStatus, chro
                 extension: { connected, version, last_seen, host_installed } | null, tabs: Tab[] }
 ConnectionStatus "connected"|"connecting"|"disconnected"|"not_set_up"|"waiting"
                  (extension mode: not_set_up = no native host manifest, waiting = installed but no link)
-Tab           { id, title, url, active, owner: "agent"|"user"|null }   // owner: extension mode, a tab Druzhe may use
+Tab           { id, title, url, active, owner: "agent"|"user"|null, name: string|null }   // owner: extension mode, a tab Druzhe may use
 Agents        { first_run, agents: Agent[], extension: { store_url: string|null } }
                 // first_run: no connect yet; the UI opens on Welcome, which connects by itself
 Agent         { id: AgentId, label, present, mcp: bool|null, old_mcp, skill: { path, installed, foreign }|null, hint }
