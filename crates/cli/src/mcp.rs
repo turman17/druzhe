@@ -8,11 +8,13 @@
 //! wins); approval is never a tool the model can call.
 //!
 //! Each successful `act` is recorded as a flow step so `flow_save` can store the session.
+//! A task that ends well (the host goes quiet, or leaves, after acts that all succeeded) is
+//! saved as a flow by itself, unless a flow already does the same.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bagent_agent::{
@@ -50,6 +52,9 @@ use crate::service::CAPTCHA_HINT;
 /// Default cap for `read`, to keep host context small.
 const READ_MAX_CHARS: usize = 20_000;
 
+/// A task ends when the host has been quiet this long, as the daemon's recap does.
+const TASK_QUIET: Duration = crate::activity::HOST_QUIET;
+
 const INSTRUCTIONS: &str = "Drives the user's own Chrome. Call snapshot, then act on its refs \
 (e.g. e3); put steps you can predict (form fields, then a click) into one batch call, and \
 don't add blind waits: acts already wait for the page to settle. To read a page, open it \
@@ -59,7 +64,8 @@ Click what the task needs (a Publish that opens a preview, a Next, a filter): an
 would send data is held and asked about first, so don't skip a step to be safe. \
 Fields marked [required] need a value from the user's request or profile: if any is missing, \
 stop and ask the user for it, never invent one. A refused submit lists the missing fields. \
-Successful acts are recorded: call flow_save to keep them as a replayable flow. \
+Successful acts are recorded, and a task that ends well is saved as a flow by itself; call \
+flow_save to save one under a name you choose. \
 Tabs: open your own tab with tab_open for each new site; use the user's tabs only when tabs \
 lists them as allowed. For open-ended requests (find, check, list), gather what you find, \
 report it, and ask the user which items to act on before starting any. To find where to go, \
@@ -81,6 +87,9 @@ struct Session {
     here: Option<String>,
     /// Aliases handed out so far.
     named: u32,
+    /// The last act failed or was refused: the task did not end well, so it is not saved by
+    /// itself. A later act that succeeds clears it.
+    failed: bool,
 }
 
 impl Session {
@@ -147,6 +156,12 @@ pub struct Mcp {
     client: Arc<OnceLock<String>>,
     /// The first tool result of the session carried the update note (if there was one).
     noted: Arc<AtomicBool>,
+    /// Tool calls running now, and when the last one ended: the host is quiet when none runs
+    /// for `TASK_QUIET`.
+    busy: Arc<AtomicUsize>,
+    last_call: Arc<Mutex<Instant>>,
+    /// What the last automatic save did, for the next tool result.
+    saved: Arc<Mutex<Option<String>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -433,6 +448,9 @@ impl Mcp {
             call_session: format!("{}-{}", std::process::id(), crate::now_ms()).into(),
             client: Arc::default(),
             noted: Arc::default(),
+            busy: Arc::default(),
+            last_call: Arc::new(Mutex::new(Instant::now())),
+            saved: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -451,6 +469,7 @@ impl Mcp {
     ) -> Result<String, String> {
         let ts_ms = crate::now_ms();
         let started = std::time::Instant::now();
+        self.busy.fetch_add(1, Ordering::SeqCst);
         let agent = crate::overview::agent_id(self.client.get().map(String::as_str));
         // The user's Permissions as saved now (the dashboard writes them to the config).
         let r = match Config::load(&self.paths.config_file()) {
@@ -475,6 +494,14 @@ impl Mcp {
         if let Err(e) = crate::overview::append(&self.paths.calls_log(), &line) {
             tracing::warn!("call line not written: {e:#}");
         }
+        *lock(&self.last_call) = Instant::now();
+        self.busy.fetch_sub(1, Ordering::SeqCst);
+        // A task saved while the host was quiet is said once, with the next result.
+        let r = match (r, lock(&self.saved).take()) {
+            (Ok(text), Some(note)) => Ok(format!("{note}\n\n{text}")),
+            (Err(text), Some(note)) => Err(format!("{note}\n\n{text}")),
+            (r, None) => r,
+        };
         // The first result of the session says once that a newer Druzhe is out.
         match r {
             Ok(text) if !self.noted.swap(true, Ordering::SeqCst) => match self.update_note() {
@@ -687,13 +714,15 @@ impl Mcp {
             }
         };
         // The outcome URL is page-controlled: it is shown only as the fenced block's source.
-        let out: ActOutcome = self
-            .call(Command::Act {
+        let out = self
+            .call::<ActOutcome>(Command::Act {
                 step: action.clone(),
                 allow: vec![],
                 generation: Some(generation),
             })
-            .await?;
+            .await;
+        lock(&self.session).failed = out.is_err();
+        let out = out?;
         let (after, _, _) = self.see(&interactive()).await?;
         let mut msg = "ok".to_string();
         if let Some(note) = &out.note {
@@ -926,34 +955,14 @@ impl Mcp {
     }
 
     async fn do_flow_save(&self, a: FlowSaveArgs) -> Result<String> {
-        let (start, mut steps) = {
+        let (start, steps) = {
             let s = lock(&self.session);
             (s.start.clone(), s.steps.clone())
         };
         if steps.is_empty() {
             bail!("nothing recorded yet: act or navigate first");
         }
-        let start = start.unwrap_or_default();
-        let opens = matches!(
-            steps[0].action,
-            Action::Navigate { .. } | Action::OpenTab { .. }
-        );
-        if !opens && !start.is_empty() {
-            steps.insert(
-                0,
-                Step {
-                    action: Action::Navigate { url: start.clone() },
-                    locators: vec![],
-                    postcondition: Some(Postcondition::UrlMatches(url_pattern(&start))),
-                    irreversible: false,
-                    note: None,
-                },
-            );
-        }
-        let first_url = match &steps[0].action {
-            Action::Navigate { url } | Action::OpenTab { url, .. } => url.clone(),
-            _ => start,
-        };
+        let (steps, first_url) = replayable(start, steps);
         let steps = template(&steps, &a.vars);
         let patterns = a
             .url_patterns
@@ -976,6 +985,64 @@ impl Mcp {
             "saved flow {:?} version {version}: {n} steps, vars {vars:?}",
             a.name
         ))
+    }
+
+    /// Ends the task recorded so far, so the next act starts a new one. One that ended well
+    /// (its last act succeeded and it did more than open pages) is saved as a flow, and the
+    /// next tool result says so. Its typed values become vars named after their fields; the
+    /// flow is named after the site and its last click. The page the host saw stays, so its
+    /// refs still work.
+    async fn auto_save(&self) {
+        let done = {
+            let mut s = lock(&self.session);
+            if s.steps.is_empty() {
+                return;
+            }
+            let (last, generation) = (s.last.take(), s.generation);
+            let done = std::mem::take(&mut *s);
+            s.last = last;
+            s.generation = generation;
+            done
+        };
+        if done.failed || !done.steps.iter().any(|st| interacts(&st.action)) {
+            return;
+        }
+        let (start, steps) = (done.start, done.steps);
+        let (steps, first_url) = replayable(start, steps);
+        let typed = typed_vars(&steps);
+        let name = task_name(&first_url, &steps);
+        let steps = template(&steps, &typed);
+        let vars = vars_used(&steps, &typed);
+        let n = steps.len();
+        let saved: Result<Value> = self
+            .call(Command::FlowAutoSave {
+                name,
+                url_patterns: vec![template(&url_pattern(&first_url), &typed)],
+                steps,
+                vars: vars.clone(),
+            })
+            .await;
+        let note = match saved {
+            Ok(v) => match v["duplicate"].as_str() {
+                Some(f) => format!("Your last task repeats flow {f:?}; not saved again."),
+                None => format!(
+                    "Saved your last task as flow {:?} ({n} steps, vars {vars:?}); flow_run \
+                     replays it.",
+                    v["name"].as_str().unwrap_or_default()
+                ),
+            },
+            Err(e) => {
+                tracing::warn!("task not saved as a flow: {e:#}");
+                return;
+            }
+        };
+        tracing::info!("{note}");
+        *lock(&self.saved) = Some(note);
+    }
+
+    /// No tool call has run for `quiet`.
+    fn quiet_for(&self, quiet: Duration) -> bool {
+        self.busy.load(Ordering::SeqCst) == 0 && lock(&self.last_call).elapsed() >= quiet
     }
 
     async fn do_web(&self, tool: &str, args: Value, source: &str) -> Result<String> {
@@ -1305,6 +1372,104 @@ async fn decide(peer: &Peer<RoleServer>, t: &Ask, timeout: Duration) -> Option<D
     }
 }
 
+/// `steps` as a flow that starts where they did: a navigate to `start` first unless they open
+/// a page themselves. Returns them and the flow's first URL.
+fn replayable(start: Option<String>, mut steps: Vec<Step>) -> (Vec<Step>, String) {
+    let start = start.unwrap_or_default();
+    let opens = matches!(
+        steps[0].action,
+        Action::Navigate { .. } | Action::OpenTab { .. }
+    );
+    if !opens && !start.is_empty() {
+        steps.insert(
+            0,
+            Step {
+                action: Action::Navigate { url: start.clone() },
+                locators: vec![],
+                postcondition: Some(Postcondition::UrlMatches(url_pattern(&start))),
+                irreversible: false,
+                note: None,
+            },
+        );
+    }
+    let first_url = match &steps[0].action {
+        Action::Navigate { url } | Action::OpenTab { url, .. } => url.clone(),
+        _ => start,
+    };
+    (steps, first_url)
+}
+
+/// An act on the page itself, not only opening or switching pages.
+fn interacts(a: &Action) -> bool {
+    !matches!(
+        a,
+        Action::Navigate { .. }
+            | Action::OpenTab { .. }
+            | Action::SwitchTab { .. }
+            | Action::CloseTab { .. }
+            | Action::Scroll { .. }
+            | Action::Wait { .. }
+    )
+}
+
+/// The field a step acts on, as the page names it.
+fn field_name(a: &Action) -> Option<String> {
+    match a.target()? {
+        Target::Locator(l) => l.label.clone().or(l.name.clone()).or(l.text_near.clone()),
+        _ => None,
+    }
+}
+
+/// The values typed in `steps`, each a var named after its field (`search`, `email_2`).
+/// Profile placeholders and one-letter values stay as they are.
+fn typed_vars(steps: &[Step]) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    for step in steps {
+        let (Action::Fill { value: v, .. } | Action::Type { text: v, .. }) = &step.action else {
+            continue;
+        };
+        if v.chars().count() < 2 || v.contains("{{") || vars.values().any(|x| x == v) {
+            continue;
+        }
+        let slug: String = field_name(&step.action)
+            .unwrap_or_default()
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join("_")
+            .chars()
+            .take(30)
+            .collect();
+        let base = if slug.is_empty() { "text".into() } else { slug };
+        let mut name = base.clone();
+        for n in 2.. {
+            if !vars.contains_key(&name) {
+                break;
+            }
+            name = format!("{base}_{n}");
+        }
+        vars.insert(name, v.clone());
+    }
+    vars
+}
+
+/// `site: what it did`, from the flow's first URL and its last click (else its last act).
+fn task_name(first_url: &str, steps: &[Step]) -> String {
+    let site = crate::activity::host(first_url).unwrap_or_else(|| "page".into());
+    let did = steps
+        .iter()
+        .rev()
+        .find(|s| matches!(s.action, Action::Click { .. }))
+        .or_else(|| steps.iter().rev().find(|s| interacts(&s.action)))
+        .and_then(|s| field_name(&s.action))
+        .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|n| !n.is_empty())
+        .map(|n| n.chars().take(40).collect::<String>())
+        .unwrap_or_else(|| "task".into());
+    format!("{site}: {did}")
+}
+
 /// `druzhe mcp`: serves MCP on stdio until the client disconnects.
 pub async fn run(paths: Paths, config: Config) -> Result<()> {
     // stdout is the protocol; logs go to stderr, which hosts keep.
@@ -1323,12 +1488,30 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
     if let Err(e) = remote.session().await {
         tracing::warn!("{e:#}");
     }
-    let running = Mcp::new(remote, paths, Fetchira::from_env())
+    let mcp = Mcp::new(remote, paths, Fetchira::from_env());
+    let tasks = mcp.clone();
+    let running = mcp
         .serve(rmcp::transport::stdio())
         .await
         .context("MCP handshake")?;
     tokio::spawn(answer_confirms(asks, running.peer().clone(), timeout));
-    running.waiting().await?;
+    // A task that ends well becomes a flow: when the host goes quiet, or leaves.
+    let quiet = {
+        let m = tasks.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                if m.quiet_for(TASK_QUIET) {
+                    m.auto_save().await;
+                }
+            }
+        })
+    };
+    let r = running.waiting().await;
+    quiet.abort();
+    tasks.auto_save().await;
+    r?;
     Ok(())
 }
 
@@ -1552,6 +1735,102 @@ mod tests {
             .unwrap();
         let d = wait.description.unwrap_or_default();
         assert!(d.contains("prefer"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn a_task_that_ends_well_becomes_one_flow_and_a_repeat_does_not() {
+        let (m, _) = mcp("mcp-auto", Decision::Deny).await;
+        let task = |typed: &'static str| async {
+            m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+            m.do_batch(vec![
+                act("fill", "e1", Some(typed)),
+                act("click", "e1", None),
+            ])
+            .await
+            .unwrap();
+            m.auto_save().await;
+        };
+        task("ada lovelace").await;
+        let flows = m.store.list().await.unwrap();
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        let f = &flows[0];
+        assert_eq!(f.name, "shop.test: Next");
+        assert_eq!(f.vars, vec!["next".to_string()]);
+        assert!(matches!(&f.steps[1].action, Action::Fill { value, .. } if value == "%next%"));
+        assert!(lock(&m.session).steps.is_empty(), "the task ended");
+        // The next tool result says so, once.
+        let out = m
+            .snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Saved your last task as flow \"shop.test: Next\""),
+            "{out}"
+        );
+        let out = m
+            .snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+        assert!(!out.contains("Saved"), "{out}");
+
+        // The same task with another value is the same flow.
+        task("grace hopper").await;
+        assert_eq!(m.store.list().await.unwrap().len(), 1);
+        let out = m
+            .snapshot(Parameters(SnapshotArgs::default()))
+            .await
+            .unwrap();
+        assert!(out.contains("repeats flow \"shop.test: Next\""), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_task_whose_last_act_failed_is_not_saved() {
+        let (m, _) = mcp("mcp-auto-failed", Decision::Deny).await;
+        m.do_snapshot(SnapshotArgs::default()).await.unwrap();
+        m.do_act(act("click", "e1", None).to_action().unwrap())
+            .await
+            .unwrap();
+        let denied = m
+            .do_act(act("click", "e2", None).to_action().unwrap())
+            .await;
+        assert!(denied.is_err());
+        m.auto_save().await;
+        assert!(m.store.list().await.unwrap().is_empty());
+        assert!(lock(&m.session).steps.is_empty(), "the task ended anyway");
+        assert!(lock(&m.saved).is_none());
+    }
+
+    #[test]
+    fn typed_values_become_vars_named_after_their_fields() {
+        let fill = |label: &str, value: &str| Step {
+            action: Action::Fill {
+                target: Target::Locator(Locator {
+                    label: Some(label.into()),
+                    ..Locator::default()
+                }),
+                value: value.into(),
+            },
+            locators: vec![],
+            postcondition: None,
+            irreversible: false,
+            note: None,
+        };
+        let vars = typed_vars(&[
+            fill("E-mail address", "a@b.test"),
+            fill("E-mail address", "c@d.test"),
+            fill("Name", "{{profile.name}}"),
+            fill("Initial", "x"),
+            fill("?", "same"),
+            fill("Again", "same"),
+        ]);
+        assert_eq!(
+            vars,
+            BTreeMap::from([
+                ("e_mail_address".into(), "a@b.test".into()),
+                ("e_mail_address_2".into(), "c@d.test".into()),
+                ("text".into(), "same".into()),
+            ])
+        );
     }
 
     #[tokio::test]

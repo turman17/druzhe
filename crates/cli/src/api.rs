@@ -158,6 +158,15 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<u32>,
     },
+    /// Saves a host task that ended well as a new flow: none when a flow has the same
+    /// actions, else `name`, or `name (2)`, ... when that is taken.
+    FlowAutoSave {
+        name: String,
+        steps: Vec<Step>,
+        url_patterns: Vec<String>,
+        #[serde(default)]
+        vars: Vec<String>,
+    },
     /// Replaces step `index` of flow `name`, if it is still at `version`.
     FlowHeal {
         name: String,
