@@ -157,6 +157,7 @@ async fn attached(name: &str) -> (Chrome, Service, String) {
         .as_str()
         .unwrap()
         .to_string();
+    chrome.cover_if_asked().await.unwrap();
     (chrome, svc, user)
 }
 

@@ -40,6 +40,7 @@ async fn open() -> (Chrome, Arc<dyn CdpTransport>, String) {
     t.send(Some(&session), "Page.enable", json!({}))
         .await
         .unwrap();
+    chrome.cover_if_asked().await.unwrap();
     (chrome, t, session)
 }
 

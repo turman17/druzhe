@@ -173,6 +173,7 @@ async fn the_preview_runs_unasked_and_publish_now_asks_until_always_allowed() {
         },
     )
     .await;
+    chrome.cover_if_asked().await.unwrap();
     let asked = || {
         user.asked
             .lock()

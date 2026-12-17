@@ -26,6 +26,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - In the background, Druzhe's tab acts as if it had focus (Chrome's focus emulation), so type-ahead
   suggestion lists and menus that close on blur stay open for the click, and the page keeps
   rendering; before, picking a suggestion did nothing and could hang for 30 s.
+  Out-of-process iframes (a cross-site embedded form) get it too, and `scripts/e2e.sh` runs the
+  whole Chrome suite a second time with every page in a background tab.
 
 ## [0.1.2] - 2026-12-08
 

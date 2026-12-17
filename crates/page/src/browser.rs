@@ -35,6 +35,7 @@ const UNTIL_POLL: Duration = Duration::from_millis(100);
 const SHORT_PAUSE_MS: u64 = 1000;
 
 const AUTO_ATTACH: &str = "Target.setAutoAttach";
+const FOCUS_EMULATION: &str = "Emulation.setFocusEmulationEnabled";
 /// How long an action looks for a target that is not on the page yet.
 const FIND_WAIT: Duration = Duration::from_secs(5);
 const FIND_POLL: Duration = Duration::from_millis(250);
@@ -103,6 +104,11 @@ async fn enable_oopif(cdp: &dyn CdpTransport, session: &str) {
     ] {
         let _ = cdp.send(s, m, json!({})).await;
     }
+    // Focus emulation on the page does not reach a frame in another process: in a background
+    // tab its type-aheads would close on blur.
+    let _ = cdp
+        .send(s, FOCUS_EMULATION, json!({ "enabled": true }))
+        .await;
 }
 
 /// Registers iframe targets attached under a known session and drops detached ones. Missed
@@ -258,11 +264,7 @@ impl CdpBrowser {
         // A tab behind the user's is never focused: type-aheads and menus that close on blur
         // would close before a click lands. The page acts as if focused; best effort.
         let _ = cdp
-            .send(
-                s,
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": true }),
-            )
+            .send(s, FOCUS_EMULATION, json!({ "enabled": true }))
             .await;
         cdp.send(s, AUTO_ATTACH, auto_attach_params()).await?;
         Ok(Self {

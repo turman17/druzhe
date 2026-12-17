@@ -107,6 +107,7 @@ async fn chrome() -> (Chrome, Arc<CdpBrowser>) {
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
     let b = CdpBrowser::attach(t, Some(&session)).await.unwrap();
+    chrome.cover_if_asked().await.unwrap();
     (chrome, Arc::new(b))
 }
 

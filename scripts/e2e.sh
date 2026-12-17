@@ -30,8 +30,12 @@ for site in ats ats-v2 editor captcha covered; do
 done
 echo "→ fixture smoke ok"
 
-# Live tests (crates mark them #[ignore]; they read CHROME_PATH and FIXTURE_BASE_URL).
+# Live tests (crates mark them #[ignore]; they read CHROME_PATH and FIXTURE_BASE_URL), then
+# again with every page under test in a background tab (another tab in front, as when the
+# user works there): Druzhe must work the same unseen.
 cargo test --locked --workspace -- --ignored
+echo "→ live tests again in background tabs"
+BAGENT_TEST_BACKGROUND=1 cargo test --locked --workspace -- --ignored
 
 # ---- bagent CLI scenarios (added by later tasks) ---------------------------------------
 # One block per scenario: run the CLI against "$FIXTURE_BASE_URL/<site>/" and assert the

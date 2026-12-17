@@ -82,6 +82,7 @@ async fn open() -> Env {
     .unwrap();
     let session = attached.params["sessionId"].as_str().unwrap().to_string();
     let b = CdpBrowser::attach(t.clone(), Some(&session)).await.unwrap();
+    chrome.cover_if_asked().await.unwrap();
     Env {
         _chrome: chrome,
         t,
@@ -841,6 +842,123 @@ async fn actions_wait_for_elements_that_are_late_or_briefly_gone() {
     e.eval("document.getElementById('fade').style.display = 'none'; setTimeout(() => { document.getElementById('fade').style.display = ''; }, 800)").await;
     e.act(click(css("#fade"))).await.unwrap();
     assert_eq!(e.eval("document.title").await, "faded");
+}
+
+/// Visibility, focus and animation frames in one second of the page (or frame) on `session`.
+async fn liveness(t: &dyn CdpTransport, session: &str) -> Value {
+    let r = t
+        .send(
+            Some(session),
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise(done => { let n = 0; const t0 = performance.now(); \
+                    const tick = () => (++n, performance.now() - t0 < 1000 \
+                        ? requestAnimationFrame(tick) : finish()); \
+                    const finish = () => done([document.visibilityState, document.hasFocus(), n]); \
+                    requestAnimationFrame(tick); setTimeout(finish, 1500); })",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        )
+        .await
+        .unwrap();
+    r["result"]["value"].clone()
+}
+
+fn assert_live(state: &Value, what: &str) {
+    assert_eq!(state[0], "visible", "{what}: {state}");
+    assert_eq!(state[1], true, "{what}: {state}");
+    // A hidden page renders none; a loaded machine running tests in parallel still a few.
+    assert!(
+        state[2].as_u64().unwrap() >= 5,
+        "{what}: no frames: {state}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn a_background_tab_stays_visible_focused_and_rendering() {
+    let e = open().await;
+    e.go("form.html").await;
+    // Another tab in front, as when the user works there.
+    e.t.send(None, "Target.createTarget", json!({"url": "about:blank"}))
+        .await
+        .unwrap();
+    assert_live(&liveness(e.t.as_ref(), &e.session).await, "attached");
+
+    // Across a same-site and a cross-site (new process) navigation.
+    e.go("next.html").await;
+    assert_live(&liveness(e.t.as_ref(), &e.session).await, "navigated");
+    e.b.act(&Action::Navigate {
+        url: e.base.replace("127.0.0.1", "localhost") + "/frames.html",
+    })
+    .await
+    .unwrap();
+    assert_live(&liveness(e.t.as_ref(), &e.session).await, "cross-site");
+
+    // An out-of-process iframe renders and takes focus.
+    e.until(Postcondition::ElementPresent(Locator {
+        frame_url_pattern: Some("*who=oop".into()),
+        ..Locator::css("#btn")
+    }))
+    .await;
+    let targets =
+        e.t.send(None, "Target.getTargets", json!({}))
+            .await
+            .unwrap();
+    let frame = targets["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "iframe")
+        .expect("the cross-site frame is out of process")["targetId"]
+        .clone();
+    let s =
+        e.t.send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": frame, "flatten": true}),
+        )
+        .await
+        .unwrap();
+    let frame_session = s["sessionId"].as_str().unwrap();
+    e.t.send(Some(frame_session), "Runtime.enable", json!({}))
+        .await
+        .unwrap();
+    // A frame has focus once something in it does, as a click on its field gives it.
+    e.t.send(
+        Some(frame_session),
+        "Runtime.evaluate",
+        json!({"expression": "document.getElementById('btn').focus()"}),
+    )
+    .await
+    .unwrap();
+    assert_live(&liveness(e.t.as_ref(), frame_session).await, "OOPIF");
+
+    // A re-attach (a restarted daemon): the old session goes, the new one keeps the page live.
+    let target =
+        e.t.send(Some(&e.session), "Target.getTargetInfo", json!({}))
+            .await
+            .unwrap()["targetInfo"]["targetId"]
+            .clone();
+    let s =
+        e.t.send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target, "flatten": true}),
+        )
+        .await
+        .unwrap();
+    let again = s["sessionId"].as_str().unwrap().to_string();
+    e.t.send(
+        None,
+        "Target.detachFromTarget",
+        json!({"sessionId": e.session}),
+    )
+    .await
+    .unwrap();
+    let _b = CdpBrowser::attach(e.t.clone(), Some(&again)).await.unwrap();
+    assert_live(&liveness(e.t.as_ref(), &again).await, "re-attached");
 }
 
 #[tokio::test]
