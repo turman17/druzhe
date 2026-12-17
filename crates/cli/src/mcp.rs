@@ -1632,7 +1632,7 @@ mod tests {
             .do_act(act("click", "e2", None).to_action().unwrap())
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("denied"), "{e:#}");
+        assert!(format!("{e:#}").starts_with("denied_by_user: "), "{e:#}");
         assert!(fake.acts.lock().unwrap().is_empty());
         assert!(lock(&m.session).steps.is_empty());
     }

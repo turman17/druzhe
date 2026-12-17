@@ -130,7 +130,8 @@ pub(crate) async fn frame_offset(
     while s != frames.top.as_deref() {
         let o = s.and_then(|s| frames.oopifs.get(s)).ok_or_else(|| {
             Error::NotFound(
-                "element is in a frame that is no longer attached; take a new snapshot".into(),
+                "stale_ref: element is in a frame that is no longer attached; take a new snapshot"
+                    .into(),
             )
         })?;
         let owner = cdp
@@ -198,7 +199,7 @@ pub async fn clickable_point(
         .await
         .map_err(|_| {
             Error::NotFound(format!(
-                "no element at ({x}, {y}); the element is outside the viewport"
+                "offscreen: no element at ({x}, {y}); the element is outside the viewport"
             ))
         })?;
     let hit_bid = hit["backendNodeId"].as_i64();
@@ -219,7 +220,7 @@ pub async fn clickable_point(
         .await?;
         if let Some(desc) = cover.as_str() {
             return Err(Error::Refused(format!(
-                "click refused: the element is covered by {desc} at ({x}, {y}); \
+                "covered: click refused: the element is covered by {desc} at ({x}, {y}); \
                  close or scroll past the overlay, then take a new snapshot"
             )));
         }
@@ -431,7 +432,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(e.contains("covered by <div#overlay>"), "{e}");
+        assert!(
+            e.starts_with("covered: ") && e.contains("covered by <div#overlay>"),
+            "{e}"
+        );
         assert!(f.calls("Input.dispatchMouseEvent").is_empty());
     }
 

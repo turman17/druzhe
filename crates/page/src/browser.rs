@@ -661,7 +661,8 @@ impl CdpBrowser {
             Some(Err(e)) => return Err(e),
             Some(Ok(Held::Denied(asked))) => {
                 return Err(Error::Denied(format!(
-                    "user denied {asked}: the action ran, nothing was sent"
+                    "{}: user denied {asked}: the action ran, nothing was sent",
+                    bagent_core::Code::DeniedByUser
                 )));
             }
             _ => {}

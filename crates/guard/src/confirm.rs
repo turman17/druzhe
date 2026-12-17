@@ -1,13 +1,23 @@
-//! `Confirm` implementations. Every one denies on anything but an explicit human approval.
+//! `Confirm` implementations. Nothing but an explicit human approval approves: a "no" is a
+//! deny, and no answer at all is an `approval_timeout` error, never a deny.
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bagent_core::{Confirm, ConfirmRequest, Decision, Error, Field, Result, Sending};
+use bagent_core::{Code, Confirm, ConfirmRequest, Decision, Error, Field, Result, Sending};
 use tokio::sync::{mpsc, oneshot};
 
 const TITLE: &str = "browser-agent";
+
+/// Nobody answered a confirmation within `timeout`: not approved, and not a "no" either.
+pub fn unanswered(timeout: Duration) -> Error {
+    Error::Denied(format!(
+        "{}: nobody answered the confirmation within {}s (not a no: the user may be away)",
+        Code::ApprovalTimeout,
+        timeout.as_secs().max(1)
+    ))
+}
 
 /// Page-derived text can carry terminal escapes or bidi overrides that disguise the prompt.
 pub fn clean(s: &str) -> String {
@@ -100,7 +110,8 @@ impl Confirm for TtyConfirm {
 
 /// OS dialog: `osascript` on macOS, `zenity` on Linux. The message is passed as its own argv
 /// element and never spliced into a script or markup. Errors (no dialog tool) let the caller
-/// fall back to another `Confirm`; a timeout or close is a deny.
+/// fall back to another `Confirm`; closing it is a deny, and letting it time out is
+/// [`unanswered`].
 #[derive(Debug, Clone)]
 pub struct NativeDialogConfirm {
     pub timeout: Duration,
@@ -156,14 +167,23 @@ fn dialog_command(os: Os, msg: &str, timeout: Duration) -> (&'static str, Vec<St
     }
 }
 
-fn approved(os: Os, success: bool, stdout: &str) -> bool {
-    success
+/// The dialog's answer from its exit `code` and output; None when it timed out unanswered.
+fn answer(os: Os, code: Option<i32>, stdout: &str) -> Option<Decision> {
+    let gave_up = match os {
+        Os::Mac => stdout.contains("gave up:true"),
+        // zenity exits 5 on `--timeout`.
+        Os::Linux => code == Some(5),
+    };
+    let approved = code == Some(0)
         && match os {
-            Os::Mac => {
-                stdout.contains("button returned:Approve") && !stdout.contains("gave up:true")
-            }
+            Os::Mac => stdout.contains("button returned:Approve"),
             Os::Linux => true,
-        }
+        };
+    match (gave_up, approved) {
+        (true, _) => None,
+        (false, true) => Some(Decision::Approve),
+        (false, false) => Some(Decision::Deny),
+    }
 }
 
 /// Runs the dialog. Dropping the future kills it, so a question answered elsewhere closes.
@@ -188,16 +208,8 @@ impl Confirm for NativeDialogConfirm {
         };
         let (prog, args) = dialog_command(os, &message(req), self.timeout);
         let out = dialog_output(prog, &args).await?;
-        let ok = approved(
-            os,
-            out.status.success(),
-            &String::from_utf8_lossy(&out.stdout),
-        );
-        Ok(if ok {
-            Decision::Approve
-        } else {
-            Decision::Deny
-        })
+        answer(os, out.status.code(), &String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| unanswered(self.timeout))
     }
 }
 
@@ -210,7 +222,7 @@ pub struct PendingConfirm {
 
 impl PendingConfirm {
     pub fn respond(self, d: Decision) {
-        // The asker may have timed out already; that is a deny either way.
+        // The asker may have timed out already; it was unanswered then.
         let _ = self.reply.send(d);
     }
 
@@ -222,7 +234,7 @@ impl PendingConfirm {
 }
 
 /// Queues requests for another task to answer. No answer within `timeout`, a dropped
-/// [`PendingConfirm`] or a closed queue all mean deny.
+/// [`PendingConfirm`] or a closed queue are all [`unanswered`]: nobody said yes or no.
 #[derive(Debug, Clone)]
 pub struct ChannelConfirm {
     tx: mpsc::Sender<PendingConfirm>,
@@ -249,7 +261,10 @@ impl Confirm for ChannelConfirm {
             rx.await.ok()
         })
         .await;
-        Ok(answer.ok().flatten().unwrap_or(Decision::Deny))
+        answer
+            .ok()
+            .flatten()
+            .ok_or_else(|| unanswered(self.timeout))
     }
 }
 
@@ -383,16 +398,23 @@ mod tests {
     }
 
     #[test]
-    fn mac_dialog_result_parsing() {
-        assert!(approved(
-            Os::Mac,
-            true,
-            "button returned:Approve, gave up:false\n"
-        ));
-        assert!(!approved(Os::Mac, true, "button returned:, gave up:true\n"));
-        assert!(!approved(Os::Mac, false, ""));
-        assert!(approved(Os::Linux, true, ""));
-        assert!(!approved(Os::Linux, false, ""));
+    fn dialog_result_parsing() {
+        let ok = Some(Decision::Approve);
+        let no = Some(Decision::Deny);
+        let mac = "button returned:Approve, gave up:false\n";
+        assert_eq!(answer(Os::Mac, Some(0), mac), ok);
+        // Timed out: unanswered, not a deny.
+        assert_eq!(
+            answer(Os::Mac, Some(0), "button returned:, gave up:true\n"),
+            None
+        );
+        // "Deny" is the cancel button: osascript fails.
+        assert_eq!(answer(Os::Mac, Some(1), ""), no);
+        assert_eq!(answer(Os::Linux, Some(0), ""), ok);
+        assert_eq!(answer(Os::Linux, Some(1), ""), no);
+        assert_eq!(answer(Os::Linux, Some(5), ""), None);
+        // Killed by a signal: no answer to approve with.
+        assert_eq!(answer(Os::Linux, None, ""), no);
     }
 
     #[tokio::test]
@@ -443,18 +465,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_timeout_denies() {
+    async fn channel_timeout_is_unanswered_not_denied() {
         let (c, _rx) = ChannelConfirm::new(Duration::from_millis(30));
-        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Deny);
+        let e = c.confirm(&req()).await.unwrap_err();
+        assert_eq!(e.code(), Some(Code::ApprovalTimeout), "{e}");
+        assert!(e.to_string().starts_with("approval_timeout: "), "{e}");
     }
 
     #[tokio::test]
-    async fn channel_dropped_or_closed_denies() {
+    async fn channel_dropped_or_closed_is_unanswered() {
         let (c, mut rx) = ChannelConfirm::new(Duration::from_secs(5));
         tokio::spawn(async move { drop(rx.recv().await) });
-        assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Deny);
+        let e = c.confirm(&req()).await.unwrap_err();
+        assert_eq!(e.code(), Some(Code::ApprovalTimeout), "{e}");
         let (c, rx) = ChannelConfirm::new(Duration::from_secs(5));
         drop(rx);
+        let e = c.confirm(&req()).await.unwrap_err();
+        assert_eq!(e.code(), Some(Code::ApprovalTimeout), "{e}");
+    }
+
+    #[tokio::test]
+    async fn channel_no_is_a_deny() {
+        let (c, mut rx) = ChannelConfirm::new(Duration::from_secs(5));
+        tokio::spawn(async move { rx.recv().await.unwrap().respond(Decision::Deny) });
         assert_eq!(c.confirm(&req()).await.unwrap(), Decision::Deny);
     }
 }

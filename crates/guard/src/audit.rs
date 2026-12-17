@@ -14,7 +14,7 @@ pub enum AuditDecision {
     Allowed,
     /// A human approved it out of band.
     Approved,
-    /// A human denied it, or the confirmation timed out.
+    /// A human denied it, or nobody answered (then its reason starts `approval_timeout:`).
     Denied,
     /// Stopped by a rule (allowlist, captcha, missing vault key).
     Blocked,

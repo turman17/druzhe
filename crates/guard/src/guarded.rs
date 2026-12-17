@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bagent_core::relay::Remember;
 use bagent_core::{
-    ActOutcome, Action, Browser, Confirm, ConfirmRequest, Decision, Element, Error, Field, Hold,
-    MAY_HAVE_RUN, Postcondition, Result, Revealed, Sending, Snapshot, SnapshotOpts, Target,
+    ActOutcome, Action, Browser, Code, Confirm, ConfirmRequest, Decision, Element, Error, Field,
+    Hold, MAY_HAVE_RUN, Postcondition, Result, Revealed, Sending, Snapshot, SnapshotOpts, Target,
     upload_file,
 };
 use url::Url;
@@ -430,7 +430,19 @@ impl Guarded {
             (d, REMEMBER.with(Cell::get))
         });
         let (d, remember) = asked.await;
-        let d = d?;
+        let d = match d {
+            // Not a "no": audited with its code, so the log tells the two apart.
+            Err(e) if e.code() == Some(Code::ApprovalTimeout) => {
+                self.log(
+                    &req.origin,
+                    &req.action,
+                    AuditDecision::Denied,
+                    Some(e.to_string()),
+                );
+                return Err(e);
+            }
+            d => d?,
+        };
         // Stop pressed as the answer came in: the run is over either way.
         if d == Decision::Deny || self.cancelled() {
             self.denied.store(true, Ordering::SeqCst);
@@ -598,10 +610,15 @@ impl Guarded {
                 &reason,
                 action,
             );
-            if self.ask(&req).await? == Decision::Deny {
+            let d = self
+                .ask(&req)
+                .await
+                .map_err(|e| unanswered(e, "nothing ran"))?;
+            if d == Decision::Deny {
                 self.log(&page_origin, action, AuditDecision::Denied, Some(reason));
                 return Err(Error::Denied(format!(
-                    "user denied profile key {key:?} on {key_origin}"
+                    "{}: user denied profile key {key:?} on {key_origin}",
+                    Code::DeniedByUser
                 )));
             }
             if let Err(e) = self.guard.grants.grant(&key, &key_origin) {
@@ -730,13 +747,17 @@ impl Guarded {
                 action,
             );
             req.learned = self.learned_text(sig.as_ref(), &rule);
-            let (d, remember) = self.ask_remembering(&req).await?;
+            let (d, remember) = self
+                .ask_remembering(&req)
+                .await
+                .map_err(|e| unanswered(e, "nothing ran"))?;
             self.remember(sig.as_ref(), remember);
             if d == Decision::Deny {
                 self.log(&page_origin, action, AuditDecision::Denied, Some(reason));
                 // The summary names a page element: fenced, like all page text.
                 return Err(Error::Denied(format!(
-                    "user denied: {}",
+                    "{}: user denied: {}",
+                    Code::DeniedByUser,
                     wrap_untrusted("confirmation", &req.summary)
                 )));
             }
@@ -811,10 +832,16 @@ impl Guarded {
             _ => None,
         };
         Some(match (out, asked) {
+            // Audited when the question went unanswered.
+            (Err(e), None) if e.code() == Some(Code::ApprovalTimeout) => Err(unanswered(
+                e,
+                &format!("the {} ran, nothing was sent", held_noun(action)),
+            )),
             (Err(_), Some((Decision::Deny, reason))) => {
                 self.log(origin, action, AuditDecision::Denied, Some(reason));
                 Err(Error::Denied(format!(
-                    "user denied: {}: the {} ran, nothing was sent",
+                    "{}: user denied: {}: the {} ran, nothing was sent",
+                    Code::DeniedByUser,
                     wrap_untrusted("confirmation", &asker.summary),
                     held_noun(action)
                 )))
@@ -997,6 +1024,15 @@ fn shorten(s: &str) -> String {
 
 /// How often an open confirmation looks for a cancelled run.
 const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// An unanswered approval (`approval_timeout`) told what became of the action; any other
+/// error as it is.
+fn unanswered(e: Error, then: &str) -> Error {
+    match e.code() {
+        Some(Code::ApprovalTimeout) => Error::Denied(format!("{e}; {then}")),
+        _ => e,
+    }
+}
 
 /// What kind of error an action hit, without its message (which may quote the page).
 fn error_kind(e: &Error) -> &'static str {
@@ -1339,7 +1375,10 @@ mod tests {
                 };
                 if hold.approve(&s).await? == Decision::Deny {
                     lock(&self.acts).push(a.clone());
-                    return Err(Error::Denied(format!("user denied {first}")));
+                    return Err(Error::Denied(format!(
+                        "{}: user denied {first}",
+                        Code::DeniedByUser
+                    )));
                 }
             }
             self.act(a).await.map(Some)
@@ -1947,7 +1986,7 @@ mod tests {
         let e = holding("held-deny", Decision::Deny);
         let err = e.g.act(&click(Locator::css("#delete"))).await.unwrap_err();
         assert!(
-            matches!(&err, Error::Denied(m) if m.starts_with("user denied: ") && m.ends_with("the click ran, nothing was sent")),
+            matches!(&err, Error::Denied(m) if m.starts_with("denied_by_user: user denied: ") && m.ends_with("the click ran, nothing was sent")),
             "{err}"
         );
         assert!(e.g.user_denied());
@@ -2243,6 +2282,69 @@ mod tests {
         let e = env("confirmed", Decision::Approve);
         assert!(e.g.act_confirmed(&click(Ref(2))).await.unwrap().1);
         assert!(!e.g.act_confirmed(&click(Ref(1))).await.unwrap().1);
+    }
+
+    /// Nobody answers its questions: the asker times out.
+    struct Silent;
+
+    #[async_trait]
+    impl Confirm for Silent {
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Decision> {
+            Err(crate::unanswered(std::time::Duration::from_secs(300)))
+        }
+    }
+
+    fn silent(name: &str, p: Page) -> (Arc<Page>, Guarded, PathBuf) {
+        let audit = temp(name).join("audit.jsonl");
+        let page = Arc::new(p);
+        let g = Guard::new(Arc::new(Silent))
+            .audit(AuditLog::open(&audit).unwrap())
+            .wrap(page.clone(), "t1");
+        (page, g, audit)
+    }
+
+    #[tokio::test]
+    async fn no_answer_a_no_and_an_error_are_told_apart() {
+        // Nobody answered: not a "no", and nothing ran.
+        let (shop, g, audit) = silent("unanswered", page("https://shop.test/cart"));
+        let err = g.act_confirmed(&click(Ref(2))).await.unwrap_err();
+        assert_eq!(err.code(), Some(Code::ApprovalTimeout), "{err}");
+        assert!(err.to_string().ends_with("; nothing ran"), "{err}");
+        assert!(!err.may_have_run() && !g.user_denied(), "{err}");
+        assert!(lock(&shop.acts).is_empty());
+        let last = lines(&audit).pop().unwrap();
+        assert!(
+            last["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("approval_timeout: "),
+            "{last}"
+        );
+        // A held click: it ran, its request was failed unasked.
+        let mut p = page("https://shop.test/cart");
+        p.holds = true;
+        let (_, g, _) = silent("unanswered-held", p);
+        let err = g.act(&click(Locator::css("#delete"))).await.unwrap_err();
+        assert_eq!(err.code(), Some(Code::ApprovalTimeout), "{err}");
+        assert!(
+            err.to_string()
+                .ends_with("; the click ran, nothing was sent"),
+            "{err}"
+        );
+
+        // The user said no.
+        let e = env("said-no", Decision::Deny);
+        let err = e.g.act_confirmed(&click(Ref(2))).await.unwrap_err();
+        assert_eq!(err.code(), Some(Code::DeniedByUser), "{err}");
+        assert!(e.g.user_denied());
+
+        // Approved, ran, errored.
+        let mut p = page("https://shop.test/");
+        p.fail = true;
+        let e = env_with("ran-errored", Decision::Approve, p, |g| g);
+        let err = e.g.act_confirmed(&click(Ref(2))).await.unwrap_err();
+        assert_eq!(err.code(), Some(Code::MayHaveRun), "{err}");
+        assert!(err.to_string().starts_with("may_have_run: "), "{err}");
     }
 
     #[tokio::test]

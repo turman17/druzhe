@@ -306,7 +306,7 @@ pub async fn locate_unique(
         }
         many => {
             return Err(Error::NotFound(format!(
-                "locator {desc} matches {} elements; add fields to narrow it",
+                "ambiguous: locator {desc} matches {} elements; add fields to narrow it",
                 many.len()
             )));
         }

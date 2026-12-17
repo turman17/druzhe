@@ -19,6 +19,7 @@ pub use captcha::{CaptchaKind, detect_captcha};
 pub use classify::{action_reason, irreversible_reason};
 pub use confirm::{
     ChannelConfirm, NativeDialogConfirm, PendingConfirm, TtyConfirm, clean, clean_sending, preview,
+    unanswered,
 };
 pub use effects::{EffectsMemory, Kind, Learned, LearnedEntry};
 pub use guarded::{
