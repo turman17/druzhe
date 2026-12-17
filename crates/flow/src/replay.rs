@@ -28,8 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bagent_core::{
-    Action, Browser, Confirm, ConfirmRequest, Decision, Flow, Locator, Postcondition, Snapshot,
-    SnapshotOpts, Step, Target,
+    Action, Browser, Code, Confirm, ConfirmRequest, Decision, Flow, Locator, Postcondition,
+    Snapshot, SnapshotOpts, Step, Target,
 };
 
 use crate::vars::injected_vars;
@@ -360,6 +360,10 @@ impl<'a> Replayer<'a> {
         }
         let gated = match self.browser.act_confirmed(&action).await {
             Ok((_, live_gated)) => gated || live_gated,
+            // The live guard asked the user: their "no", or no answer, ends the run as if the
+            // replayer had asked; neither is the step failing, so neither is healed.
+            Err(e) if e.code() == Some(Code::DeniedByUser) => return Ok(StepResult::Denied),
+            Err(e) if e.code() == Some(Code::ApprovalTimeout) => return Err(e.into()),
             Err(e) => {
                 return Ok(StepResult::Failed {
                     postcondition: false,

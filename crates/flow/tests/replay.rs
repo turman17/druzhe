@@ -65,6 +65,9 @@ struct FakeBrowser {
     selectors: Vec<String>,
     failing: Vec<Postcondition>,
     broken: Vec<Action>,
+    /// Actions the live guard asks about and refuses with this message (a "no", or nobody
+    /// answering).
+    refused: Vec<(Action, &'static str)>,
     /// Actions the live guard confirms before running (`act_confirmed` says so).
     confirmed: Vec<Action>,
     acts: Mutex<Vec<Action>>,
@@ -104,6 +107,9 @@ impl Browser for FakeBrowser {
         self.acts.lock().unwrap().push(action.clone());
         if self.broken.contains(action) {
             return Err(Error::NotFound("element detached".into()));
+        }
+        if let Some((_, m)) = self.refused.iter().find(|(a, _)| a == action) {
+            return Err(Error::Denied((*m).into()));
         }
         Ok(ActOutcome {
             effects: Default::default(),
@@ -617,6 +623,52 @@ async fn healed_step_that_still_fails_is_not_saved() {
     assert_eq!(store.get("f1").await.unwrap().unwrap().version, 1);
     let run = &store.runs("f1").await.unwrap()[0];
     assert_eq!((run.ok, run.llm_calls, run.healed_steps), (false, 1, 0));
+}
+
+#[tokio::test]
+async fn a_live_approval_unanswered_or_refused_is_never_healed() {
+    let step = click(Locator::role("button", "Submit"));
+    let f = flow(vec![step.clone()]);
+    let store = stored(&f).await;
+    let heal = FakeHeal::new(Some(click(Locator::role("button", "Submit application"))));
+    let live = Action::Click {
+        target: Ref(5).into(),
+    };
+    for (msg, unanswered) in [
+        (
+            "approval_timeout: nobody answered within 120s; nothing ran",
+            true,
+        ),
+        ("denied_by_user: the user said no; nothing ran", false),
+    ] {
+        let b = FakeBrowser {
+            refused: vec![(live.clone(), msg)],
+            ..FakeBrowser::new()
+        };
+        let r = Replayer::new(
+            &b,
+            &FakeConfirm::new(Decision::Approve),
+            &heal,
+            &store,
+            &never,
+        )
+        .timing(TIMEOUT, TICK)
+        .run(&f, &vars(&[]))
+        .await;
+        if unanswered {
+            let Err(ReplayError::Browser(e)) = r else {
+                panic!("{r:?}")
+            };
+            assert_eq!(e.code(), Some(bagent_core::Code::ApprovalTimeout));
+        } else {
+            let outcome = r.unwrap().outcome;
+            assert!(
+                matches!(outcome, Outcome::Denied { step_index: 0 }),
+                "{outcome:?}"
+            );
+        }
+    }
+    assert_eq!(heal.calls.load(Ordering::SeqCst), 0, "nothing to heal");
 }
 
 #[tokio::test]
