@@ -42,7 +42,9 @@ cargo test --locked --workspace -- --ignored
 # labels), where the stored locator fails and the step heals. The form URL is the `form`
 # var, so the same flow runs on both pages.
 cargo build --locked -q -p bagent
-bagent="$PWD/target/debug/druzhe"
+# The build folder may be shared across worktrees or set by CARGO_TARGET_DIR: ask cargo.
+target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+bagent="$target_dir/debug/druzhe"
 # Short: the daemon socket lives under it and must fit in sun_path.
 c=$(mktemp -d /tmp/bgc.XXXXXX)
 "$CHROME_PATH" --headless=new --no-sandbox --disable-gpu --no-first-run \
