@@ -33,6 +33,9 @@ pub struct Patch {
     /// The agent may use any tab (`chrome.any_tab`).
     #[serde(default)]
     pub any_tab: Option<bool>,
+    /// Druzhe's tabs stay in the background, never in front (`chrome.background`).
+    #[serde(default)]
+    pub background: Option<bool>,
 }
 
 /// One agent's row; the view's `label` is ignored on the way in.
@@ -56,6 +59,7 @@ pub fn view(c: &Config, profile_keys: &[String]) -> Value {
         "sites": c.guard.allowlist,
         "upload_dirs": c.guard.upload_dirs,
         "any_tab": c.chrome.any_tab,
+        "background": c.chrome.background,
         "profile_keys": profile_keys,
     })
 }
@@ -104,6 +108,9 @@ pub fn apply(c: &mut Config, p: Patch, own: &[PathBuf]) -> Result<()> {
     }
     if let Some(on) = p.any_tab {
         c.chrome.any_tab = on;
+    }
+    if let Some(on) = p.background {
+        c.chrome.background = on;
     }
     Ok(())
 }

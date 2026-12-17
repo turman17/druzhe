@@ -165,6 +165,10 @@ pub struct ChromeConfig {
     /// The agent may use any tab, not only those it opened or was attached to, in direct mode
     /// and through the extension (whose "Any tab" switch edits this).
     pub any_tab: bool,
+    /// Druzhe works out of the user's way: its tabs open in the background and never come to
+    /// the front, not when it opens, switches or clicks in them. A check only the user can pass
+    /// (a captcha) still brings its tab forward.
+    pub background: bool,
 }
 
 impl Default for ChromeConfig {
@@ -174,6 +178,7 @@ impl Default for ChromeConfig {
             user_data_dir: None,
             overlay: true,
             any_tab: false,
+            background: true,
         }
     }
 }
@@ -518,6 +523,13 @@ mod tests {
                 .unwrap()
                 .chrome
                 .any_tab
+        );
+        assert!(c.chrome.background, "out of the user's way by default");
+        assert!(
+            !Config::parse("[chrome]\nbackground = false")
+                .unwrap()
+                .chrome
+                .background
         );
     }
 

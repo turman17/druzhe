@@ -278,9 +278,9 @@
     );
   }
 
-  // Settings › Tabs: "Any tab" (the extension's side panel switch is the same setting) and the tabs
-  // Druzhe may use, each with a way to take it back.
-  function TabsCard({ api, toast, anyTab, onAnyTab, busy, saved, connection }) {
+  // Settings › Tabs: "Any tab" (the extension's side panel switch is the same setting), "Work in the background"
+  // (Druzhe stays out of the way) and the tabs Druzhe may use, each with a way to take it back.
+  function TabsCard({ api, toast, anyTab, onAnyTab, background, onBackground, busy, saved, connection }) {
     const c = connection;
     const tabs = (c && c.tabs) || [];
     const used = tabs.filter((t) => t.owner);
@@ -300,6 +300,8 @@
       <Section id="tabs" title="Tabs" desc="The tabs Druzhe may use, and taking them back.">
         <SwitchRow id="anytab" label="Any tab" checked={anyTab === true} disabled={busy} saved={saved} onChange={onAnyTab}
           desc="Druzhe can read and act in every tab you have open. Off: only the tabs it opened and the ones you hand it. The extension's side panel has the same switch." />
+        <SwitchRow id="background" label="Work in the background" checked={background === true} disabled={busy} saved={saved} onChange={onBackground}
+          desc="Druzhe's tabs open behind yours, in its Druzhe tab group, and never come to the front, so you keep working while it does. A check only you can pass, like a captcha, still shows you its tab. Off: its tabs come to the front." />
         <div className="ba-set-sub">In use</div>
         {used.length === 0
           ? <Row desc={c && c.status === 'connected' ? 'No tabs in use. Druzhe opens its own, or hand it one from the extension\'s side panel.' : 'Not connected to Chrome.'} />
@@ -523,8 +525,10 @@
             <YourData api={api} keys={draft.profile_keys} toast={toast}
               onKeys={(profile_keys) => { res.setData({ ...loaded, profile_keys }); if (edited) setDraft({ ...edited, profile_keys }); }} />
 
-            <TabsCard api={api} toast={toast} connection={live && live.connection} anyTab={draft.any_tab} busy={busy === 'any_tab'} saved={saved === 'any_tab'}
-              onAnyTab={(on) => auto.save('any_tab', { any_tab: on })} />
+            <TabsCard api={api} toast={toast} connection={live && live.connection} anyTab={draft.any_tab}
+              background={draft.background} busy={busy === 'any_tab' || busy === 'background'} saved={saved === 'any_tab' || saved === 'background'}
+              onAnyTab={(on) => auto.save('any_tab', { any_tab: on })}
+              onBackground={(on) => auto.save('background', { background: on })} />
 
             <UpdatesCard api={api} toast={toast} status={live && live.update} draft={draft} auto={auto} />
 

@@ -189,6 +189,10 @@ test('Settings › Tabs: "Any tab" saves at once, and each tab in use can be tak
   const t = tree(S, 'Settings', props);
   find(t, (p) => p['aria-label'] === 'Any tab').props.onChange({ target: { checked: true } });
   assert.equal(JSON.stringify(saved), '[{"any_tab":true}]', 'only any_tab is sent');
+  const bg = find(t, (p) => p['aria-label'] === 'Work in the background');
+  assert.equal(bg.props.checked, true, 'on by default');
+  bg.props.onChange({ target: { checked: false } });
+  assert.equal(JSON.stringify(saved[1]), '{"background":false}', 'only background is sent');
   find(t, (p) => p['aria-label'] === `Detach ${connection.tabs[1].title}`).props.onClick();
   find(t, (p) => p['aria-label'] === `Close ${connection.tabs[0].title}`).props.onClick();
   assert.deepEqual(released, ['T2', 'T1']);

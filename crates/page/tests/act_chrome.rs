@@ -794,6 +794,49 @@ async fn a_covering_toast_names_its_dismiss_button() {
 
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn actions_wait_for_elements_that_are_late_or_briefly_gone() {
+    let e = open().await;
+    e.go("late.html").await;
+    let click = |t: Target| Action::Click { target: t };
+
+    // Not there yet: the click waits for it to appear.
+    e.act(click(Locator::role("button", "Start").into()))
+        .await
+        .unwrap();
+    e.act(click(Locator::role("button", "Apply").into()))
+        .await
+        .unwrap();
+    assert_eq!(e.eval("document.title").await, "applied");
+
+    // A ref whose element a re-render removed and put back: found again once it is back.
+    let s =
+        e.b.snapshot(&SnapshotOpts {
+            interactive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let save = s
+        .refs
+        .iter()
+        .find(|r| r.name == "Save")
+        .map(|r| r.r#ref)
+        .expect("Save ref");
+    e.act(click(css("#rerender"))).await.unwrap();
+    e.act(click(Target::Ref(save))).await.unwrap();
+    assert_eq!(e.eval("document.title").await, "saved");
+
+    // Hidden a moment longer: the click waits for it to show.
+    e.act(click(Locator::role("button", "Re-render").into()))
+        .await
+        .unwrap();
+    e.eval("document.getElementById('fade').style.display = 'none'; setTimeout(() => { document.getElementById('fade').style.display = ''; }, 800)").await;
+    e.act(click(css("#fade"))).await.unwrap();
+    assert_eq!(e.eval("document.title").await, "faded");
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn rich_text_editor_takes_typed_text() {
     let e = open().await;
     e.go("editor.html").await;

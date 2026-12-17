@@ -194,7 +194,7 @@
     agents: ['agents'],
     sites: ['allowlist'],
     folders: ['upload_dirs'],
-    tabs: ['any_tab'],
+    tabs: ['any_tab', 'background'],
     usage: ['read_agent_logs'],
     updates: ['updates'],
     models: ['providers', 'tiers'],
@@ -4601,13 +4601,15 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
     }, "Save value")));
   }
 
-  // Settings › Tabs: "Any tab" (the extension's side panel switch is the same setting) and the tabs
-  // Druzhe may use, each with a way to take it back.
+  // Settings › Tabs: "Any tab" (the extension's side panel switch is the same setting), "Work in the background"
+  // (Druzhe stays out of the way) and the tabs Druzhe may use, each with a way to take it back.
   function TabsCard({
     api,
     toast,
     anyTab,
     onAnyTab,
+    background,
+    onBackground,
     busy,
     saved,
     connection
@@ -4652,6 +4654,14 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
       saved: saved,
       onChange: onAnyTab,
       desc: "Druzhe can read and act in every tab you have open. Off: only the tabs it opened and the ones you hand it. The extension's side panel has the same switch."
+    }), /*#__PURE__*/React.createElement(SwitchRow, {
+      id: "background",
+      label: "Work in the background",
+      checked: background === true,
+      disabled: busy,
+      saved: saved,
+      onChange: onBackground,
+      desc: "Druzhe's tabs open behind yours, in its Druzhe tab group, and never come to the front, so you keep working while it does. A check only you can pass, like a captcha, still shows you its tab. Off: its tabs come to the front."
     }), /*#__PURE__*/React.createElement("div", {
       className: "ba-set-sub"
     }, "In use"), used.length === 0 ? /*#__PURE__*/React.createElement(Row, {
@@ -5133,10 +5143,14 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
       toast: toast,
       connection: live && live.connection,
       anyTab: draft.any_tab,
-      busy: busy === 'any_tab',
-      saved: saved === 'any_tab',
+      background: draft.background,
+      busy: busy === 'any_tab' || busy === 'background',
+      saved: saved === 'any_tab' || saved === 'background',
       onAnyTab: on => auto.save('any_tab', {
         any_tab: on
+      }),
+      onBackground: on => auto.save('background', {
+        background: on
       })
     }), /*#__PURE__*/React.createElement(UpdatesCard, {
       api: api,

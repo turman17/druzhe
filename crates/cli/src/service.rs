@@ -505,6 +505,8 @@ pub struct Service {
     /// Overlay (the agent's cursor and dock) on attached tabs outside `druzhe run`: from
     /// `[chrome] overlay`, and an MCP host's `attach` may change it.
     host_overlay: AtomicBool,
+    /// `[chrome] background`, shared with every attached page: never bring a tab to the front.
+    quiet: Arc<AtomicBool>,
     /// What runs this service: "daemon", "ui" (`druzhe ui`) or "mcp" (`druzhe mcp`).
     mode: Mutex<&'static str>,
     /// The dashboard URL (with its token) under `druzhe ui`, for the extension's welcome.
@@ -555,6 +557,7 @@ impl Service {
         let (a, c) = (activity.clone(), conn.clone());
         audit.observe(move |e| a.step(e, ext_tab(&c)));
         let overlay = p.config.chrome.overlay;
+        let background = p.config.chrome.background;
         let svc = Self {
             paths: p.paths,
             live_config: Arc::new(std::sync::RwLock::new(p.config.clone())),
@@ -580,6 +583,7 @@ impl Service {
             next_run: AtomicU64::new(1),
             // Every mode draws the agent's cursor when `[chrome] overlay` is on, not only MCP.
             host_overlay: AtomicBool::new(overlay),
+            quiet: Arc::new(AtomicBool::new(background)),
             mode: Mutex::new("daemon"),
             dashboard_url: Mutex::default(),
             generation: Arc::default(),
@@ -1450,6 +1454,7 @@ impl Service {
         };
         let page = Arc::new(page);
         page.share_upload_dirs(self.upload_dirs.clone()).await;
+        page.share_quiet(self.quiet.clone()).await;
         if self.host_overlay()
             && let Err(e) = page.set_overlay(true).await
         {
@@ -1509,8 +1514,15 @@ impl Service {
         let mut conn = self.conn.lock().await;
         let (source, cdp) = self.ensure_link(&mut conn).await?;
         let id = match &source {
-            Source::Direct(_) => bagent_cdp::create_target(cdp.as_ref(), url).await?,
-            Source::Extension => self.relay.open_tab(url, true).await?.to_string(),
+            Source::Direct(_) => {
+                let background = self.live_config().chrome.background;
+                bagent_cdp::create_target_with(cdp.as_ref(), url, background).await?
+            }
+            // Working in the background, its tab opens behind the user's.
+            Source::Extension => {
+                let active = !self.live_config().chrome.background;
+                self.relay.open_tab(url, active).await?.to_string()
+            }
         };
         let tab = Tab {
             id: id.clone(),
@@ -1585,7 +1597,10 @@ impl Service {
         let c = conn.as_mut().context("not connected")?;
         c.current = Some(id.to_string());
         self.bump();
-        front(c, &self.relay, id).await;
+        // Working in the background Druzhe never pulls a tab to the front; CDP drives it unseen.
+        if !self.live_config().chrome.background {
+            front(c, &self.relay, id).await;
+        }
         let t = &c.tabs[id];
         if let Some(p) = &t.page
             && let Err(e) = p.set_overlay(self.host_overlay()).await
@@ -1873,7 +1888,8 @@ impl Service {
         if let Some(hub) = &self.hub {
             hub.set_native_dialog(config.approvals.native_dialog);
         }
-        // Attached pages see it at their next upload, also mid-run.
+        // Attached pages see it at their next upload or action, also mid-run.
+        self.quiet.store(config.chrome.background, Ordering::SeqCst);
         *self
             .upload_dirs
             .write()
@@ -3747,9 +3763,10 @@ mod tests {
         let (s, chrome) = direct("direct-tabs").await;
         let t = ok(&s, json!({"action": "tab_open", "url": "https://a.test/"})).await;
         assert_eq!(t["tab"]["id"], "T1");
+        // Druzhe's own tabs open without coming to the front (`background`, on by default).
         assert_eq!(
             chrome.sent("Target.createTarget"),
-            [json!({"url": "https://a.test/"})]
+            [json!({"url": "https://a.test/", "background": true})]
         );
         ok(&s, json!({"action": "tab_open", "url": "https://a.test/"})).await;
 
@@ -3774,9 +3791,16 @@ mod tests {
         let r = call(&s, json!({"action": "tab_switch", "tab_id": "U"})).await;
         assert!(r.error.unwrap().contains("tab not allowed"));
         assert!(ok(&s, json!({"action": "tab_switch", "tab_id": "T1"})).await["tab"]["id"] == "T1");
+        // A switch never pulls the tab in front of the user's work.
+        assert!(chrome.sent("Target.activateTarget").is_empty());
+        let mut c = s.live_config();
+        c.chrome.background = false;
+        s.reload_config(c);
+        ok(&s, json!({"action": "tab_switch", "tab_id": "T2"})).await;
+        ok(&s, json!({"action": "tab_switch", "tab_id": "T1"})).await;
         assert_eq!(
             chrome.sent("Target.activateTarget"),
-            [json!({"targetId": "T1"})]
+            [json!({"targetId": "T2"}), json!({"targetId": "T1"})]
         );
 
         let r = call(&s, json!({"action": "tab_close", "tab_id": "U"})).await;

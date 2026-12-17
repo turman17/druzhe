@@ -51,6 +51,9 @@ pub struct Oopif {
 pub struct Frames {
     pub top: Option<String>,
     pub oopifs: HashMap<String, Oopif>,
+    /// Never bring the tab to the front (Druzhe works in the background, out of the user's
+    /// way): a click in a hidden tab only skips animations.
+    pub quiet: bool,
 }
 
 impl Frames {
@@ -58,6 +61,7 @@ impl Frames {
         Self {
             top: top.map(str::to_string),
             oopifs: HashMap::new(),
+            quiet: false,
         }
     }
 
