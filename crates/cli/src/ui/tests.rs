@@ -759,8 +759,9 @@ async fn overview_counts_mcp_calls_and_the_toggle_is_a_setting() {
     assert_eq!(empty["by_day"].as_array().unwrap().len(), 30);
     // This process has no agent env: no agent logs are read.
     assert_eq!(empty["usage_source"], "estimate");
+    // Logged now, like a real call: a minute ago is yesterday for the first minute of a day.
     let line = crate::overview::CallLine {
-        ts_ms: now_ms() - 60_000,
+        ts_ms: now_ms(),
         session: "s".into(),
         client: Some("claude-code".into()),
         tool: "read".into(),

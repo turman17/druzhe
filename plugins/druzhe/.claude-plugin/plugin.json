@@ -1,6 +1,6 @@
 {
   "name": "druzhe",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Browser agent for your own logged-in Chrome. Irreversible steps wait for your approval.",
   "author": {
     "name": "Turman",
