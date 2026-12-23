@@ -40,20 +40,24 @@ pub enum Command {
     },
     Tabs,
     /// Opens `url` in an agent-owned tab and makes it current: an idle Druzhe tab of the same
-    /// site, else (or with `new`) a new one.
+    /// site, else (or with `new` or `keep`) a new one. `keep`: it stays open after the task
+    /// and is never reused.
     TabOpen {
         url: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         new: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep: bool,
     },
     /// Makes a tab (id or name) current, attaching it if allowed, and brings it to the front.
     TabSwitch {
         tab_id: String,
     },
-    /// Closes a tab (id or name) the agent opened.
+    /// Closes a tab (id or name; empty: the current tab) the agent opened.
     TabClose {
+        #[serde(default)]
         tab_id: String,
     },
     /// Names a tab Druzhe uses (id or name); no `name` clears it.
@@ -224,6 +228,9 @@ pub struct Response {
     pub data: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The stable code `error` starts with (`stale_ref`, `covered`, `stopped`, ...), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl Response {
@@ -233,15 +240,18 @@ impl Response {
             success: true,
             data: Some(data),
             error: None,
+            code: None,
         }
     }
 
     pub fn err(id: impl Into<String>, error: impl Into<String>) -> Self {
+        let error = error.into();
         Self {
             id: id.into(),
             success: false,
             data: None,
-            error: Some(error.into()),
+            code: bagent_core::Code::of(&error).map(|c| c.as_str().to_string()),
+            error: Some(error),
         }
     }
 }
@@ -251,6 +261,20 @@ mod tests {
     use super::*;
     use bagent_core::Ref;
     use serde_json::json;
+
+    #[test]
+    fn an_error_response_carries_its_code() {
+        let v = serde_json::to_value(Response::err("1", crate::activity::STOPPED)).unwrap();
+        assert_eq!(v["code"], "stopped");
+        let v = serde_json::to_value(Response::err("1", "stale_ref: unknown ref @e9")).unwrap();
+        assert_eq!(v["code"], "stale_ref");
+        let v = serde_json::to_value(Response::err("1", "no current tab")).unwrap();
+        assert!(v.get("code").is_none(), "{v}");
+        assert_eq!(
+            Response::err("1", crate::activity::PAUSED).code.as_deref(),
+            Some("paused")
+        );
+    }
 
     #[test]
     fn request_wire_format() {

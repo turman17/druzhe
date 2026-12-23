@@ -268,11 +268,11 @@ pub async fn upload(
                 .into_owned(),
         );
     }
-    let input = match call_node(cdp, node, FILE_INPUT_JS).await? {
+    let input = match call_node(cdp, node, FILE_INPUT_JS).await.map_err(refuse)? {
         Some(input) => input,
         // A styled button or a drop area: the input it opens may be hidden or not in the
         // page at all, so catch the file picker the click opens.
-        None => chooser_input(cdp, frames, node).await?,
+        None => chooser_input(cdp, frames, node).await.map_err(refuse)?,
     };
     if files.len() > 1 {
         let multiple = call(

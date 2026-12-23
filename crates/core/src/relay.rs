@@ -186,8 +186,12 @@ pub enum RelayMsg {
         tab_id: i64,
         on: bool,
     },
-    /// Extension -> daemon: stop the current task (side panel or the page dock's Stop).
-    Stop,
+    /// Extension -> daemon: the side panel's Stop, for the task it shows (`run_step`'s
+    /// `task_id`), or every task when none is given (an older extension).
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
     /// Extension -> daemon: ask for `Status`, for the extension's welcome page.
     StatusAsk,
     /// Daemon -> extension: the Druzhe version and the coding agents it found.

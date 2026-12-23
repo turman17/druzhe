@@ -280,6 +280,19 @@
       root.appendChild(r);
       setTimeout(() => r.remove(), reduced() ? 150 : 550);
     },
+    // The user pressed Stop (here or in the side panel) and Druzhe has stopped: say so, then
+    // calm down like an idle dock. The next action brings it back to work.
+    stopped() {
+      stop.disabled = true;
+      clearTimeout(s.idle);
+      cursor.classList.add('idle');
+      ring.classList.remove('on');
+      setStatus('stopped', '');
+      s.idle = setTimeout(() => {
+        dock.classList.add('idle');
+        setStatus('', '');
+      }, IDLE_MS);
+    },
     remove() {
       off.abort();
       clearTimeout(s.idle);

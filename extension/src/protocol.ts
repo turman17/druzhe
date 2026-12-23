@@ -67,7 +67,8 @@ export type RelayMsg =
       gif?: string;
     }
   | { type: "takeover"; tab_id: number; on: boolean }
-  | { type: "stop" }
+  /** The task the side panel shows; none: every task. */
+  | { type: "stop"; task_id?: string }
   | { type: "status_ask" }
   | { type: "status"; version: string; agents: AgentStatus[] }
   /** Daemon -> extension on every link and change; read only (the dashboard edits settings). */

@@ -128,6 +128,7 @@ async fn the_user_solves_the_captcha_and_the_handover_returns_solved() {
             url: format!("{base}/captcha/"),
             new: false,
             name: None,
+            keep: false,
         },
     )
     .await["tab"]["id"]

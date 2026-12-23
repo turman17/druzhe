@@ -39,6 +39,36 @@ const FOCUS_EMULATION: &str = "Emulation.setFocusEmulationEnabled";
 /// How long an action looks for a target that is not on the page yet.
 const FIND_WAIT: Duration = Duration::from_secs(5);
 const FIND_POLL: Duration = Duration::from_millis(250);
+/// How often a wait looks at `halt`, and how long a Stop waits for an action to let go.
+const HALT_POLL: Duration = Duration::from_millis(50);
+const HALT_LOCK_WAIT: Duration = Duration::from_secs(3);
+/// What an action reports when the user's Stop ended it.
+const HALTED: &str = "stopped: the user pressed Stop";
+
+tokio::task_local! {
+    /// The Stop flag of the task the actions run for (see [`halting`]).
+    static HALT: Arc<AtomicBool>;
+}
+
+/// Runs `work` with `halt` as the Stop flag of the actions it makes: once it is set (the user
+/// pressed Stop for that task), their waits end at once: looking for a target, a `wait`, a
+/// navigation's load and the settle after an action. What already reached the page stays done.
+/// Actions outside it are never halted.
+pub async fn halting<F: std::future::Future>(halt: Arc<AtomicBool>, work: F) -> F::Output {
+    HALT.scope(halt, work).await
+}
+
+/// The Stop flag of the task being served (see [`halting`]).
+fn halt_flag() -> Arc<AtomicBool> {
+    HALT.try_with(Clone::clone).unwrap_or_default()
+}
+
+/// Resolves once `halt` is set.
+async fn halted(halt: &AtomicBool) {
+    while !halt.load(Ordering::SeqCst) {
+        sleep(HALT_POLL).await;
+    }
+}
 
 /// Nothing matches the target right now, which waiting may change; not an ambiguous match or
 /// a ref from a page that is gone.
@@ -313,6 +343,17 @@ impl CdpBrowser {
         self.state.lock().await.quiet = quiet;
     }
 
+    /// Tells the overlay (if on) that Druzhe stopped at the user's request. An action in
+    /// progress ends its waits on its Stop flag first (see [`halting`]), so this waits for it at most a few seconds.
+    pub async fn overlay_stopped(&self) {
+        let Ok(st) = tokio::time::timeout(HALT_LOCK_WAIT, self.state.lock()).await else {
+            return;
+        };
+        if let Some(o) = &st.overlay {
+            o.stopped(self.cdp.as_ref(), self.top.as_deref()).await;
+        }
+    }
+
     /// Shows or hides the activity overlay on this page and every document it loads next.
     pub async fn set_overlay(&self, on: bool) -> Result<()> {
         let mut st = self.state.lock().await;
@@ -369,6 +410,9 @@ impl CdpBrowser {
                 }
             };
             match r {
+                Err(_) if halt_flag().load(Ordering::SeqCst) => {
+                    return Err(Error::Refused(HALTED.into()));
+                }
                 Err(e) if not_there_yet(&e) && Instant::now() < deadline => sleep(FIND_POLL).await,
                 r => return r,
             }
@@ -412,11 +456,19 @@ impl CdpBrowser {
             let caption = overlay::caption(action, name.as_deref());
             o.before(cdp, frames, target.as_ref(), &caption).await;
         }
+        let halt = halt_flag();
         if let Action::Wait { cond } = action {
-            return self.wait(st, frames, cond).await;
+            return tokio::select! {
+                r = self.wait(st, frames, cond) => r,
+                () = halted(&halt) => Err(Error::Refused(HALTED.into())),
+            };
         }
         let r = match action {
-            Action::Navigate { url } => act::navigate(cdp, self.top.as_deref(), url).await,
+            // Only stops waiting for the load: the navigation itself is Chrome's.
+            Action::Navigate { url } => tokio::select! {
+                r = act::navigate(cdp, self.top.as_deref(), url) => r,
+                () = halted(&halt) => Err(Error::Refused(HALTED.into())),
+            },
             Action::Click { .. } => act::click(cdp, frames, node()?).await,
             Action::Fill { value, .. } => act::fill(cdp, frames, node()?, value).await,
             Action::Type { text, .. } => act::type_into(cdp, frames, node()?, text).await,
@@ -625,6 +677,7 @@ impl CdpBrowser {
         // Requests the action sends are its observed effects.
         cdp.send(top, "Network.enable", json!({})).await?;
         let mut quiet = holding.as_ref().map(|(h, _, _)| h.quiet());
+        let halt = halt_flag();
         let work = async {
             let r = self.run(&mut st, &frames, action).await;
             if r.is_err() || matches!(action, Action::Navigate { .. } | Action::Wait { .. }) {
@@ -636,8 +689,18 @@ impl CdpBrowser {
                 if let Some(q) = &mut quiet {
                     q.wait().await;
                 }
-                let r = act::settle(cdp, &mut events, top, &frame_id, &before).await;
-                act::dom_quiet(cdp, top).await;
+                // The action already ran: a Stop only ends the wait for the page after it.
+                let settled = async {
+                    let r = act::settle(cdp, &mut events, top, &frame_id, &before).await;
+                    act::dom_quiet(cdp, top).await;
+                    r
+                };
+                let r = tokio::select! {
+                    r = settled => r,
+                    () = halted(&halt) => {
+                        return Ok(Some("stopped waiting for the page: the user pressed Stop".into()));
+                    }
+                };
                 let asked = match &mut quiet {
                     Some(q) => q.wait().await,
                     None => false,

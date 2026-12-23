@@ -133,6 +133,8 @@ struct TabConn {
     name: Option<String>,
     /// The MCP session whose task opened or reused it, until that task ends.
     task: Option<String>,
+    /// Opened with `keep`: no task's end closes it, and no `tab_open` reuses it.
+    keep: bool,
 }
 
 /// One connection per source, with the tabs attached over it and the one the agent works in.
@@ -245,7 +247,7 @@ struct Counted {
 
 impl Counted {
     fn check(&self) -> bagent_core::Result<()> {
-        match self.activity.refusal(&self.tab) {
+        match self.activity.refusal(&self.tab, &task_now()) {
             Some(why) => Err(bagent_core::Error::Refused(why.into())),
             None => Ok(()),
         }
@@ -787,6 +789,7 @@ impl Service {
             page: None,
             name: None,
             task: None,
+            keep: false,
         };
         *self.conn.lock().await = Some(Conn {
             tabs: HashMap::from([(EMBEDDED.to_string(), tab)]),
@@ -811,6 +814,7 @@ impl Service {
             page: None,
             name: None,
             task: None,
+            keep: false,
         };
         let mut conn = self.conn.lock().await;
         conn.as_mut()
@@ -1255,9 +1259,15 @@ impl Service {
                     self.check_session()?;
                     self.dispatch(&req.id, req.cmd, events).await
                 };
-                SESSION.scope(tag.to_string(), work).await
+                let halt = self.activity.halt_flag(&format!("act:{tag}"));
+                SESSION
+                    .scope(tag.to_string(), bagent_page::halting(halt, work))
+                    .await
             }
-            None => self.dispatch(&req.id, req.cmd, events).await,
+            None => {
+                let halt = self.activity.halt_flag(&activity::task_key(&req.id));
+                bagent_page::halting(halt, self.dispatch(&req.id, req.cmd, events)).await
+            }
         };
         self.touch();
         match self.reset_on_disconnect(res).await {
@@ -1291,9 +1301,15 @@ impl Service {
                 .await
             }
             Command::Tabs => self.tabs().await,
-            Command::TabOpen { url, new, name } => {
+            Command::TabOpen {
+                url,
+                new,
+                name,
+                keep,
+            } => {
                 let _busy = self.exclusive("a tab change").await?;
-                self.open_tab_held(&url, new, name.as_deref()).await
+                self.open_tab_held(&url, new || keep, name.as_deref(), keep)
+                    .await
             }
             Command::TabSwitch { tab_id } => self.switch_tab(&tab_id).await,
             Command::TabClose { tab_id } => self.close_tab(&tab_id).await,
@@ -1900,7 +1916,7 @@ impl Service {
         }
         // The dock's Stop on this page, for as long as the page is attached.
         let (mut stops, weak) = (page.dock_stops(), Arc::downgrade(&page));
-        let activity = self.activity.clone();
+        let (activity, tab_id) = (self.activity.clone(), tab.id.clone());
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1908,7 +1924,7 @@ impl Service {
                         if !pressed {
                             return;
                         }
-                        activity.stop();
+                        activity.stop_tab(&tab_id);
                     }
                     () = tokio::time::sleep(Duration::from_secs(30)) => {}
                 }
@@ -1926,6 +1942,7 @@ impl Service {
             page: Some(page),
             name: None,
             task: None,
+            keep: false,
         })
     }
 
@@ -1933,12 +1950,19 @@ impl Service {
     /// it current.
     pub async fn open_tab(&self, url: &str) -> Result<Value> {
         let _busy = self.exclusive("a tab change").await?;
-        self.open_tab_held(url, true, None).await
+        self.open_tab_held(url, true, None, false).await
     }
 
     /// Opens `url` for a caller that already holds the tab (`exclusive`): in an idle Druzhe
-    /// tab of the same site (see `reuse_tab`) unless `new`, else in a new tab.
-    async fn open_tab_held(&self, url: &str, new: bool, name: Option<&str>) -> Result<Value> {
+    /// tab of the same site (see `reuse_tab`) unless `new`, else in a new tab, which `keep`
+    /// keeps open after the task.
+    async fn open_tab_held(
+        &self,
+        url: &str,
+        new: bool,
+        name: Option<&str>,
+        keep: bool,
+    ) -> Result<Value> {
         let name = name.map(tab_name).transpose()?;
         let name = name.as_deref();
         self.fixable(
@@ -1951,14 +1975,15 @@ impl Service {
                 if !new && let Some(v) = self.reuse_tab(url, name).await? {
                     return Ok(v);
                 }
-                self.open_tab_once(url, name).await
+                self.open_tab_once(url, name, keep).await
             },
         )
         .await
     }
 
     /// Navigates an idle Druzhe tab of `url`'s site to `url` and makes it current: one the
-    /// agent opened that is nobody's current tab and no other task's. `None` if there is none.
+    /// agent opened that is nobody's current tab, no other task's and not kept. `None` if there
+    /// is none.
     async fn reuse_tab(&self, url: &str, name: Option<&str>) -> Result<Option<Value>> {
         self.guard(&[])?.check_url(url)?;
         let Some(site) = site_of(url) else {
@@ -1987,6 +2012,7 @@ impl Service {
             .iter()
             .filter(|(id, t)| {
                 t.owner == Some(Owner::Agent)
+                    && !t.keep
                     && (t.task.is_none() || t.task == me)
                     && !current(id)
                     && !self.activity.is_taken(id)
@@ -2032,7 +2058,7 @@ impl Service {
         Ok(Some(json!({"tab": tab, "reused": true})))
     }
 
-    async fn open_tab_once(&self, url: &str, name: Option<&str>) -> Result<Value> {
+    async fn open_tab_once(&self, url: &str, name: Option<&str>, keep: bool) -> Result<Value> {
         self.guard(&[])?.check_url(url)?;
         let mut conn = self.conn.lock().await;
         if let (Some(n), Some(c)) = (name, conn.as_ref()) {
@@ -2064,6 +2090,7 @@ impl Service {
             .await?;
         t.name = tab.name.clone();
         t.task = session();
+        t.keep = keep;
         let page = t.page.clone();
         let c = conn.as_mut().context("not connected")?;
         c.tabs.insert(id.clone(), t);
@@ -2178,6 +2205,7 @@ impl Service {
                 let elsewhere = current.as_ref() == Some(id)
                     || own.iter().any(|(s, o)| s != tag && o.as_ref() == Some(id));
                 if close
+                    && !t.keep
                     && t.owner == Some(Owner::Agent)
                     && !elsewhere
                     && !self.activity.is_taken(id)
@@ -2253,7 +2281,13 @@ impl Service {
 
     /// `close_tab` for a caller that already holds the tab (`exclusive`).
     async fn close_tab_held(&self, id: &str) -> Result<Value> {
-        let id = self.tab_named(id).await;
+        let id = match id {
+            "" => self
+                .current_tab_id()
+                .await
+                .context("no current tab to close; name the tab")?,
+            id => self.tab_named(id).await,
+        };
         let id = id.as_str();
         let mut conn = self.conn.lock().await;
         let known_user_tab = conn.as_ref().is_some_and(|c| {
@@ -2321,7 +2355,7 @@ impl Service {
     async fn tab_op(&self, op: TabOp) -> Result<String> {
         match op {
             TabOp::Open(url) => {
-                let v = self.open_tab_held(&url, true, None).await?;
+                let v = self.open_tab_held(&url, true, None, false).await?;
                 v["tab"]["id"]
                     .as_str()
                     .map(str::to_owned)
@@ -2391,10 +2425,19 @@ impl Service {
         {
             let mut conn = self.conn.lock().await;
             if let Some(c) = conn.as_mut() {
+                let had = c.current_id().is_some();
                 self.prune(c);
                 if c.tabs.is_empty() && c.source == Some(Source::Extension) {
-                    // The extension lost every tab (or relinked): start over.
+                    // The extension lost every tab (or relinked): start over. Not in another
+                    // tab, though: the one it worked in is gone, and the user's active tab is
+                    // not the task's.
                     *conn = None;
+                    if had {
+                        bail!(
+                            "no current tab (it was closed or detached): switch to a tab, open \
+                             one, or attach"
+                        );
+                    }
                 } else if !self.adopted_elsewhere(c) {
                     if let Some(t) = c.cur() {
                         return Ok(t.browser.clone());
@@ -2674,7 +2717,7 @@ impl Service {
         let page = self.browser().await?;
         let snap = page.snapshot(&SnapshotOpts::default()).await;
         let captcha = matches!(&snap, Ok(s) if detect_captcha(s).is_some());
-        let tab_id = front_current(&self.conn, &self.relay).await;
+        let tab_id = front_current(&self.conn, &self.relay, &self.quiet).await;
         // The cursor breathes in the tab while the user is on it.
         let overlay = self.page().await;
         if let Some(p) = &overlay {
@@ -3016,6 +3059,7 @@ impl Service {
             conn: self.conn.clone(),
             relay: self.relay.clone(),
             attention: self.attention.clone(),
+            quiet: self.quiet.clone(),
         })
     }
 
@@ -3072,6 +3116,36 @@ impl Service {
     /// Starts the daemon's background work: host task recaps, the user's Stop and Take over
     /// from the extension, and flow schedules.
     pub fn start_workers(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        // Stop, from the side panel or a page's dock: the docks of the stopped task's tabs (all
+        // for a Stop of every task) say Druzhe stopped.
+        let mut events = self.activity.subscribe();
+        let weak = Arc::downgrade(self);
+        let docks = tokio::spawn(async move {
+            loop {
+                let tabs = match events.recv().await {
+                    Ok(("stopped", tabs)) => tabs,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                let shows = |id: &String| {
+                    tabs.as_array()
+                        .is_none_or(|t| t.iter().any(|x| x.as_str() == Some(id)))
+                };
+                let Some(svc) = weak.upgrade() else { return };
+                let pages: Vec<_> = match svc.conn.lock().await.as_ref() {
+                    Some(c) => c
+                        .tabs
+                        .iter()
+                        .filter(|(id, _)| shows(id))
+                        .filter_map(|(_, t)| t.page.clone())
+                        .collect(),
+                    None => vec![],
+                };
+                for p in pages {
+                    tokio::spawn(async move { p.overlay_stopped().await });
+                }
+            }
+        });
         let mut controls = self.relay.controls();
         let svc = Arc::downgrade(self);
         let user = tokio::spawn(async move {
@@ -3086,7 +3160,9 @@ impl Service {
                     bagent_core::relay::RelayMsg::Takeover { tab_id, on } => {
                         svc.takeover(tab_id, on).await;
                     }
-                    bagent_core::relay::RelayMsg::Stop => svc.activity.stop(),
+                    bagent_core::relay::RelayMsg::Stop { task_id } => {
+                        svc.activity.stop(task_id.as_deref());
+                    }
                     bagent_core::relay::RelayMsg::AttentionFix { id } => {
                         if let Err(e) = svc.fix_attention(id) {
                             tracing::warn!("notice fix: {e:#}");
@@ -3162,7 +3238,7 @@ impl Service {
                 }
             }
         });
-        vec![user, quiet, schedules, updates, tasks]
+        vec![user, docks, quiet, schedules, updates, tasks]
     }
 
     /// Flows due now by `flows.toml`; a bad file is logged and runs nothing.
@@ -3232,7 +3308,7 @@ impl Service {
         runs.insert(id.clone(), cancel.clone());
         // A run the user started (not the host after a Stop) runs.
         if !request_id.starts_with(HOST_ID_PREFIX) {
-            self.activity.resume();
+            self.activity.resume(request_id);
         }
         (id, cancel)
     }
@@ -3436,12 +3512,20 @@ async fn front(c: &Conn, relay: &ExtRelay, id: &str) {
     }
 }
 
-/// Brings the current tab to the front; its extension tab id, if it has one.
-async fn front_current(conn: &tokio::sync::Mutex<Option<Conn>>, relay: &ExtRelay) -> Option<i64> {
+/// Brings the current tab to the front, unless Druzhe works in the background (`quiet`): then
+/// the user's tab stays where it is and the notification takes them there. Its extension tab
+/// id, if it has one.
+async fn front_current(
+    conn: &tokio::sync::Mutex<Option<Conn>>,
+    relay: &ExtRelay,
+    quiet: &AtomicBool,
+) -> Option<i64> {
     let conn = conn.lock().await;
     let c = conn.as_ref()?;
     let id = c.current_id()?.clone();
-    front(c, relay, &id).await;
+    if !quiet.load(Ordering::SeqCst) {
+        front(c, relay, &id).await;
+    }
     (c.source == Some(Source::Extension))
         .then(|| id.parse().ok())
         .flatten()
@@ -3452,12 +3536,13 @@ struct GuardHandover {
     conn: Arc<tokio::sync::Mutex<Option<Conn>>>,
     relay: Arc<ExtRelay>,
     attention: Arc<Attention>,
+    quiet: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
 impl Handover for GuardHandover {
     async fn handover(&self, page: &dyn Browser, _: CaptchaKind, task_id: &str) -> bool {
-        let tab_id = front_current(&self.conn, &self.relay).await;
+        let tab_id = front_current(&self.conn, &self.relay, &self.quiet).await;
         self.attention
             .wait(
                 page,
@@ -3521,6 +3606,15 @@ tokio::task_local! {
 /// The MCP session of the request being served, if any (see [`SESSION`]).
 fn session() -> Option<String> {
     SESSION.try_with(Clone::clone).ok()
+}
+
+/// The task of the request being served, for Stop: its agent session's, else the CLI's (see
+/// `activity::task_key`).
+fn task_now() -> String {
+    match session() {
+        Some(tag) => format!("act:{tag}"),
+        None => "act".into(),
+    }
 }
 
 /// One request of an MCP session in flight (see `Service::seen`); a request that waits long,
@@ -3745,6 +3839,7 @@ pub(crate) mod tests {
             page: None,
             name: None,
             task: None,
+            keep: false,
         };
         let conn = Arc::new(tokio::sync::Mutex::new(Some(Conn {
             tabs: HashMap::from([("1".to_string(), tab)]),
@@ -3933,7 +4028,7 @@ pub(crate) mod tests {
         s.activity.takeover(EMBEDDED, false);
         ok(&s, act.clone()).await;
 
-        s.activity.stop();
+        s.activity.stop(None);
         let r = call(&s, act.clone()).await;
         assert!(
             r.error
@@ -3948,6 +4043,28 @@ pub(crate) mod tests {
         s.start_run("dash-1");
         ok(&s, act).await;
         assert_eq!(fake.acts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stop_refuses_only_the_stopped_agent() {
+        let (s, fake, _) = svc("stop-one", Decision::Approve).await;
+        let act = |id: &str| {
+            json!({"id": id, "action": "act",
+                   "step": {"action": "click", "target": {"ref": "e1"}}})
+        };
+        ok(&s, act("mcp-s1-1")).await;
+        ok(&s, act("mcp-s2-1")).await;
+        // The user presses Stop on the page both used: the last to act there is stopped.
+        s.activity.stop_tab(EMBEDDED);
+        let r = call(&s, act("mcp-s2-2")).await;
+        assert!(
+            r.error.as_deref().unwrap().contains("pressed Stop"),
+            "{r:?}"
+        );
+        ok(&s, act("mcp-s1-2")).await;
+        // The CLI is its own task too.
+        ok(&s, act("cli-1")).await;
+        assert_eq!(fake.acts.lock().unwrap().len(), 4);
     }
 
     /// Opens a question and never answers it.
@@ -3977,7 +4094,7 @@ pub(crate) mod tests {
         });
         asked.0.notified().await;
         assert_eq!(lock(&s.runs).len(), 1, "the act is stoppable while it asks");
-        s.activity.stop();
+        s.activity.stop(None);
         let r = tokio::time::timeout(Duration::from_secs(5), act)
             .await
             .expect("Stop withdrew the question")
@@ -4588,7 +4705,9 @@ pub(crate) mod tests {
         let r = call(&s, json!({"action": "tab_switch", "tab_id": "U"})).await;
         assert!(r.error.unwrap().contains("tab not allowed"));
         assert!(ok(&s, json!({"action": "tab_switch", "tab_id": "T1"})).await["tab"]["id"] == "T1");
-        // A switch never pulls the tab in front of the user's work.
+        // A switch never pulls the tab in front of the user's work, nor does handing it to the
+        // user for a check (the notification takes them there).
+        front_current(&s.conn, &s.relay, &s.quiet).await;
         assert!(chrome.sent("Target.activateTarget").is_empty());
         let mut c = s.live_config();
         c.chrome.background = false;
@@ -4693,6 +4812,7 @@ pub(crate) mod tests {
                 page: None,
                 name: None,
                 task: None,
+                keep: false,
             };
             c.tabs.insert("B".into(), t);
         }
@@ -4953,6 +5073,36 @@ pub(crate) mod tests {
                 .tabs
                 .contains_key("T2")
         );
+    }
+
+    #[tokio::test]
+    async fn a_kept_tab_outlives_its_task_and_is_never_reused() {
+        let (s, chrome) = direct("tab-keep").await;
+        let open = |tag: &str, keep: bool| {
+            as_session(
+                tag,
+                json!({"action": "tab_open", "url": "https://a.test/", "keep": keep}),
+            )
+        };
+        let id = |v: Value| v["tab"]["id"].as_str().unwrap().to_string();
+        assert_eq!(id(ok(&s, open("s1", true)).await), "T1");
+        assert_eq!(id(ok(&s, open("s1", false)).await), "T2");
+        // T1 is idle but kept: a new tab, for s1 and for another agent.
+        assert_eq!(id(ok(&s, open("s1", false)).await), "T3");
+        assert_eq!(id(ok(&s, open("s2", false)).await), "T4");
+        s.end_task("s1").await;
+        let closed = closed_ids(&chrome);
+        assert!(!closed.contains(&json!("T1")), "{closed:?}");
+        assert!(closed.contains(&json!("T2")), "{closed:?}");
+        // Still never reused once its task is over; the CLI closes it when asked.
+        assert_eq!(id(ok(&s, open("s2", false)).await), "T5");
+        ok(
+            &s,
+            json!({"id": "1", "action": "tab_switch", "tab_id": "T1"}),
+        )
+        .await;
+        let close = ok(&s, json!({"id": "2", "action": "tab_close"})).await;
+        assert_eq!(close["closed"], "T1");
     }
 
     fn closed_ids(chrome: &FakeChrome) -> Vec<Value> {
@@ -5760,6 +5910,32 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn losing_its_tab_never_moves_the_cli_to_another_tab() {
+        let (s, fake, _) = svc("lost-tab", Decision::Approve).await;
+        // The CLI works in extension tab 5, which the extension no longer has attached.
+        let tab = TabConn {
+            tab: None,
+            owner: Some(Owner::Agent),
+            cdp: None,
+            session: None,
+            browser: s.counted(fake.clone(), "5"),
+            page: None,
+            name: None,
+            task: None,
+            keep: false,
+        };
+        *s.conn.lock().await = Some(Conn {
+            tabs: HashMap::from([("5".to_string(), tab)]),
+            current: Some("5".into()),
+            ..Conn::new(Some(Source::Extension), Some(s.relay.clone()))
+        });
+        let r = call(&s, json!({"id": "1", "action": "read"})).await;
+        let e = r.error.unwrap();
+        assert!(e.contains("no current tab"), "{e}");
+        assert!(s.conn.lock().await.is_none(), "no other tab was attached");
+    }
+
     /// Makes `s` an extension connection with no tab yet.
     async fn on_extension(s: &Service) {
         *s.conn.lock().await = Some(Conn::new(Some(Source::Extension), Some(s.relay.clone())));
@@ -6111,6 +6287,7 @@ pub(crate) mod tests {
             page: Some(b),
             name: None,
             task: None,
+            keep: false,
         };
         *s.conn.lock().await = Some(Conn {
             tabs: HashMap::from([("5".to_string(), tab)]),

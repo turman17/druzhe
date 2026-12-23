@@ -391,6 +391,10 @@ async fn overlay_on_ats_form() {
     let st = e.overlay().await;
     assert_eq!(st["stops"], 1, "{st}");
     assert_eq!(st["dock"]["status"], "Druzhe · stopping", "{st}");
+    // Druzhe acts on it and says so: the dock does not hang on "stopping".
+    e.b.overlay_stopped().await;
+    let st = e.overlay().await;
+    assert_eq!(st["dock"]["status"], "Druzhe · stopped", "{st}");
 
     // reduced motion: the cursor jumps, so there is no glide to wait for.
     e.send(

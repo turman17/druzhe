@@ -1,8 +1,9 @@
 //! What the user sees of a task while it runs and after, and their controls over it. Every
 //! audited step goes to the side panel (relay `run_step`) and the dashboard; a task's recap
 //! follows when its flow ends or, for a host's actions, once the host has gone quiet. Stop
-//! cancels the runs in flight and refuses the task's next actions until its recap; Take over
-//! pauses actions on a tab until the user hands it back.
+//! ends one task (the side panel's, or the last to act on the page whose dock was pressed):
+//! its runs and waits in flight end and its next actions are refused until it gives up; other
+//! agents' tasks go on. Take over pauses actions on a tab until the user hands it back.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,7 @@ use bagent_core::relay::RelayMsg;
 use bagent_core::{Action, Target};
 use bagent_guard::{AuditDecision, AuditEntry};
 use bagent_relay::ExtRelay;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::lock;
@@ -45,6 +46,8 @@ struct Task {
     sites: Vec<String>,
     /// An approval in it timed out: nobody said no.
     unanswered: bool,
+    /// The user pressed Stop.
+    stopped: bool,
 }
 
 pub struct Activity {
@@ -55,8 +58,14 @@ pub struct Activity {
     tasks: Mutex<Vec<Task>>,
     /// The last recaps, oldest first.
     recaps: Mutex<VecDeque<Value>>,
-    /// Stop was pressed; cleared when the task ends.
-    stopped: AtomicBool,
+    /// Each task's Stop flag, by task key (see `task_key`): the waits of its actions end when
+    /// it is set (`bagent_page::halting`).
+    halts: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// The stopped tasks, by key: when Stop was pressed or one of its actions was last
+    /// refused. A task is let go once nothing was refused for `quiet` (it gave up).
+    stopped: Mutex<HashMap<String, Instant>>,
+    /// The task that acted last on each tab, by service tab id: whom a page's Stop is for.
+    on_tab: Mutex<HashMap<String, String>>,
     /// Tabs the user drives now, by service tab id.
     taken: Mutex<HashSet<String>>,
     /// Cancel flags of the daemon runs in flight (shared with the service), for Stop.
@@ -71,11 +80,21 @@ impl Activity {
             events: broadcast::channel(256).0,
             tasks: Mutex::default(),
             recaps: Mutex::default(),
-            stopped: AtomicBool::new(false),
+            halts: Mutex::default(),
+            stopped: Mutex::default(),
+            on_tab: Mutex::default(),
             taken: Mutex::default(),
             runs,
             quiet,
         }
+    }
+
+    /// Task `key`'s Stop flag, for its actions to end their waits on.
+    pub fn halt_flag(&self, key: &str) -> Arc<AtomicBool> {
+        lock(&self.halts)
+            .entry(key.to_string())
+            .or_default()
+            .clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<(&'static str, Value)> {
@@ -131,6 +150,7 @@ impl Activity {
                     steps: 0,
                     sites: Vec::new(),
                     unanswered: false,
+                    stopped: false,
                 });
             }
             let Some(t) = tasks.iter_mut().find(|t| t.id == key) else {
@@ -169,7 +189,8 @@ impl Activity {
         }
     }
 
-    /// Ends a host task that has been quiet for long enough; call it now and then.
+    /// Ends a host task that has been quiet for long enough, and lets a stopped one go once
+    /// it has stopped trying; call it now and then.
     pub fn tick(&self) {
         let ended: Vec<Task> = lock(&self.tasks)
             .extract_if(.., |t| t.last.elapsed() >= self.quiet)
@@ -177,17 +198,33 @@ impl Activity {
         for t in ended {
             self.recap(t, None);
         }
+        let gave_up: Vec<String> = lock(&self.stopped)
+            .extract_if(|_, at| at.elapsed() >= self.quiet)
+            .map(|(k, _)| k)
+            .collect();
+        for k in gave_up {
+            self.release(&k);
+        }
+    }
+
+    /// Lets stopped task `key` act again.
+    fn release(&self, key: &str) {
+        lock(&self.stopped).remove(key);
+        if let Some(h) = lock(&self.halts).remove(key) {
+            h.store(false, Ordering::SeqCst);
+        }
     }
 
     fn recap(&self, t: Task, flow: Option<&str>) {
-        self.stopped.store(false, Ordering::SeqCst);
         let plural = if t.steps == 1 { "" } else { "s" };
         let mut title = match flow {
             Some(f) => format!("Ran flow {f:?}: {} step{plural}", t.steps),
             None if t.sites.is_empty() => format!("{} step{plural}", t.steps),
             None => format!("{} step{plural} on {}", t.steps, t.sites.join(", ")),
         };
-        if t.unanswered {
+        if t.stopped {
+            title.push_str(" · stopped by you");
+        } else if t.unanswered {
             title.push_str(" · stopped: nobody answered an approval (timed out)");
         }
         let msg = RelayMsg::RunRecap {
@@ -223,19 +260,64 @@ impl Activity {
         }
     }
 
-    /// The user pressed Stop (side panel or the page's dock): runs in flight stop before
-    /// their next step and the task's next actions are refused.
-    pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        for c in lock(&self.runs).values() {
-            c.store(true, Ordering::SeqCst);
+    /// The user pressed Stop for task `key` (the side panel's), or for every task (`None`):
+    /// its waits in progress end, its runs in flight stop before their next step, it ends now
+    /// (its recap says so) and its next actions are refused until it gives up. Emits
+    /// `stopped` with the tabs whose docks should say so (`null`: all).
+    pub fn stop(&self, key: Option<&str>) {
+        let keys: Vec<String> = match key {
+            Some(k) => vec![k.to_string()],
+            None => {
+                let mut all: HashSet<String> =
+                    lock(&self.tasks).iter().map(|t| t.id.clone()).collect();
+                all.extend(lock(&self.on_tab).values().cloned());
+                all.extend(lock(&self.halts).keys().cloned());
+                all.into_iter().collect()
+            }
+        };
+        let now = Instant::now();
+        for k in &keys {
+            lock(&self.stopped).insert(k.clone(), now);
+            self.halt_flag(k).store(true, Ordering::SeqCst);
         }
-        tracing::info!("stopped by the user");
+        for (id, c) in lock(&self.runs).iter() {
+            // A run is its own task, or an agent session's (its `flow_run`).
+            if key.is_none_or(|k| id == k || (is_session(k) && task_key(id) == k)) {
+                c.store(true, Ordering::SeqCst);
+            }
+        }
+        let ended: Vec<Task> = lock(&self.tasks)
+            .extract_if(.., |t| keys.contains(&t.id))
+            .collect();
+        for mut t in ended {
+            t.stopped = true;
+            self.recap(t, None);
+        }
+        let tabs = match key {
+            Some(_) => json!(
+                lock(&self.on_tab)
+                    .iter()
+                    .filter(|(_, k)| keys.contains(k))
+                    .map(|(tab, _)| tab.clone())
+                    .collect::<Vec<_>>()
+            ),
+            None => Value::Null,
+        };
+        let _ = self.events.send(("stopped", tabs));
+        tracing::info!(task = key.unwrap_or("all"), "stopped by the user");
     }
 
-    /// A new task the user started (a flow from the dashboard, a schedule) is not stopped.
-    pub fn resume(&self) {
-        self.stopped.store(false, Ordering::SeqCst);
+    /// The user pressed Stop on tab `tab`'s dock: stops the task that acted there last (every
+    /// task when none is known).
+    pub fn stop_tab(&self, tab: &str) {
+        let key = lock(&self.on_tab).get(tab).cloned();
+        self.stop(key.as_deref());
+    }
+
+    /// A new task the user started under request id `request_id` (a flow from the dashboard,
+    /// a schedule, the CLI) is not stopped.
+    pub fn resume(&self, request_id: &str) {
+        self.release(&task_key(request_id));
     }
 
     /// The user takes tab `tab` over (`on`) or hands it back.
@@ -252,15 +334,19 @@ impl Activity {
         lock(&self.taken).contains(tab)
     }
 
-    /// Why an action on `tab` may not run now, if it may not.
-    pub fn refusal(&self, tab: &str) -> Option<&'static str> {
+    /// Why task `key`'s action on `tab` may not run now, if it may not. Otherwise the tab is
+    /// noted as the task's, for a Stop on its dock.
+    pub fn refusal(&self, tab: &str, key: &str) -> Option<&'static str> {
         if self.is_taken(tab) {
-            Some(PAUSED)
-        } else if self.stopped.load(Ordering::SeqCst) {
-            Some(STOPPED)
-        } else {
-            None
+            return Some(PAUSED);
         }
+        if let Some(at) = lock(&self.stopped).get_mut(key) {
+            // Still trying: keep it refused for another `quiet`.
+            *at = Instant::now();
+            return Some(STOPPED);
+        }
+        lock(&self.on_tab).insert(tab.to_string(), key.to_string());
+        None
     }
 }
 
@@ -274,6 +360,11 @@ fn group(task_id: &str) -> String {
         },
         None => task_id.to_string(),
     }
+}
+
+/// The task of request `request_id`: its agent session's (`act:s1`), else the CLI's (`act`).
+pub fn task_key(request_id: &str) -> String {
+    group(&format!("act:{request_id}"))
 }
 
 /// An agent session's task (see `group`).
@@ -494,33 +585,106 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stop_ends_the_task_now_and_refuses_while_it_keeps_trying() {
+        let (a, _) = activity(Duration::from_millis(300));
+        let mut rx = a.subscribe();
+        assert_eq!(a.refusal("7", "act:s1"), None);
+        a.step(
+            &entry("act:mcp-s1-1", click("Go"), AuditDecision::Allowed, None),
+            None,
+        );
+        while rx.try_recv().is_ok() {}
+        a.stop(Some("act:s1"));
+        // The recap and the docks' signal come at once, not after the task goes quiet.
+        let (name, recap) = rx.try_recv().unwrap();
+        assert_eq!(name, "run_recap");
+        assert!(
+            recap["title"]
+                .as_str()
+                .unwrap()
+                .ends_with("· stopped by you"),
+            "{recap}"
+        );
+        assert_eq!(rx.try_recv().unwrap(), ("stopped", json!(["7"])));
+        assert!(a.halt_flag("act:s1").load(Ordering::SeqCst));
+        // The agent keeps trying: refused, and each try keeps the stop on.
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(150));
+            a.tick();
+            assert_eq!(a.refusal("7", "act:s1"), Some(STOPPED));
+        }
+        // It gave up: once quiet, the next task runs.
+        std::thread::sleep(Duration::from_millis(350));
+        a.tick();
+        assert_eq!(a.refusal("7", "act:s1"), None);
+        assert!(!a.halt_flag("act:s1").load(Ordering::SeqCst));
+    }
+
     #[test]
-    fn stop_cancels_runs_and_refuses_until_the_task_ends() {
+    fn a_pages_stop_ends_only_the_task_acting_there() {
+        let (a, runs) = activity(Duration::from_secs(60));
+        let mut rx = a.subscribe();
+        let (r1, r2) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        lock(&runs).insert("mcp-s1-4".into(), r1.clone());
+        lock(&runs).insert("mcp-s2-5".into(), r2.clone());
+        for (tab, task, id) in [
+            ("7", "act:s1", "act:mcp-s1-1"),
+            ("8", "act:s2", "act:mcp-s2-1"),
+        ] {
+            assert_eq!(a.refusal(tab, task), None);
+            a.step(&entry(id, click("Go"), AuditDecision::Allowed, None), None);
+        }
+        while rx.try_recv().is_ok() {}
+        a.stop_tab("7");
+        let (_, recap) = next(&mut rx);
+        assert_eq!(recap["task_id"], "act:s1");
+        assert_eq!(next(&mut rx), ("stopped", json!(["7"])));
+        assert!(rx.try_recv().is_err(), "the other task goes on");
+        assert!(r1.load(Ordering::SeqCst) && !r2.load(Ordering::SeqCst));
+        assert!(a.halt_flag("act:s1").load(Ordering::SeqCst));
+        assert!(!a.halt_flag("act:s2").load(Ordering::SeqCst));
+        assert_eq!(a.refusal("7", "act:s1"), Some(STOPPED));
+        assert_eq!(a.refusal("8", "act:s2"), None);
+        // The stopped agent may not move to the other tab either.
+        assert_eq!(a.refusal("8", "act:s1"), Some(STOPPED));
+        // The side panel stops the task it shows.
+        a.stop(Some("act:s2"));
+        assert_eq!(a.refusal("8", "act:s2"), Some(STOPPED));
+        assert!(r2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stop_all_cancels_runs_and_refuses_until_the_task_ends() {
         let (a, runs) = activity(Duration::ZERO);
         let c = Arc::new(AtomicBool::new(false));
         lock(&runs).insert("run-1".into(), c.clone());
-        assert_eq!(a.refusal("7"), None);
+        assert_eq!(a.refusal("7", "act"), None);
         a.step(
-            &entry("act:mcp-1", click("Go"), AuditDecision::Allowed, None),
+            &entry("act:cli-1", click("Go"), AuditDecision::Allowed, None),
             None,
         );
-        a.stop();
+        a.stop(None);
         assert!(c.load(Ordering::SeqCst));
-        assert_eq!(a.refusal("7"), Some(STOPPED));
+        assert_eq!(a.refusal("7", "act"), Some(STOPPED));
         a.tick();
-        assert_eq!(a.refusal("7"), None);
-        a.stop();
-        a.resume();
-        assert_eq!(a.refusal("7"), None);
+        assert_eq!(a.refusal("7", "act"), None);
+        // The user starting something new from the CLI is not stopped.
+        a.stop(None);
+        a.resume("cli-2");
+        assert_eq!(a.refusal("7", "act"), None);
     }
 
     #[test]
     fn takeover_pauses_only_that_tab() {
         let (a, _) = activity(Duration::ZERO);
         a.takeover("7", true);
-        assert_eq!(a.refusal("7"), Some(PAUSED));
-        assert_eq!(a.refusal("8"), None);
+        assert_eq!(a.refusal("7", "act"), Some(PAUSED));
+        assert_eq!(a.refusal("8", "act"), None);
         a.takeover("7", false);
-        assert_eq!(a.refusal("7"), None);
+        assert_eq!(a.refusal("7", "act"), None);
     }
 }

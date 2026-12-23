@@ -173,6 +173,7 @@ async fn the_agent_works_in_two_tabs_of_its_own_and_closes_them() {
             url: format!("{base}/ats/"),
             new: false,
             name: None,
+            keep: false,
         },
     )
     .await;
@@ -184,6 +185,7 @@ async fn the_agent_works_in_two_tabs_of_its_own_and_closes_them() {
             url: format!("{base}/editor/"),
             new: false,
             name: None,
+            keep: false,
         },
     )
     .await;

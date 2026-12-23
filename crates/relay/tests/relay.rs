@@ -897,12 +897,16 @@ async fn side_panel_controls_come_in_and_run_steps_go_out() {
     ext.send(json!({"type": "takeover", "tab_id": 7, "on": true}))
         .await;
     ext.send(json!({"type": "stop"})).await;
+    ext.send(json!({"type": "stop", "task_id": "act:s2"})).await;
     for want in [
         RelayMsg::Takeover {
             tab_id: 7,
             on: true,
         },
-        RelayMsg::Stop,
+        RelayMsg::Stop { task_id: None },
+        RelayMsg::Stop {
+            task_id: Some("act:s2".into()),
+        },
     ] {
         let got = tokio::time::timeout(Duration::from_secs(5), controls.recv())
             .await

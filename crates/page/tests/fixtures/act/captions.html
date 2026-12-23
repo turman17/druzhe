@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Captions and shown values</title>
+<style>
+  body { font: 14px sans-serif; margin: 20px; }
+  .entry { margin: 12px 0; }
+  .ghost { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .chosen > input { opacity: 0; width: 2px; }
+</style>
+</head>
+<body>
+  <h1>Application</h1>
+  <form id="apply">
+    <!-- A question label whose `for` names no element, above its field. -->
+    <div class="entry"><label for="_location">Location</label>
+      <div><input placeholder="Start typing..." role="combobox" aria-autocomplete="list"
+                  aria-expanded="false"><button type="button">⌄</button></div></div>
+    <!-- A radio group captioned by such a label, not a legend; each option has its own. -->
+    <div class="entry"><fieldset><label for="q-9029a7be">Do you need a visa?</label>
+      <div><input type="radio" id="v-0" name="q-9029a7be"><label for="v-0">Yes</label></div>
+      <div><input type="radio" id="v-1" name="q-9029a7be"><label for="v-1">No</label></div>
+    </fieldset></div>
+    <!-- Yes/No buttons over a hidden checkbox named by an id. -->
+    <div class="entry"><label for="c384b593">Can you work remotely?</label>
+      <div role="group"><button type="button" aria-pressed="false">Yes</button>
+        <button type="button" aria-pressed="false">No</button>
+        <input type="checkbox" class="ghost" tabindex="-1" name="c384b593"></div></div>
+    <!-- A select widget that shows its choice beside an empty input. -->
+    <div class="entry"><label id="lang-label">Language</label>
+      <div><div class="chosen"><div>German</div><div><input role="combobox" aria-labelledby="lang-label"
+        aria-expanded="false" aria-autocomplete="list" value=""></div></div>
+        <button type="button" aria-label="Clear selections">×</button></div></div>
+    <!-- The same widget with nothing chosen: its placeholder is no value. -->
+    <div class="entry"><label id="level-label">Level</label>
+      <div><div class="chosen"><div class="select__placeholder" id="level-ph">Select...</div><div><input
+        role="combobox" aria-labelledby="level-label" aria-describedby="level-ph" aria-expanded="false"
+        aria-autocomplete="list" value=""></div></div></div></div>
+    <!-- Two fields side by side: neither takes the other's caption. -->
+    <div class="entry"><label for="nothing-here">Dates</label>
+      <input placeholder="From" name="from"> <input placeholder="To" name="to"></div>
+  </form>
+</body>
+</html>

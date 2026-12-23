@@ -780,7 +780,7 @@ impl Inner {
                 }
             }
             m @ (RelayMsg::Takeover { .. }
-            | RelayMsg::Stop
+            | RelayMsg::Stop { .. }
             | RelayMsg::Policy { .. }
             | RelayMsg::DashboardOpen
             | RelayMsg::UpdateRun) => {
