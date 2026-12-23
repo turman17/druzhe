@@ -4345,7 +4345,7 @@ function _objectWithoutPropertiesLoose(r, e) { if (null == r) return {}; var t =
         tone: "accent"
       }, "Asking")
     }, /*#__PURE__*/React.createElement(Row, {
-      desc: off ? 'Approvals are off: Druzhe sends without asking. Everything is still logged.' : 'Druzhe asks you before anything that sends data: forms, posts, payments.'
+      desc: off ? 'Approvals are off: Druzhe never asks, profile values on any site included, and everything is still logged. Only CAPTCHAs come to you. Permission prompts from your agent app (Claude Code, Codex) are its own: allow the druzhe tools there.' : 'Druzhe asks you before anything that sends data: forms, posts, payments.'
     }), /*#__PURE__*/React.createElement(Row, {
       label: "Trusted sites",
       desc: "No asking when a page on one of these sites sends to one of them. Anything going elsewhere, or from another site's frame, is still asked and logged. Without http:// a site is trusted over https only.",

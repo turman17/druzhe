@@ -131,7 +131,7 @@ test('Settings: approvals with trusted sites and a guarded "Don\'t ask me", agen
   // The warning only shows once the switch is turned on; the draft changes only on its confirm.
   assert.ok(!approvals.includes('without asking you. Anything'));
   const off = render(S, 'ApprovalsCard', { draft: { ...settings, approvals_mode: 'off' }, setDraft: () => {} });
-  assert.ok(off.includes('Approvals are off: Druzhe sends without asking'));
+  assert.ok(off.includes('Approvals are off: Druzhe never asks'));
 
   const agents = render(S, 'AgentAccess', { agents: settings.agents, onChange: () => {} });
   for (const s of ['Claude Code', 'Codex', 'Other agents', 'Standalone runs (druzhe run)', '[aria-label=Codex access]', 'Read only']) {
