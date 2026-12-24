@@ -22,6 +22,8 @@ pub struct Request {
 pub enum Command {
     Status,
     Shutdown,
+    /// Reloads the Druzhe extension, then waits for it to link again (`connected`).
+    ExtensionReload,
     /// Connects to Chrome (if not yet) and attaches to a tab. With no source, follows
     /// `chrome.mode` from the config.
     Attach {

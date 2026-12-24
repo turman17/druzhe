@@ -56,6 +56,9 @@ pub enum RelayMsg {
     ActivateTab {
         tab_id: i64,
     },
+    /// Daemon -> extension: reload the extension, so an unpacked one runs a rebuilt `dist`.
+    /// No reply: the link drops and the extension links again once it has restarted.
+    Reload,
     /// Extension -> daemon: the user switched "Any tab" in the side panel (the agent may use
     /// any tab, not only its own and the ones attached from it). The daemon saves it and
     /// answers with `Settings`.
@@ -436,6 +439,7 @@ mod tests {
             json!({"type": "activate_tab", "tab_id": 8}),
         );
         rt(RelayMsg::StatusAsk, json!({"type": "status_ask"}));
+        rt(RelayMsg::Reload, json!({"type": "reload"}));
         rt(
             RelayMsg::Settings {
                 approvals_mode: "off".into(),

@@ -27,6 +27,8 @@ export interface Browser {
   createTab(url: string, active: boolean): Promise<{ id: number; windowId: number }>;
   closeTab(tabId: number): Promise<void>;
   activateTab(tabId: number): Promise<void>;
+  /** Reloads the extension itself. */
+  reload(): void;
   /** The tab groups in a window, or in every window. */
   queryGroups(windowId?: number): Promise<{ id: number; title?: string }[]>;
   /** Adds the tab to `groupId`, or to a new group when it is undefined; returns the group id. */
@@ -148,6 +150,9 @@ export class Router {
         } catch (e) {
           this.send({ type: "error", message: `activate_tab: ${errorMessage(e)}` });
         }
+        return;
+      case "reload":
+        this.browser.reload();
         return;
       case "cdp": {
         const { id, method, params, session_id } = msg;

@@ -63,6 +63,13 @@ pub fn bare_command(stdin_tty: bool, no_ui: bool) -> Cmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ExtensionCmd {
+    /// Reload the Druzhe extension, so a rebuilt unpacked `extension/dist` runs. Its tabs
+    /// detach; the agent attaches again on its next call.
+    Reload,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum TabCmd {
     /// Open a URL in an agent-owned tab and make it current: an idle Druzhe tab of the same
     /// site, else a new one.
@@ -109,6 +116,11 @@ pub enum Cmd {
     Status,
     /// Stop the daemon.
     Stop,
+    /// Manage the Druzhe extension.
+    Extension {
+        #[command(subcommand)]
+        cmd: ExtensionCmd,
+    },
     /// Connect to Chrome and attach to a tab; lists tabs.
     Attach {
         /// Browser WebSocket URL.
@@ -489,6 +501,9 @@ impl Cmd {
             }
             Cmd::Status => Command::Status,
             Cmd::Stop => Command::Shutdown,
+            Cmd::Extension {
+                cmd: ExtensionCmd::Reload,
+            } => Command::ExtensionReload,
             Cmd::Attach {
                 ws,
                 port,
@@ -993,6 +1008,16 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
             print_tabs(&d["tabs"], d["tab"]["id"].as_str());
         }
         Cmd::Tabs => print_tabs(&d["tabs"], None),
+        Cmd::Extension {
+            cmd: ExtensionCmd::Reload,
+        } => {
+            if d["connected"] == true {
+                println!("extension reloaded and connected");
+            } else {
+                println!("extension reloaded; it has not linked again yet");
+                return Ok(1);
+            }
+        }
         Cmd::Tab {
             cmd: TabCmd::Open { .. } | TabCmd::Switch { .. },
         } => println!(
@@ -1303,6 +1328,7 @@ mod tests {
             cmd(&["tab", "close", "7"]),
             Command::TabClose { tab_id: "7".into() }
         );
+        assert_eq!(cmd(&["extension", "reload"]), Command::ExtensionReload);
     }
 
     #[test]

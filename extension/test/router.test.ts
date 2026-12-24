@@ -43,6 +43,9 @@ class FakeBrowser implements Browser {
   async activateTab(tabId: number) {
     this.calls.push(`activate ${tabId}`);
   }
+  reload() {
+    this.calls.push("reload");
+  }
   async queryGroups(windowId?: number) {
     this.calls.push(`groups ${windowId ?? "all"}`);
     return this.groups;
@@ -164,6 +167,12 @@ describe("access policy", () => {
     await userTab(7);
     await router.handle({ type: "activate_tab", tab_id: 7 });
     expect(browser.calls).toEqual(["activate 7"]);
+    expect(sent).toEqual([]);
+  });
+
+  it("reloads itself when the daemon asks", async () => {
+    await router.handle({ type: "reload" });
+    expect(browser.calls).toEqual(["reload"]);
     expect(sent).toEqual([]);
   });
 });

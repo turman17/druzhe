@@ -7,6 +7,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Added
 - `tab open --keep` (MCP `tab_open keep: true`): the tab stays open after the task, for the user
   to check later, and no `tab_open` reuses it. `druzhe tab close` with no id closes the current tab.
+- `druzhe extension reload` reloads the Druzhe extension (an unpacked one then runs a rebuilt
+  `extension/dist`) and waits for it to link again; no trip to `chrome://extensions`.
 - Error responses carry their code in a `code` field (`stale_ref`, `covered`, `may_have_run`,
   ...), with two new codes: `stopped` (the user pressed Stop) and `paused` (Take over).
 

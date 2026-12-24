@@ -30,6 +30,7 @@ const browser: Browser = {
     const t = await chrome.tabs.update(tabId, { active: true });
     if (t?.windowId !== undefined) await raiseWindow(t.windowId);
   },
+  reload: () => chrome.runtime.reload(),
   queryGroups: (windowId) => chrome.tabGroups.query(windowId === undefined ? {} : { windowId }),
   groupTab: (tabId, groupId) => chrome.tabs.group({ tabIds: tabId, ...(groupId !== undefined && { groupId }) }),
   async styleGroup(groupId, title, color) {

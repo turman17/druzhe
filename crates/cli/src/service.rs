@@ -1279,6 +1279,13 @@ impl Service {
     async fn dispatch(&self, id: &str, cmd: Command, events: Option<Events>) -> Result<Value> {
         match cmd {
             Command::Status => self.status().await,
+            Command::ExtensionReload => {
+                self.relay.reload()?;
+                // The old link drops first; then the restarted extension links again.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let connected = self.relay.wait_connected(Duration::from_secs(15)).await;
+                Ok(json!({"reloaded": true, "connected": connected}))
+            }
             Command::Shutdown => {
                 self.request_shutdown();
                 Ok(json!({"stopping": true}))

@@ -566,6 +566,14 @@ async fn close_tab_waits_for_detached_and_forgets_it() {
 }
 
 #[tokio::test]
+async fn reload_asks_the_extension_to_reload_itself() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    r.reload().unwrap();
+    assert_eq!(ext.recv_cmd().await.unwrap(), json!({"type": "reload"}));
+}
+
+#[tokio::test]
 async fn activate_and_detach_are_sent_by_tab() {
     let r = relay();
     let mut ext = connected(&r).await;
