@@ -1281,8 +1281,22 @@ impl Service {
             Command::Status => self.status().await,
             Command::ExtensionReload => {
                 self.relay.reload()?;
-                // The old link drops first; then the restarted extension links again.
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                // A reloading extension drops its link first; one that keeps it did not
+                // reload (a build from before this message ignores it).
+                let dropped = async {
+                    while self.relay.is_connected() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                if tokio::time::timeout(Duration::from_secs(5), dropped)
+                    .await
+                    .is_err()
+                {
+                    bail!(
+                        "the extension did not reload: this build of it predates `extension \
+                         reload`; reload it once in chrome://extensions"
+                    );
+                }
                 let connected = self.relay.wait_connected(Duration::from_secs(15)).await;
                 Ok(json!({"reloaded": true, "connected": connected}))
             }
@@ -4622,6 +4636,79 @@ pub(crate) mod tests {
         let r = call(s, cmd).await;
         assert!(r.success, "{r:?}");
         r.data.unwrap()
+    }
+
+    /// Links a fake extension to `s`. On `reload` it drops the link and links again when
+    /// `reloads`, else it ignores the message (a build from before it).
+    fn link_extension(s: &Service, reloads: bool) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(theirs);
+        let relay = s.relay.clone();
+        tokio::spawn(async move { relay.serve(r, w).await });
+        let again = s.relay.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(ours);
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.3.0\"}\n")
+                .await
+                .unwrap();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&l).unwrap();
+                if m["type"] == "reload" && reloads {
+                    drop((lines, w));
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let (ours, theirs) = tokio::io::duplex(1 << 16);
+                    let (r, w) = tokio::io::split(theirs);
+                    tokio::spawn(async move { again.serve(r, w).await });
+                    let (_r, mut w) = tokio::io::split(ours);
+                    w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.3.0\"}\n")
+                        .await
+                        .unwrap();
+                    // Keep the new link open for the rest of the test.
+                    std::future::pending::<()>().await;
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn extension_service(name: &str) -> Service {
+        let dir = temp_dir(name);
+        let paths = Paths {
+            config_dir: dir.join("c"),
+            data_dir: dir.join("d"),
+            runtime_dir: dir.join("r"),
+        };
+        let mut config = Config::default();
+        config.chrome.mode = ChromeMode::Extension;
+        Service::from_parts(Parts {
+            paths: paths.clone(),
+            config,
+            store: FlowStore::in_memory().await.unwrap(),
+            audit: AuditLog::open(&paths.audit_log()).unwrap(),
+            vault: Vault::from_toml("").unwrap(),
+            confirm: Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0))),
+        })
+    }
+
+    #[tokio::test]
+    async fn extension_reload_waits_for_the_link_to_drop_and_come_back() {
+        let s = extension_service("ext-reload").await;
+        link_extension(&s, true);
+        assert!(s.relay.wait_connected(Duration::from_secs(2)).await);
+        let r = ok(&s, json!({"action": "extension_reload"})).await;
+        assert_eq!(r["connected"], true, "{r}");
+    }
+
+    #[tokio::test]
+    async fn an_extension_that_ignores_reload_is_reported_not_reloaded() {
+        let s = extension_service("ext-noreload").await;
+        link_extension(&s, false);
+        assert!(s.relay.wait_connected(Duration::from_secs(2)).await);
+        let r = call(&s, json!({"action": "extension_reload"})).await;
+        assert!(!r.success);
+        assert!(format!("{r:?}").contains("did not reload"), "{r:?}");
     }
 
     #[tokio::test]
