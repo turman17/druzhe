@@ -28,8 +28,9 @@ const browser: Browser = {
   closeTab: (tabId) => chrome.tabs.remove(tabId),
   async activateTab(tabId) {
     const t = await chrome.tabs.update(tabId, { active: true });
-    if (t?.windowId !== undefined) await chrome.windows.update(t.windowId, { focused: true });
+    if (t?.windowId !== undefined) await raiseWindow(t.windowId);
   },
+  reload: () => chrome.runtime.reload(),
   queryGroups: (windowId) => chrome.tabGroups.query(windowId === undefined ? {} : { windowId }),
   groupTab: (tabId, groupId) => chrome.tabs.group({ tabIds: tabId, ...(groupId !== undefined && { groupId }) }),
   async styleGroup(groupId, title, color) {
@@ -104,7 +105,13 @@ async function showApproval(summary: string, origin: string): Promise<void> {
 
 async function focusTab(tabId: number): Promise<void> {
   const t = await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
-  if (t?.windowId !== undefined) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
+  if (t?.windowId !== undefined) await raiseWindow(t.windowId).catch(() => {});
+}
+
+/** Brings a window to the front; focusing alone leaves a minimized one minimized (macOS). */
+async function raiseWindow(windowId: number): Promise<void> {
+  const w = await chrome.windows.get(windowId);
+  await chrome.windows.update(windowId, w.state === "minimized" ? { state: "normal", focused: true } : { focused: true });
 }
 
 chrome.notifications.onClicked.addListener(async (id) => {

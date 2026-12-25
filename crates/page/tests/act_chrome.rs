@@ -991,6 +991,47 @@ async fn a_typeahead_in_a_background_tab_takes_a_picked_suggestion() {
 
 #[tokio::test]
 #[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn stop_ends_waits_in_progress_at_once() {
+    let e = open().await;
+    e.go("late.html").await;
+    let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let press_stop_in = |ms| {
+        let h = halt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            h.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    // A wait for text that never comes (15 s) and a click on a button that never appears (5 s).
+    for a in [
+        Action::Wait {
+            cond: WaitCond::Until(Postcondition::TextContains {
+                target: None,
+                text: "never shown".into(),
+            }),
+        },
+        Action::Click {
+            target: Locator::role("button", "Never there").into(),
+        },
+    ] {
+        halt.store(false, std::sync::atomic::Ordering::SeqCst);
+        press_stop_in(300);
+        let t = std::time::Instant::now();
+        let err = bagent_page::halting(halt.clone(), e.act(a))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pressed Stop"), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "took {:?}",
+            t.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
 async fn rich_text_editor_takes_typed_text() {
     let e = open().await;
     e.go("editor.html").await;
@@ -1325,4 +1366,41 @@ async fn form_lists_every_field_kind() {
         all.text
     );
     assert!(e.b.snapshot(&form(Some("#nope"))).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "launches Chrome; set CHROME_PATH or install Chrome for Testing"]
+async fn form_names_fields_by_their_question_and_shows_a_chosen_value() {
+    let e = open().await;
+    e.go("captions.html").await;
+    let s =
+        e.b.snapshot(&SnapshotOpts {
+            form: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let text: String = s
+        .text
+        .lines()
+        .map(|l| match l.split_once(" [ref=e") {
+            Some((a, b)) => format!("{a} [ref]{}\n", &b[b.find(']').unwrap() + 1..]),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    assert_eq!(
+        text,
+        r#"- combobox "Location" [ref] expanded=false
+- radio group "Do you need a visa?":
+  - radio "Yes" [ref] unchecked
+  - radio "No" [ref] unchecked
+- toggle "Yes" [ref] not pressed
+- toggle "No" [ref] not pressed
+- checkbox "Can you work remotely?" [ref] unchecked
+- combobox "Language" [ref] expanded=false: German
+- combobox "Level" [ref] expanded=false
+- text "From" [ref]
+- text "To" [ref]
+"#
+    );
 }

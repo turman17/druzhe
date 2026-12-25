@@ -86,9 +86,12 @@ export class Runs {
     this.changed();
   }
 
-  /** Asks the daemon to stop the current task; sent even with no run shown, as the daemon may know of one. */
+  /**
+   * Asks the daemon to stop the task shown (other agents' tasks go on); with no run shown,
+   * every task, as the daemon may know of one.
+   */
   stop(): void {
-    this.send({ type: "stop" });
+    this.send(this.live !== undefined ? { type: "stop", task_id: this.live.taskId } : { type: "stop" });
     if (this.live !== undefined) this.live = { ...this.live, stopping: true };
     this.changed();
   }

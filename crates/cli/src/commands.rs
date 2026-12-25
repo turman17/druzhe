@@ -63,6 +63,13 @@ pub fn bare_command(stdin_tty: bool, no_ui: bool) -> Cmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ExtensionCmd {
+    /// Reload the Druzhe extension, so a rebuilt unpacked `extension/dist` runs. Its tabs
+    /// detach; the agent attaches again on its next call.
+    Reload,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum TabCmd {
     /// Open a URL in an agent-owned tab and make it current: an idle Druzhe tab of the same
     /// site, else a new one.
@@ -74,11 +81,14 @@ pub enum TabCmd {
         /// Name the tab, to switch to it by name.
         #[arg(long)]
         name: Option<String>,
+        /// Keep the tab open after the task (it is never closed for you, nor reused).
+        #[arg(long)]
+        keep: bool,
     },
     /// Make a tab (id or name) current, attaching it if allowed, and bring it to the front.
     Switch { tab_id: String },
-    /// Close a tab (id or name) the agent opened.
-    Close { tab_id: String },
+    /// Close a tab (id or name; the current tab if none) the agent opened.
+    Close { tab_id: Option<String> },
     /// Name a tab (id or name); no name clears it.
     Rename {
         tab_id: String,
@@ -106,6 +116,11 @@ pub enum Cmd {
     Status,
     /// Stop the daemon.
     Stop,
+    /// Manage the Druzhe extension.
+    Extension {
+        #[command(subcommand)]
+        cmd: ExtensionCmd,
+    },
     /// Connect to Chrome and attach to a tab; lists tabs.
     Attach {
         /// Browser WebSocket URL.
@@ -486,6 +501,9 @@ impl Cmd {
             }
             Cmd::Status => Command::Status,
             Cmd::Stop => Command::Shutdown,
+            Cmd::Extension {
+                cmd: ExtensionCmd::Reload,
+            } => Command::ExtensionReload,
             Cmd::Attach {
                 ws,
                 port,
@@ -501,16 +519,22 @@ impl Cmd {
             },
             Cmd::Tabs => Command::Tabs,
             Cmd::Tab { cmd } => match cmd {
-                TabCmd::Open { url, new, name } => Command::TabOpen {
+                TabCmd::Open {
+                    url,
+                    new,
+                    name,
+                    keep,
+                } => Command::TabOpen {
                     url: url.clone(),
                     new: *new,
                     name: name.clone(),
+                    keep: *keep,
                 },
                 TabCmd::Switch { tab_id } => Command::TabSwitch {
                     tab_id: tab_id.clone(),
                 },
                 TabCmd::Close { tab_id } => Command::TabClose {
-                    tab_id: tab_id.clone(),
+                    tab_id: tab_id.clone().unwrap_or_default(),
                 },
                 TabCmd::Rename { tab_id, name } => Command::TabRename {
                     tab_id: tab_id.clone(),
@@ -984,6 +1008,16 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
             print_tabs(&d["tabs"], d["tab"]["id"].as_str());
         }
         Cmd::Tabs => print_tabs(&d["tabs"], None),
+        Cmd::Extension {
+            cmd: ExtensionCmd::Reload,
+        } => {
+            if d["connected"] == true {
+                println!("extension reloaded and connected");
+            } else {
+                println!("extension reloaded; it has not linked again yet");
+                return Ok(1);
+            }
+        }
         Cmd::Tab {
             cmd: TabCmd::Open { .. } | TabCmd::Switch { .. },
         } => println!(
@@ -992,8 +1026,8 @@ fn print_response(cmd: &Cmd, resp: &Response, json: bool) -> Result<i32> {
             d["tab"]["url"].as_str().unwrap_or_default()
         ),
         Cmd::Tab {
-            cmd: TabCmd::Close { tab_id },
-        } => println!("closed tab {tab_id}"),
+            cmd: TabCmd::Close { .. },
+        } => println!("closed tab {}", d["closed"].as_str().unwrap_or("?")),
         Cmd::Flow { cmd: FlowCmd::List } => {
             for f in d["flows"].as_array().into_iter().flatten() {
                 println!(
@@ -1253,14 +1287,30 @@ mod tests {
                 url: "https://a.test/".into(),
                 new: false,
                 name: None,
+                keep: false,
             }
         );
         assert_eq!(
-            cmd(&["tab", "open", "https://a.test/", "--new", "--name", "mail"]),
+            cmd(&[
+                "tab",
+                "open",
+                "https://a.test/",
+                "--new",
+                "--name",
+                "mail",
+                "--keep"
+            ]),
             Command::TabOpen {
                 url: "https://a.test/".into(),
                 new: true,
                 name: Some("mail".into()),
+                keep: true,
+            }
+        );
+        assert_eq!(
+            cmd(&["tab", "close"]),
+            Command::TabClose {
+                tab_id: String::new()
             }
         );
         assert_eq!(
@@ -1278,6 +1328,7 @@ mod tests {
             cmd(&["tab", "close", "7"]),
             Command::TabClose { tab_id: "7".into() }
         );
+        assert_eq!(cmd(&["extension", "reload"]), Command::ExtensionReload);
     }
 
     #[test]

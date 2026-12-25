@@ -67,7 +67,8 @@ export type RelayMsg =
       gif?: string;
     }
   | { type: "takeover"; tab_id: number; on: boolean }
-  | { type: "stop" }
+  /** The task the side panel shows; none: every task. */
+  | { type: "stop"; task_id?: string }
   | { type: "status_ask" }
   | { type: "status"; version: string; agents: AgentStatus[] }
   /** Daemon -> extension on every link and change; read only (the dashboard edits settings). */
@@ -87,6 +88,8 @@ export type RelayMsg =
   | { type: "opened"; tab_id: number }
   | { type: "close_tab"; tab_id: number }
   | { type: "activate_tab"; tab_id: number }
+  /** Daemon -> extension: reload the extension (an unpacked one then runs a rebuilt dist). */
+  | { type: "reload" }
   | { type: "policy"; any_tab: boolean }
   /** Daemon -> extension: label the Druzhe group `Druzhe · <label>`, or plain `Druzhe`. */
   | { type: "group_label"; label?: string }
@@ -218,6 +221,8 @@ export function parseObj(value: unknown): RelayMsg {
       return { type: "close_tab", tab_id: int(o, "tab_id") };
     case "activate_tab":
       return { type: "activate_tab", tab_id: int(o, "tab_id") };
+    case "reload":
+      return { type: "reload" };
     case "group_label": {
       const label = optStr(o, "label");
       return { type: "group_label", ...(label !== undefined && { label }) };

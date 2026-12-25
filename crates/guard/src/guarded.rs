@@ -591,6 +591,8 @@ impl Guarded {
         };
 
         let mut decision = AuditDecision::Allowed;
+        // Why a profile key went in unasked (approvals off).
+        let mut keys_unasked = None;
         // Profile keys bound elsewhere (or nowhere) ask once per site.
         let key_origin = el
             .as_ref()
@@ -604,6 +606,15 @@ impl Guarded {
                 continue;
             }
             let reason = "this profile value is not bound to this site".to_string();
+            // Approvals off: used, audited, and not granted, so it asks again once they
+            // are back on.
+            if policy.approvals_off {
+                decision = AuditDecision::Approved;
+                keys_unasked = Some(format!(
+                    "used without asking (approvals off): profile key {key:?}: {reason}"
+                ));
+                continue;
+            }
             let req = self.request(
                 format!("use profile key {key:?}"),
                 &key_origin,
@@ -776,7 +787,7 @@ impl Guarded {
             return Err(e);
         }
         // Nothing runs unaudited: no attempt line, no action.
-        let why = gated.clone().or(note);
+        let why = gated.clone().or(note).or(keys_unasked);
         self.audit_line(&page_origin, action, decision.clone(), why.clone(), true)?;
         let out = self.inner.act(resolved.expose()).await;
         let reason = match &out {
@@ -1781,6 +1792,24 @@ mod tests {
         // The grant is on disk, without the value.
         let grants = std::fs::read_to_string(e.audit.with_file_name("grants.json")).unwrap();
         assert!(grants.contains("ssn") && !grants.contains("123-45"));
+    }
+
+    #[tokio::test]
+    async fn approvals_off_uses_an_unbound_profile_key_without_asking_or_granting_it() {
+        let e = env_with(
+            "keyoff",
+            Decision::Deny,
+            page("https://shop.test/cart"),
+            |g| g.approvals_off(true),
+        );
+        e.g.act(&fill("#email", "{{profile.ssn}}")).await.unwrap();
+        assert_eq!(asked(&e), 0);
+        assert_eq!(lock(&e.page.acts)[0], fill("#email", "123-45-6789"));
+        let audit = std::fs::read_to_string(&e.audit).unwrap();
+        assert!(audit.contains("used without asking (approvals off)"));
+        assert!(!audit.contains("123-45"));
+        // Not granted: with approvals back on, it asks again.
+        assert!(!e.audit.with_file_name("grants.json").exists());
     }
 
     #[tokio::test]

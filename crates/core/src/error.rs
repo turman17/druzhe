@@ -58,10 +58,14 @@ pub enum Code {
     ApprovalTimeout,
     /// An approved action errored after it was sent: check the page, never retry it.
     MayHaveRun,
+    /// The user pressed Stop for this task: stop and tell them what was done.
+    Stopped,
+    /// The user is driving the tab (Take over): wait until they hand it back.
+    Paused,
 }
 
 impl Code {
-    pub const ALL: [Code; 9] = [
+    pub const ALL: [Code; 11] = [
         Code::Covered,
         Code::Offscreen,
         Code::StaleRef,
@@ -71,6 +75,8 @@ impl Code {
         Code::DeniedByUser,
         Code::ApprovalTimeout,
         Code::MayHaveRun,
+        Code::Stopped,
+        Code::Paused,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -84,6 +90,8 @@ impl Code {
             Code::DeniedByUser => "denied_by_user",
             Code::ApprovalTimeout => "approval_timeout",
             Code::MayHaveRun => "may_have_run",
+            Code::Stopped => "stopped",
+            Code::Paused => "paused",
         }
     }
 

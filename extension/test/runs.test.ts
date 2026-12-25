@@ -58,7 +58,7 @@ describe("Runs", () => {
     const { r, sent } = setup();
     r.step(step("a", "open"));
     r.stop();
-    expect(sent).toEqual([{ type: "stop" }]);
+    expect(sent).toEqual([{ type: "stop", task_id: "a" }]);
     expect(r.run?.stopping).toBe(true);
     // A step that was already on its way keeps the run stopping.
     r.step(step("a", "type"));

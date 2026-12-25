@@ -106,6 +106,11 @@ impl Overlay {
         let _ = run(cdp, top, "__bagentOverlay.ripple()").await;
     }
 
+    /// After the user's Stop: the dock says Druzhe stopped, then goes idle.
+    pub async fn stopped(&self, cdp: &dyn CdpTransport, top: Option<&str>) {
+        let _ = run(cdp, top, "__bagentOverlay.stopped()").await;
+    }
+
     /// While Druzhe waits for the user (a CAPTCHA): the cursor breathes and `caption` stays
     /// shown; `None` ends it.
     pub async fn waiting(&self, cdp: &dyn CdpTransport, top: Option<&str>, caption: Option<&str>) {

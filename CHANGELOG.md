@@ -4,6 +4,34 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+- `tab open --keep` (MCP `tab_open keep: true`): the tab stays open after the task, for the user
+  to check later, and no `tab_open` reuses it. `druzhe tab close` with no id closes the current tab.
+- `druzhe extension reload` reloads the Druzhe extension (an unpacked one then runs a rebuilt
+  `extension/dist`) and waits for it to link again; no trip to `chrome://extensions`.
+- Error responses carry their code in a `code` field (`stale_ref`, `covered`, `may_have_run`,
+  ...), with two new codes: `stopped` (the user pressed Stop) and `paused` (Take over).
+
+### Fixed
+- Stop ends only the task it was pressed for: a page's dock stops the agent that acted there last,
+  the side panel the task it shows. Other agents and CLI runs go on (before, one Stop stopped every
+  agent, so a run could report a Stop nobody pressed for it). The dashboard's Stop still stops all.
+- The CLI never moves to another tab on its own: when the extension lost the tab it worked in, the
+  next call says there is no current tab instead of attaching the user's active tab.
+- `form` names a field by the question above it when no label points at it (Ashby's question
+  titles, instead of an id-like name or "Start typing..."), and shows what a react-select-style
+  combobox has chosen.
+- Switching to a tab in a minimized window restores the window.
+- With approvals off nothing asks: a profile value not bound to the site goes in unasked (audited,
+  and asked again once approvals are back on). Settings says that only CAPTCHAs still come to you.
+- In background mode a CAPTCHA hand-over never brings its tab to the front: you get a notification.
+- An upload whose file input could not be found is refused (nothing was sent), never reported as an
+  approved action that may have run.
+- Stop takes effect at once. The dock and the side panel no longer sit on "stopping" until the agent
+  happened to make its next call: the task ends right away (its recap says "stopped by you"), every
+  dock shows "stopped", and a wait in progress (a navigation, a `wait`, looking for an element, the
+  page settling) ends within a moment. The agent's next actions are still refused until it gives up.
+
 ## [0.1.3] - 2026-12-17
 
 ### Added

@@ -566,6 +566,14 @@ async fn close_tab_waits_for_detached_and_forgets_it() {
 }
 
 #[tokio::test]
+async fn reload_asks_the_extension_to_reload_itself() {
+    let r = relay();
+    let mut ext = connected(&r).await;
+    r.reload().unwrap();
+    assert_eq!(ext.recv_cmd().await.unwrap(), json!({"type": "reload"}));
+}
+
+#[tokio::test]
 async fn activate_and_detach_are_sent_by_tab() {
     let r = relay();
     let mut ext = connected(&r).await;
@@ -897,12 +905,16 @@ async fn side_panel_controls_come_in_and_run_steps_go_out() {
     ext.send(json!({"type": "takeover", "tab_id": 7, "on": true}))
         .await;
     ext.send(json!({"type": "stop"})).await;
+    ext.send(json!({"type": "stop", "task_id": "act:s2"})).await;
     for want in [
         RelayMsg::Takeover {
             tab_id: 7,
             on: true,
         },
-        RelayMsg::Stop,
+        RelayMsg::Stop { task_id: None },
+        RelayMsg::Stop {
+            task_id: Some("act:s2".into()),
+        },
     ] {
         let got = tokio::time::timeout(Duration::from_secs(5), controls.recv())
             .await

@@ -983,9 +983,9 @@ async fn recaps(State(ui): State<Arc<Ui>>) -> Json<Value> {
     Json(json!({"recaps": ui.svc.activity().recaps()}))
 }
 
-/// Stops the current task, whoever drives it: like the side panel's or the dock's Stop.
+/// Stops every task, whoever drives it (the side panel's and a dock's Stop end one).
 async fn stop(State(ui): State<Arc<Ui>>) -> Json<Value> {
-    ui.svc.activity().stop();
+    ui.svc.activity().stop(None);
     Json(json!({"stopped": true}))
 }
 

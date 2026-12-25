@@ -504,6 +504,12 @@ impl ExtRelay {
         .await
     }
 
+    /// Reloads the extension (an unpacked one then runs a rebuilt `dist`). No reply: the link
+    /// drops and the native host links again once the extension has restarted.
+    pub fn reload(&self) -> Result<()> {
+        self.inner.post(RelayMsg::Reload)
+    }
+
     /// Brings a tab to the front. The extension sends no reply.
     pub fn activate_tab(&self, tab_id: i64) -> Result<()> {
         self.inner.post(RelayMsg::ActivateTab { tab_id })
@@ -780,7 +786,7 @@ impl Inner {
                 }
             }
             m @ (RelayMsg::Takeover { .. }
-            | RelayMsg::Stop
+            | RelayMsg::Stop { .. }
             | RelayMsg::Policy { .. }
             | RelayMsg::DashboardOpen
             | RelayMsg::UpdateRun) => {

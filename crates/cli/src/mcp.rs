@@ -183,6 +183,9 @@ pub struct TabOpenArgs {
     pub new: bool,
     /// Name the tab, to tab_switch to it by name.
     pub name: Option<String>,
+    /// Keep the tab open after your task (for the user to check later); it is never reused.
+    #[serde(default)]
+    pub keep: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1102,7 +1105,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Open a URL in a tab of your own (the Druzhe group); it becomes current. An idle tab of yours on the same site is reused unless new: true. name: label it, to tab_switch by name. read: true waits for the page to settle and returns its text: use it when you only need to read."
+        description = "Open a URL in a tab of your own (the Druzhe group); it becomes current. An idle tab of yours on the same site is reused unless new: true. name: label it, to tab_switch by name. keep: true leaves it open after your task. read: true waits for the page to settle and returns its text: use it when you only need to read."
     )]
     async fn tab_open(&self, Parameters(a): Parameters<TabOpenArgs>) -> Result<String, String> {
         let open = async {
@@ -1110,6 +1113,7 @@ impl Mcp {
                 url: a.url,
                 new: a.new,
                 name: a.name,
+                keep: a.keep,
             };
             let r = self.enter_tab(cmd, true).await;
             self.settled_read(r, a.read).await
@@ -3156,6 +3160,7 @@ mod tests {
             url: "https://a.test/".into(),
             new: true,
             name: Some("mail".into()),
+            keep: false,
         };
         let v = m
             .svc

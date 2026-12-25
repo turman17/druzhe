@@ -37,6 +37,7 @@
   {"type": "opened", "tab_id": 8},
   {"type": "close_tab", "tab_id": 8},
   {"type": "activate_tab", "tab_id": 8},
+  {"type": "reload"},
   {"type": "policy", "any_tab": false},
   {"type": "group_label", "label": "mail"},
   {"type": "group_label"},

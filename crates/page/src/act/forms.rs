@@ -100,6 +100,38 @@ const FACTS: &str = r#"function() {
     if (ll.length) return ll.map(textOf).join(' ');
     return el.getAttribute('aria-label') || '';
   };
+  // The question above a field that no label names (a label whose `for` matches no element,
+  // or a legend), from the nearest box around the field that holds no other field; radios
+  // and checkboxes of the same name count as one field.
+  const fields = 'input:not([type=hidden]),select,textarea,[role=combobox],[role=textbox],[role=radio],[role=checkbox],[role=switch]';
+  const captionOf = el => {
+    const mate = x => el.name && x.tagName === 'INPUT' && x.type === el.type && x.name === el.name;
+    let a = el.parentElement;
+    for (let i = 0; i < 5 && a; i++, a = a.parentElement) {
+      if (Array.from(a.querySelectorAll(fields)).some(x => x !== el && !x.contains(el) && !el.contains(x) && !mate(x))) return '';
+      const caps = Array.from(a.querySelectorAll('label,legend')).filter(c => !c.contains(el)
+        && !(c.tagName === 'LABEL' && c.control) && !c.querySelector(fields)
+        && (c.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+      if (caps.length) return textOf(caps[caps.length - 1]);
+    }
+    return '';
+  };
+  // What a select widget shows as chosen beside its empty input (react-select and the like),
+  // leaving out its placeholder, buttons, popup and live messages.
+  const hidden = 'input,select,textarea,button,script,style,label,[aria-hidden=true],[aria-live],[role=log],'
+    + '[role=status],[role=listbox],[role=option],[class*=placeholder i]';
+  const shownValue = el => {
+    const skip = new Set(byIds(el, 'aria-describedby'));
+    const text = n => Array.from(n.childNodes).map(c => c.nodeType === 3 ? c.textContent
+      : c.nodeType === 1 && !skip.has(c) && !c.matches(hidden) ? text(c) : '').join(' ');
+    let a = el.parentElement;
+    for (let i = 0; i < 2 && a; i++, a = a.parentElement) {
+      if (a.matches('label') || a.querySelector('label') || a.querySelectorAll(fields).length > 1) return '';
+      const s = norm(text(a));
+      if (s) return s;
+    }
+    return '';
+  };
   const custom = el => ['radio', 'checkbox', 'switch', 'button', 'option'].includes((el.getAttribute('role') || '').toLowerCase())
     || el.tagName === 'BUTTON';
   const labelOf = el => {
@@ -107,6 +139,7 @@ const FACTS: &str = r#"function() {
     if (!l && el.labels && el.labels.length) l = Array.from(el.labels).map(textOf).join(' ');
     if (!l && el.closest('label')) l = textOf(el.closest('label'));
     if (!l && custom(el)) l = textOf(el);
+    if (!l) l = captionOf(el);
     if (!l) l = el.getAttribute('placeholder') || el.getAttribute('aria-placeholder') || el.title
       || el.getAttribute('name') || el.id || '';
     return norm(l);
@@ -152,7 +185,7 @@ const FACTS: &str = r#"function() {
       if (!label && native) {
         const f = el.closest('fieldset');
         const legend = f && f.querySelector('legend');
-        label = norm(legend ? textOf(legend) : el.name);
+        label = norm(legend ? textOf(legend) : captionOf(el) || el.name);
       }
       g.set(key, {id: 'g' + nextGroup++, label: unstar(label), required: starred(label)
         || !!(box && box.getAttribute('aria-required') === 'true')});
@@ -215,6 +248,7 @@ const FACTS: &str = r#"function() {
       f.value = clip(el.innerText || el.textContent, 200);
     }
     if (kind === 'combobox') {
+      if (!f.value && tag === 'input' && !el.list) f.value = clip(shownValue(el), 200);
       const l = el.list || popup(el) || (box && popup(box));
       if (l) f.options = el.list ? Array.from(l.options).map(o => ({label: clip(o.label || o.value, 80), selected: false})) : optionsOf(l);
     }

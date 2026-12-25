@@ -56,6 +56,9 @@ pub enum RelayMsg {
     ActivateTab {
         tab_id: i64,
     },
+    /// Daemon -> extension: reload the extension, so an unpacked one runs a rebuilt `dist`.
+    /// No reply: the link drops and the extension links again once it has restarted.
+    Reload,
     /// Extension -> daemon: the user switched "Any tab" in the side panel (the agent may use
     /// any tab, not only its own and the ones attached from it). The daemon saves it and
     /// answers with `Settings`.
@@ -186,8 +189,12 @@ pub enum RelayMsg {
         tab_id: i64,
         on: bool,
     },
-    /// Extension -> daemon: stop the current task (side panel or the page dock's Stop).
-    Stop,
+    /// Extension -> daemon: the side panel's Stop, for the task it shows (`run_step`'s
+    /// `task_id`), or every task when none is given (an older extension).
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
     /// Extension -> daemon: ask for `Status`, for the extension's welcome page.
     StatusAsk,
     /// Daemon -> extension: the Druzhe version and the coding agents it found.
@@ -432,6 +439,7 @@ mod tests {
             json!({"type": "activate_tab", "tab_id": 8}),
         );
         rt(RelayMsg::StatusAsk, json!({"type": "status_ask"}));
+        rt(RelayMsg::Reload, json!({"type": "reload"}));
         rt(
             RelayMsg::Settings {
                 approvals_mode: "off".into(),
