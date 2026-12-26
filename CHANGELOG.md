@@ -13,6 +13,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
   ...), with two new codes: `stopped` (the user pressed Stop) and `paused` (Take over).
 
 ### Fixed
+- An agent that acts or navigates before opening a tab (Codex, Gemini, the CLI) gets its own tab
+  in Druzhe's group, behind yours in background mode, instead of taking your active tab. A tab you
+  attached from the popup is still the one it works in.
 - Stop ends only the task it was pressed for: a page's dock stops the agent that acted there last,
   the side panel the task it shows. Other agents and CLI runs go on (before, one Stop stopped every
   agent, so a run could report a Stop nobody pressed for it). The dashboard's Stop still stops all.

@@ -2472,11 +2472,18 @@ impl Service {
                 }
             }
         }
-        self.connect(AttachArgs {
+        let args = AttachArgs {
             extension,
             ..AttachArgs::default()
-        })
-        .await?;
+        };
+        // Through the extension, an agent with no tab yet gets its own, in Druzhe's group
+        // (behind the user's in background mode), never the user's active tab. A tab the
+        // user handed over from the popup is still the one it works in.
+        if self.source(&args).await? == Source::Extension && self.relay.adopted().is_none() {
+            self.open_tab_once("about:blank", None, false).await?;
+        } else {
+            self.connect(args).await?;
+        }
         let conn = self.conn.lock().await;
         conn.as_ref()
             .and_then(|c| c.cur())
@@ -4690,6 +4697,56 @@ pub(crate) mod tests {
             vault: Vault::from_toml("").unwrap(),
             confirm: Arc::new(Fixed(Decision::Deny, AtomicUsize::new(0))),
         })
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_no_tab_opens_its_own_never_the_users_active_tab() {
+        // Hosts that act or navigate without `tab_open` used to take the user's active tab:
+        // outside Druzhe's group, and the user's page changed under them.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let s = extension_service("ext-own-tab").await;
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(theirs);
+        let relay = s.relay.clone();
+        tokio::spawn(async move { relay.serve(r, w).await });
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(ours);
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"{\"type\":\"hello\",\"ext_version\":\"0.3.0\"}\n")
+                .await
+                .unwrap();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let m: Value = serde_json::from_str(&l).unwrap();
+                let kind = m["type"].as_str().unwrap_or_default().to_string();
+                lock(&log).push(format!("{kind} {}", m["tab_id"]));
+                let reply = match kind.as_str() {
+                    "list_tabs" => json!({"type": "tabs", "tabs": [
+                        {"id": 5, "url": "https://user.test/", "title": "Mine", "active": true,
+                         "allowed": true}
+                    ]}),
+                    "open_tab" => json!({"type": "opened", "tab_id": 9}),
+                    "attach" => json!({"type": "attached", "tab_id": m["tab_id"]}),
+                    "cdp" => json!({"type": "cdp_result", "id": m["id"], "result": {}}),
+                    _ => continue,
+                };
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        assert!(s.relay.wait_connected(Duration::from_secs(2)).await);
+        // The outcome on this bare fake does not matter; which tab it chose does.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(
+                &s,
+                json!({"action": "act", "step": {"action": "scroll", "dy": 100}}),
+            ),
+        )
+        .await;
+        let asked = lock(&asked).clone();
+        assert!(asked.iter().any(|m| m.starts_with("open_tab")), "{asked:?}");
+        assert!(!asked.iter().any(|m| m == "attach 5"), "{asked:?}");
     }
 
     #[tokio::test]
